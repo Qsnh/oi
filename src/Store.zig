@@ -44,6 +44,7 @@ const schema =
     \\  payload     BLOB NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_session_parent ON events(session_id, parent_id);
+    \\CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, id);
     \\CREATE TABLE IF NOT EXISTS mcp_catalog (
     \\  server      TEXT NOT NULL,
     \\  name        TEXT NOT NULL,
@@ -75,6 +76,24 @@ pub const SessionInfo = struct {
     cwd: []const u8,
     title: []const u8,
     n_events: i64,
+    /// Set for a sub-agent's session: the session that spawned it.
+    parent_session: []const u8 = "",
+    /// The parent's `agent_spawn` event.
+    spawn_event: []const u8 = "",
+    /// Agent profile name.
+    agent: []const u8 = "",
+};
+
+pub const SessionOptions = struct {
+    /// Keeps an imported session's identity.
+    id: ?[]const u8 = null,
+    parent_session: []const u8 = "",
+    spawn_event: []const u8 = "",
+    agent: []const u8 = "",
+    /// Initial head: a forked sub-agent's session starts on an event of
+    /// its parent's tree (paths walk parent ids across sessions).
+    head: []const u8 = "",
+    title: []const u8 = "",
 };
 
 pub const AppendOptions = struct {
@@ -95,7 +114,31 @@ pub fn open(io: Io, db_path: []const u8, msg: *[256]u8) error{Sqlite}!Store {
         db.close();
         return error.Sqlite;
     };
+    migrate(db) catch {
+        _ = std.fmt.bufPrint(msg, "migration: {s}", .{db.errmsg()}) catch {};
+        db.close();
+        return error.Sqlite;
+    };
     return .{ .db = db, .io = io };
+}
+
+/// Schema migrations, keyed on `PRAGMA user_version`.
+fn migrate(db: sqlite.Db) !void {
+    var st = try db.prepare("PRAGMA user_version", .{});
+    const v = if (try st.step()) st.int(0) else 0;
+    st.deinit();
+    if (v < 1) {
+        // v1: sub-agent sessions link to the session and event that spawned them
+        try db.exec(
+            \\BEGIN;
+            \\ALTER TABLE sessions ADD COLUMN parent_session TEXT;
+            \\ALTER TABLE sessions ADD COLUMN spawn_event TEXT;
+            \\ALTER TABLE sessions ADD COLUMN agent TEXT;
+            \\CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session);
+            \\PRAGMA user_version = 1;
+            \\COMMIT;
+        );
+    }
 }
 
 pub fn close(s: *Store) void {
@@ -108,16 +151,20 @@ pub fn errmsg(s: *const Store) []const u8 {
 
 // ---- sessions ---------------------------------------------------------------
 
-/// Creates a session; `id` keeps an imported session's identity.
-pub fn createSession(s: *Store, a: Allocator, cwd: []const u8, id: ?[]const u8) Error![]const u8 {
-    const sid = if (id) |x| try a.dupe(u8, x) else try util.newId(a, s.io, "s_");
-    try s.db.run("INSERT INTO sessions(id, created_ns, head, cwd) VALUES (?, ?, NULL, ?)", .{ sid, util.nowNs(s.io), cwd });
+/// Creates a session.
+pub fn createSession(s: *Store, a: Allocator, cwd: []const u8, opts: SessionOptions) Error![]const u8 {
+    const sid = if (opts.id) |x| try a.dupe(u8, x) else try util.newId(a, s.io, "s_");
+    try s.db.run("INSERT INTO sessions(id, created_ns, head, cwd, title, parent_session, spawn_event, agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", .{
+        sid,                           util.nowNs(s.io),           nonEmpty(opts.head),  cwd, opts.title,
+        nonEmpty(opts.parent_session), nonEmpty(opts.spawn_event), nonEmpty(opts.agent),
+    });
     return sid;
 }
 
 const session_cols =
     \\SELECT id, created_ns, head, cwd, title,
-    \\  (SELECT COUNT(*) FROM events WHERE session_id = sessions.id) FROM sessions
+    \\  (SELECT COUNT(*) FROM events WHERE session_id = sessions.id),
+    \\  parent_session, spawn_event, agent FROM sessions
 ;
 
 fn readSession(a: Allocator, st: *sqlite.Stmt) Allocator.Error!SessionInfo {
@@ -128,6 +175,9 @@ fn readSession(a: Allocator, st: *sqlite.Stmt) Allocator.Error!SessionInfo {
         .cwd = try a.dupe(u8, st.text(3)),
         .title = try a.dupe(u8, st.text(4)),
         .n_events = st.int(5),
+        .parent_session = try a.dupe(u8, st.text(6)),
+        .spawn_event = try a.dupe(u8, st.text(7)),
+        .agent = try a.dupe(u8, st.text(8)),
     };
 }
 
@@ -142,13 +192,37 @@ pub fn getSession(s: *Store, a: Allocator, id: []const u8) Error!?SessionInfo {
     return try readSession(a, &st);
 }
 
-/// Most recent sessions first.
+/// Most recent root sessions first (sub-agent sessions are listed under
+/// their parent: `children`).
 pub fn listSessions(s: *Store, a: Allocator, limit: usize) Error![]SessionInfo {
     var out: std.ArrayList(SessionInfo) = .empty;
-    var st = try s.db.prepare(session_cols ++ " ORDER BY id DESC LIMIT ?", .{limit});
+    var st = try s.db.prepare(session_cols ++ " WHERE parent_session IS NULL ORDER BY id DESC LIMIT ?", .{limit});
     defer st.deinit();
     while (try st.step()) try out.append(a, try readSession(a, &st));
     return out.toOwnedSlice(a);
+}
+
+/// The sub-agent sessions a session spawned, oldest first.
+pub fn children(s: *Store, a: Allocator, sid: []const u8) Error![]SessionInfo {
+    var out: std.ArrayList(SessionInfo) = .empty;
+    var st = try s.db.prepare(session_cols ++ " WHERE parent_session = ? ORDER BY id", .{sid});
+    defer st.deinit();
+    while (try st.step()) try out.append(a, try readSession(a, &st));
+    return out.toOwnedSlice(a);
+}
+
+/// Every descendant of a session (depth-first, oldest first).
+pub fn descendants(s: *Store, a: Allocator, sid: []const u8) Error![]SessionInfo {
+    var out: std.ArrayList(SessionInfo) = .empty;
+    try s.collect(a, sid, &out);
+    return out.toOwnedSlice(a);
+}
+
+fn collect(s: *Store, a: Allocator, sid: []const u8, out: *std.ArrayList(SessionInfo)) Error!void {
+    for (try s.children(a, sid)) |c| {
+        try out.append(a, c);
+        try s.collect(a, c.id, out);
+    }
 }
 
 /// Sets the title once (the first prompt names the session).
@@ -322,7 +396,7 @@ test "append, path, rewind" {
     var msg: [256]u8 = undefined;
     var s = try Store.open(io, ":memory:", &msg);
     defer s.close();
-    const sid = try s.createSession(a, "/w", null);
+    const sid = try s.createSession(a, "/w", .{});
     const e1 = try s.append(a, sid, "user", "{\"text\":\"a\"}", .{});
     _ = try s.append(a, sid, "assistant", "{}", .{});
     try std.testing.expectEqual(@as(usize, 2), (try s.headPath(a, sid)).len);
@@ -333,4 +407,14 @@ test "append, path, rewind" {
     try std.testing.expectEqualStrings("{\"text\":\"b\"}", p[1].payload);
     try std.testing.expectEqual(@as(usize, 3), (try s.allEvents(a, sid)).len);
     try std.testing.expectError(error.NotInSession, s.setHead("other", e1.id));
+
+    // a forked child starts on the parent's event: its path includes the parent's history
+    const child = try s.createSession(a, "/w", .{ .parent_session = sid, .head = e1.id, .agent = "explore" });
+    _ = try s.append(a, child, "user", "{\"text\":\"c\"}", .{});
+    try std.testing.expectEqual(@as(usize, 2), (try s.headPath(a, child)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try s.allEvents(a, child)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try s.listSessions(a, 10)).len);
+    const kids = try s.children(a, sid);
+    try std.testing.expectEqual(@as(usize, 1), kids.len);
+    try std.testing.expectEqualStrings("explore", kids[0].agent);
 }

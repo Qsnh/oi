@@ -94,6 +94,22 @@ pub const Config = struct {
     no_plugins: bool = false,
     /// Install new releases in the background.
     auto_update: bool = true,
+    /// The `agent` tool: on, explicit (only when the user asks), or off.
+    subagents: Subagents = .on,
+    /// Running sub-agents across the whole kernel; more wait in a queue.
+    subagent_max_parallel: u32 = 6,
+    /// How deep agents may nest (1 = children cannot spawn children).
+    subagent_max_depth: u8 = 1,
+    /// Stop a root turn (and its sub-agents) once its estimated cost
+    /// crosses this many USD (0 = no budget).
+    budget_usd: f64 = 0,
+};
+
+pub const Subagents = enum {
+    on,
+    /// Offered, but described as "only when the user asks for it".
+    explicit,
+    off,
 };
 
 /// Defaults for this process: cwd, data dir and database path.
@@ -195,11 +211,24 @@ pub fn applyJson(cfg: *Config, arena: Allocator, v: json.Value, diag: *Diagnosti
         .{ "codemode_mem_mb", "codemode_mem_mb" },
         .{ "codemode_timeout_ms", "codemode_ms" },
         .{ "plugin_mem_mb", "plugin_mem_mb" },
+        .{ "subagent_max_parallel", "subagent_max_parallel" },
+        .{ "subagent_max_depth", "subagent_max_depth" },
     }) |pair| {
         const n = json.int(v, pair[0]);
         if (n > 0) @field(cfg, pair[1]) = std.math.cast(@TypeOf(@field(cfg, pair[1])), n) orelse @field(cfg, pair[1]);
     }
     if (json.get(v, "network") != null) cfg.network = json.boolean(v, "network");
+    if (json.get(v, "budget_usd")) |b| switch (b) {
+        .float => |f| cfg.budget_usd = f,
+        .integer => |n| cfg.budget_usd = @floatFromInt(n),
+        else => return diag.set("budget_usd must be a number", .{}),
+    };
+    if (json.get(v, "subagents")) |sv| switch (sv) {
+        .bool => |on| cfg.subagents = if (on) .on else .off,
+        .string => |str| cfg.subagents = std.meta.stringToEnum(Subagents, str) orelse
+            return diag.set("subagents must be true, false or \"explicit\" (got \"{s}\")", .{str}),
+        else => return diag.set("subagents must be true, false or \"explicit\"", .{}),
+    };
     if (json.get(v, "auto_update") != null) cfg.auto_update = json.boolean(v, "auto_update");
     if (json.str(v, "permission_mode").len > 0) {
         const s = json.str(v, "permission_mode");

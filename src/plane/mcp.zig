@@ -230,7 +230,7 @@ fn prepare(s: *Server, k: *Kernel) Allocator.Error!void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(a, s.command);
     try argv.appendSlice(a, s.args);
-    s.argv = try sandbox.wrap(k, a, argv.items);
+    s.argv = try sandbox.wrap(k, a, k.base, argv.items);
 }
 
 /// Moves credentials resolved by a worker into the kernel's redaction set.

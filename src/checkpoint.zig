@@ -20,14 +20,31 @@ pub const format = "oi-checkpoint";
 
 pub const Error = error{ NoSession, NotACheckpoint, NoSessionId, SessionExists, Sqlite, OutOfMemory, NotFound };
 
-/// The session tree as a checkpoint document (allocated in `a`).
+/// The session tree as a checkpoint document (allocated in `a`). Version 2
+/// adds `children`: every sub-agent session below it (parents first), each
+/// with its own events. A forked child's inherited history is not repeated.
 pub fn exportSession(k: *Kernel, a: Allocator, sid: []const u8) Error![]const u8 {
     const info = (try k.store.getSession(a, sid)) orelse return error.NoSession;
-    const events = try k.store.allEvents(a, info.id);
     var out: Io.Writer.Allocating = .init(a);
     const w = &out.writer;
-    w.print("{{\"format\":\"{s}\",\"version\":1,\"session\":{{\"id\":{f},\"cwd\":{f},\"head\":{f},\"title\":{f},\"created_ns\":{d}}},\"events\":[", .{
-        format, json.fmtString(info.id), json.fmtString(info.cwd), json.fmtString(info.head), json.fmtString(info.title), info.created_ns,
+    w.print("{{\"format\":\"{s}\",\"version\":2,\"session\":", .{format}) catch return error.OutOfMemory;
+    try writeSession(k, a, w, info);
+    w.writeAll(",\"children\":[") catch return error.OutOfMemory;
+    for (try k.store.descendants(a, info.id), 0..) |c, i| {
+        if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+        w.writeAll("\n{\"session\":") catch return error.OutOfMemory;
+        try writeSession(k, a, w, c);
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    w.writeAll("]}\n") catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeSession(k: *Kernel, a: Allocator, w: *Io.Writer, info: Store.SessionInfo) Error!void {
+    const events = try k.store.allEvents(a, info.id);
+    w.print("{{\"id\":{f},\"cwd\":{f},\"head\":{f},\"title\":{f},\"created_ns\":{d},\"parent_session\":{f},\"spawn_event\":{f},\"agent\":{f}}},\"events\":[", .{
+        json.fmtString(info.id),             json.fmtString(info.cwd),         json.fmtString(info.head),  json.fmtString(info.title), info.created_ns,
+        json.fmtString(info.parent_session), json.fmtString(info.spawn_event), json.fmtString(info.agent),
     }) catch return error.OutOfMemory;
     for (events, 0..) |ev, i| {
         if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
@@ -38,8 +55,7 @@ pub fn exportSession(k: *Kernel, a: Allocator, sid: []const u8) Error![]const u8
             ev.tokens_in,          ev.tokens_out,                ev.tainted, payload,
         }) catch return error.OutOfMemory;
     }
-    w.writeAll("\n]}\n") catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    w.writeAll("\n]") catch return error.OutOfMemory;
 }
 
 /// Imports a checkpoint; returns the session id. The session keeps its id
@@ -54,8 +70,32 @@ pub fn importSession(k: *Kernel, a: Allocator, data: []const u8, cwd_override: [
         if (std.mem.eql(u8, existing.id, sid)) return error.SessionExists;
     }
     const cwd = if (cwd_override.len > 0) cwd_override else json.str(s, "cwd");
-    _ = try k.store.createSession(a, cwd, sid);
-    for (json.arr(v, "events")) |e| {
+    // version 1 kept events beside the session; version 2 inside it
+    try importOne(k, a, s, json.get(v, "events") orelse json.get(s, "events") orelse .null, cwd, "");
+    for (json.arr(v, "children")) |c| {
+        const cs = json.get(c, "session") orelse continue;
+        if (try k.store.getSession(a, json.str(cs, "id"))) |existing| {
+            if (std.mem.eql(u8, existing.id, json.str(cs, "id"))) continue;
+        }
+        // a sub-agent's worktree does not exist here: it runs in the session's cwd
+        const ccwd = if (cwd_override.len > 0) cwd_override else json.str(cs, "cwd");
+        try importOne(k, a, cs, json.get(c, "events") orelse json.get(cs, "events") orelse .null, ccwd, json.str(cs, "parent_session"));
+    }
+    return sid;
+}
+
+fn importOne(k: *Kernel, a: Allocator, s: json.Value, events: json.Value, cwd: []const u8, parent: []const u8) Error!void {
+    const sid = json.str(s, "id");
+    _ = try k.store.createSession(a, cwd, .{
+        .id = sid,
+        .parent_session = parent,
+        .spawn_event = json.str(s, "spawn_event"),
+        .agent = json.str(s, "agent"),
+        .title = json.str(s, "title"),
+        // a fork's head may be an event of its parent (imported first)
+        .head = json.str(s, "head"),
+    });
+    for (json.items(events)) |e| {
         try k.store.insertRaw(.{
             .id = json.str(e, "id"),
             .parent_id = json.str(e, "parent_id"),
@@ -69,9 +109,6 @@ pub fn importSession(k: *Kernel, a: Allocator, data: []const u8, cwd_override: [
             .payload = try json.stringify(a, json.get(e, "payload") orelse .null),
         });
     }
-    k.store.setHead(sid, json.str(s, "head")) catch {};
-    k.store.setTitle(sid, json.str(s, "title"));
-    return sid;
 }
 
 // ---- tree rendering ---------------------------------------------------------------
@@ -105,6 +142,12 @@ pub fn eventSummary(a: Allocator, ev: Event, max: usize) []const u8 {
     if (eql(u8, k, "compaction")) return std.fmt.allocPrint(a, "summary of {d} tokens", .{json.int(v, "replaced_tokens")}) catch "";
     if (eql(u8, k, "inner_tool_call")) return std.fmt.allocPrint(a, "{s} via {s}", .{ json.str(v, "name"), json.str(v, "origin") }) catch "";
     if (eql(u8, k, "plugin_load") or eql(u8, k, "plugin_unload")) return json.str(v, "name");
+    if (eql(u8, k, "agent_spawn")) return std.fmt.allocPrint(a, "{s}{s} · {s} → {s}", .{
+        json.str(v, "agent"), if (json.boolean(v, "background")) " (background)" else "", util.firstLine(json.str(v, "description"), 50), json.str(v, "child"),
+    }) catch "";
+    if (eql(u8, k, "agent_report")) return std.fmt.allocPrint(a, "{s} {s} ({s}): {s}", .{
+        json.str(v, "agent"), json.str(v, "agent_id"), json.str(v, "status"), util.firstLine(json.str(v, "report"), max -| 50),
+    }) catch "";
     return util.firstLine(ev.payload, max);
 }
 
@@ -124,8 +167,11 @@ pub fn renderStoreTree(store: *Store, a: Allocator, sid: []const u8, w: *Io.Writ
     const events = try store.allEvents(a, info.id);
     var children: std.array_hash_map.String(std.ArrayList(usize)) = .empty;
     var roots: std.ArrayList(usize) = .empty;
+    var own: std.array_hash_map.String(void) = .empty;
+    for (events) |ev| try own.put(a, ev.id, {});
     for (events, 0..) |ev, i| {
-        if (ev.parent_id.len == 0) {
+        // a forked sub-agent's first event hangs off its parent's tree
+        if (ev.parent_id.len == 0 or !own.contains(ev.parent_id)) {
             try roots.append(a, i);
         } else {
             const gop = try children.getOrPut(a, ev.parent_id);
@@ -164,4 +210,9 @@ pub fn renderStoreTree(store: *Store, a: Allocator, sid: []const u8, w: *Io.Writ
     };
     const walker: Walker = .{ .a = a, .w = w, .events = events, .children = &children, .on_head = &on_head, .head = info.head };
     for (roots.items) |r| try walker.walk(r, 0);
+    const kids = try store.children(a, info.id);
+    if (kids.len > 0) {
+        try w.writeAll("sub-agents (oi log <id>):\n");
+        for (kids) |c| try w.print("  {s}  {s: <10} {d: >3} events  {s}\n", .{ c.id, c.agent, c.n_events, util.firstLine(c.title, 60) });
+    }
 }

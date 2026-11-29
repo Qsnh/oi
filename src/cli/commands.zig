@@ -146,16 +146,19 @@ pub fn serve(c: Ctx) !u8 {
 
 pub fn replay(c: Ctx) !u8 {
     if (c.rest.len < 1) {
-        std.debug.print("usage: oi replay <session> [--plugin a.js ...] [--vs b.js ...]\n", .{});
+        std.debug.print("usage: oi replay <session> [--plugin a.js ...] [--vs b.js ...] [--deep]\n", .{});
         return 2;
     }
     const sid = try resolveSession(c, c.rest[0]) orelse return err("no such session", .{});
     var a: std.ArrayList([]const u8) = .empty;
     var b: std.ArrayList([]const u8) = .empty;
     var has_vs = false;
+    var deep = false;
     var i: usize = 1;
     while (i < c.rest.len) : (i += 1) {
-        if (std.mem.eql(u8, c.rest[i], "--plugin")) {
+        if (std.mem.eql(u8, c.rest[i], "--deep")) {
+            deep = true;
+        } else if (std.mem.eql(u8, c.rest[i], "--plugin")) {
             if (i + 1 < c.rest.len) try a.append(c.arena, c.rest[i + 1]);
             i += 1;
         } else if (std.mem.eql(u8, c.rest[i], "--vs")) {
@@ -164,7 +167,7 @@ pub fn replay(c: Ctx) !u8 {
             i += 1;
         }
     }
-    return oi.replay.main(c.k, c.arena, sid, a.items, b.items, has_vs);
+    return oi.replay.main(c.k, c.arena, sid, a.items, b.items, has_vs, deep);
 }
 
 // ---- doctor -------------------------------------------------------------------------

@@ -27,7 +27,7 @@ const usage =
     \\  oi rewind <event> [-s session]  move the head to an earlier event (next turn branches)
     \\  oi checkpoint export <session> [file]
     \\  oi checkpoint import <file>     restore a session exported elsewhere
-    \\  oi replay <session> [--plugin a.js ...] [--vs b.js ...]
+    \\  oi replay <session> [--plugin a.js ...] [--vs b.js ...] [--deep]
     \\                                  re-run a recorded session against other plugins
     \\  oi rpc                          JSON-RPC 2.0 (ACP) agent over stdio
     \\  oi serve [--port N]             local HTTP daemon (OpenAPI 3.1 + SSE)
@@ -195,7 +195,7 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
         return 1;
     };
     const stdin_tty = Io.File.stdin().isTty(io) catch false;
-    if (stdin_tty or term.exists()) k.asker = .init(&line, LineClient.ask);
+    if (stdin_tty or term.exists()) k.asker = .init(&line, LineClient.ask, null);
     term.installSigint(repl.sigintCancels);
 
     var sid: []const u8 = "";
@@ -226,6 +226,8 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
         if (sid.len == 0) sid = try k.newSession(arena);
         repl.busy.store(true, .seq_cst);
         const res = oi.agent.prompt(k, arena, sid, cli.prompt);
+        // one-shot: background agents report back (and the session reacts) before we exit
+        oi.agent.waitIdle(k, sid);
         repl.busy.store(false, .seq_cst);
         line.endLine();
         if (res.err.len > 0) {
@@ -310,6 +312,7 @@ const LineClient = struct {
     fn sink(c: *LineClient, u: Kernel.Update) void {
         const dim = if (c.tty) "\x1b[2m" else "";
         const reset = if (c.tty) "\x1b[0m" else "";
+        if (u.depth > 0) return c.agentLine(u, dim, reset);
         switch (u.kind) {
             .text => {
                 c.stopThink();
@@ -360,12 +363,47 @@ const LineClient = struct {
                 std.debug.print("{s}error: {s}{s}\n", .{ if (c.tty) "\x1b[31m" else "", u.text, reset });
             },
             .turn_end => c.endThink(),
+            .agent_start, .agent_end, .agent_status, .turn_start => {},
         }
     }
 
-    /// Approval on the controlling terminal (the line mode's Asker).
-    fn ask(c: *LineClient, sid: []const u8, tool: []const u8, summary: []const u8) Kernel.AskAnswer {
-        _ = sid;
+    /// A sub-agent's activity: one dim line per start, tool call and end
+    /// (its text stays out of the transcript; the parent gets the report).
+    fn agentLine(c: *LineClient, u: Kernel.Update, dim: []const u8, reset: []const u8) void {
+        const indent = "        ";
+        const pad = indent[0..@min(indent.len, 2 * @as(usize, u.depth))];
+        switch (u.kind) {
+            .agent_start => {
+                c.endThink();
+                if (!c.at_bol) c.print("\n");
+                std.debug.print("{s}{s}◆{s} {s}{s}{s} {s}{s} · {s}{s}\n", .{ pad, if (c.tty) "\x1b[35m" else "", reset, if (c.tty) "\x1b[1m" else "", u.agent, reset, dim, util.firstLine(u.text, 100), u.session_id, reset });
+            },
+            .tool_call => {
+                c.endThink();
+                if (!c.at_bol) c.print("\n");
+                std.debug.print("{s}{s}  {s}: {s} {s}{s}\n", .{ pad, dim, u.agent, u.tool_name, util.firstLine(u.text, 100), reset });
+            },
+            .agent_end => {
+                c.endThink();
+                if (!c.at_bol) c.print("\n");
+                var b: [32]u8 = undefined;
+                std.debug.print("{s}{s}  {s} done: {s} · {s} tokens · ${d:.2}{s}\n", .{ pad, dim, u.agent, u.text, util.humanTokens(&b, u.tokens_in + u.tokens_out), u.cost_usd, reset });
+            },
+            .agent_status, .notice => std.debug.print("{s}{s}  {s}: {s}{s}\n", .{ pad, dim, u.agent, u.text, reset }),
+            .@"error" => std.debug.print("{s}{s}  {s}: error: {s}{s}\n", .{ pad, if (c.tty) "\x1b[31m" else "", u.agent, u.text, reset }),
+            .text, .thinking, .tool_result, .turn_end, .turn_start => {},
+        }
+    }
+
+    /// Approval on the controlling terminal (the line mode's Asker). It
+    /// answers before returning: other agents wait while the user decides.
+    fn ask(c: *LineClient, k: *Kernel, q: Kernel.Ask) void {
+        var buf: [1024]u8 = undefined;
+        const summary = if (q.label.len > 0) (std.fmt.bufPrint(&buf, "[{s}] {s}", .{ q.label, q.summary }) catch q.summary) else q.summary;
+        k.answer(q.id, c.askTty(q.tool, summary));
+    }
+
+    fn askTty(c: *LineClient, tool: []const u8, summary: []const u8) Kernel.AskAnswer {
         c.endThink();
         const tty = term.open() orelse return .no;
         defer term.close(tty);
@@ -433,6 +471,8 @@ fn lineLoop(k: *Kernel, arena: Allocator, line: *LineClient, s: *repl.Session) !
         const start = util.monoMs(k.io);
         repl.busy.store(true, .seq_cst);
         const res = oi.agent.prompt(k, ta, s.sid, try ta.dupe(u8, text));
+        // line mode reads stdin blocking: let background agents finish first
+        oi.agent.waitIdle(k, s.sid);
         repl.busy.store(false, .seq_cst);
         line.endLine();
         if (res.err.len > 0) std.debug.print("\x1b[31merror: {s}\x1b[0m\n", .{res.err});

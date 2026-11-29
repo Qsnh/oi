@@ -12,6 +12,7 @@ const json = @import("json.zig");
 const util = @import("util.zig");
 const sse = @import("sse.zig");
 const Kernel = @import("Kernel.zig");
+const Cancel = @import("Scope.zig").Cancel;
 const version = @import("build_options").version;
 
 pub const Header = http.Header;
@@ -67,11 +68,11 @@ pub fn client(k: *Kernel) *http.Client {
 
 /// POSTs `body` and parses a 2xx response as Server-Sent Events, calling
 /// `handler` for each event (on this thread). Allocations go to `a`.
-pub fn post(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header, body: []const u8, handler: sse.Handler) Stream {
+pub fn post(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header, body: []const u8, handler: sse.Handler, cancel: *const Cancel) Stream {
     var out: Stream = .{};
-    postInner(k, a, url, headers, body, handler, &out) catch |e| switch (e) {
+    postInner(k, a, url, headers, body, handler, &out, cancel) catch |e| switch (e) {
         error.Canceled => out.cancelled = true,
-        else => if (k.cancelled()) {
+        else => if (cancel.requested()) {
             out.cancelled = true;
         } else if (out.net_err.len == 0) {
             out.net_err = std.fmt.allocPrint(a, "network error: {s}", .{@errorName(e)}) catch "network error";
@@ -80,7 +81,7 @@ pub fn post(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header, 
     return out;
 }
 
-fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header, body: []const u8, handler: sse.Handler, out: *Stream) !void {
+fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header, body: []const u8, handler: sse.Handler, out: *Stream, cancel: *const Cancel) !void {
     const uri = std.Uri.parse(url) catch {
         out.net_err = try std.fmt.allocPrint(a, "invalid URL {s}", .{url});
         return;
@@ -137,7 +138,7 @@ fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header,
         const chunk = r.buffered();
         if (success) try parser.feed(chunk) else if (raw.items.len < 1 << 20) try raw.appendSlice(a, chunk);
         r.tossBuffered();
-        if (k.cancelled()) return error.Canceled;
+        if (cancel.requested()) return error.Canceled;
     }
     if (success) try parser.finish() else out.err_body = raw.items;
 }

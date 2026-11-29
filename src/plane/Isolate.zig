@@ -21,6 +21,7 @@ const util = @import("../util.zig");
 const tools = @import("../tools.zig");
 const dispatch = @import("../dispatch.zig");
 const Kernel = @import("../Kernel.zig");
+const Scope = @import("../Scope.zig");
 const Plane = @import("plane.zig").Plane;
 const Cont = Kernel.Cont;
 const Result = Kernel.Result;
@@ -46,8 +47,9 @@ fns: std.ArrayList(js.Value) = .empty,
 resolvers: std.ArrayList(*Resolver) = .empty,
 /// console.log output (Codemode).
 logs: std.ArrayList(u8) = .empty,
-/// Session the isolate's tool calls belong to (gpa-owned; "" = current).
-sid: []const u8 = "",
+/// The agent a Codemode isolate's tool calls belong to (retained); plugin
+/// isolates have none and name a session per call.
+scope: ?*Scope = null,
 /// Tool calls made through the host (Codemode reports the count).
 calls: u32 = 0,
 
@@ -138,7 +140,7 @@ const Heap = struct {
 
 fn interrupt(_: ?*js.Context, op: ?*anyopaque) callconv(.c) c_int {
     const inst: *Isolate = @ptrCast(@alignCast(op.?));
-    if (inst.k.cancelled()) return 1;
+    if (inst.cancelRequested()) return 1;
     if (inst.deadline_ms != 0 and util.monoMs(inst.k.io) > inst.deadline_ms) return 1;
     return 0;
 }
@@ -220,19 +222,25 @@ pub fn destroy(inst: *Isolate) usize {
     const leaked = inst.heap.used;
     inst.logs.deinit(gpa);
     gpa.free(inst.name);
-    if (inst.sid.len > 0) gpa.free(inst.sid);
+    if (inst.scope) |s| s.release();
     gpa.destroy(inst);
     return leaked;
+}
+
+fn cancelRequested(inst: *const Isolate) bool {
+    if (inst.scope) |s| return s.cancel.requested();
+    return inst.k.cancelled();
 }
 
 pub fn memUsage(inst: *const Isolate) MemUsage {
     return .{ .used = inst.heap.used, .peak = inst.heap.peak, .cap = inst.heap.cap };
 }
 
-pub fn setSession(inst: *Isolate, sid: []const u8) Allocator.Error!void {
-    if (inst.sid.len > 0) inst.k.gpa.free(inst.sid);
-    inst.sid = "";
-    if (sid.len > 0) inst.sid = try inst.k.gpa.dupe(u8, sid);
+/// Binds the isolate's tool calls to an agent scope (retained until destroy).
+pub fn setScope(inst: *Isolate, s: *Scope) void {
+    s.retain();
+    if (inst.scope) |old| old.release();
+    inst.scope = s;
 }
 
 /// Called before QuickJS runs on this thread at a possibly different stack
@@ -538,6 +546,12 @@ fn hostSync(inst: *Isolate, ctx: *js.Context, args: []const js.Value, _: c_int) 
         if (inst.plane) |p| p.registerPrompt(inst.handle, json.str(v, "id"), json.str(v, "text")) catch return js.throwError(ctx, "out of memory");
         return js.undefined_value;
     }
+    if (eql(u8, op, "agent") and inst.kind == .plugin) {
+        const v = json.parseOrNull(a, payload) orelse return js.throwError(ctx, "registerAgent: spec must be JSON");
+        const p = inst.plane orelse return js.throwError(ctx, "registerAgent: not a plugin");
+        if (p.registerAgent(inst.handle, v)) |e| return js.throwError(ctx, e);
+        return js.undefined_value;
+    }
     if (eql(u8, op, "config")) {
         const s = std.fmt.allocPrint(a, "{{\"cwd\":{f},\"model\":{f},\"mode\":{f},\"plugin\":{f}}}", .{
             json.fmtString(k.cfg.cwd), json.fmtString(k.cfg.model), json.fmtString(k.cfg.mode.name()), json.fmtString(inst.name),
@@ -577,8 +591,11 @@ fn hostCall(inst: *Isolate, ctx: *js.Context, args: []const js.Value, _: c_int) 
     if (inst.kind == .codemode and std.mem.eql(u8, name, "codemode")) return fail(inst, ctx, p, r, "codemode cannot call itself");
     const input = json.get(v, "input") orelse json.emptyObject();
     inst.calls += 1;
-    const sid = ra.dupe(u8, if (inst.sid.len > 0) inst.sid else k.current_sid) catch return fail(inst, ctx, p, r, "out of memory");
-    const dc: dispatch.Ctx = .{ .sid = sid, .origin = if (inst.kind == .codemode) .codemode else .plugin };
+    // Codemode calls run as its agent; a plugin names the session it acts
+    // for ({session_id}) and runs under that session's live agent, or the
+    // kernel's sessionless base scope.
+    const scope = inst.scope orelse (k.scopeOf(json.str(v, "session_id")) orelse k.base);
+    const dc: dispatch.Ctx = .{ .scope = scope, .origin = if (inst.kind == .codemode) .codemode else .plugin };
     // Dispatch on the next pump tick, never re-entrantly inside JS.
     dispatch.startDeferred(k, dc, name, input, .init(r, Resolver.done));
     return p;
@@ -630,9 +647,15 @@ const plugin_prelude =
     \\    },
     \\    on(hook, fn) { register("hook", JSON.stringify({ hook }), fn); },
     \\    registerPrompt(id, text) { sync("prompt", JSON.stringify({ id: String(id), text: String(text) })); },
+    \\    // A sub-agent profile: {name, description, prompt?, tools?, mode?, model?, effort?, max_steps?, context?, isolation?, background?, spawn?}
+    \\    registerAgent(spec) {
+    \\      if (!spec || typeof spec.name !== "string") throw new TypeError("registerAgent: spec.name is required");
+    \\      sync("agent", JSON.stringify(spec));
+    \\    },
     \\    tools: Object.freeze({
-    \\      // -> Promise<{content: string, is_error: boolean}>; gated like any other call
-    \\      call: (name, input) => call("tool.call", JSON.stringify({ name, input: input ?? {} })),
+    \\      // -> Promise<{content: string, is_error: boolean}>; gated like any other call.
+    \\      // opts.session_id: the session to act for (its agent's permissions apply).
+    \\      call: (name, input, opts) => call("tool.call", JSON.stringify({ name, input: input ?? {}, session_id: opts?.session_id ?? "" })),
     \\    }),
     \\  });
     \\})(__host_sync, __host_call, __host_register);

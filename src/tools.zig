@@ -150,8 +150,8 @@ pub const BashParams = struct {
     argv: []const []const u8,
     env: *const std.process.Environ.Map,
     timeout_ms: u32,
-    /// Set by Ctrl+C / ACP cancel.
-    cancel: *const std.atomic.Value(bool),
+    /// The calling agent's cancel token (Ctrl+C, ACP cancel, parent cancel).
+    cancel: *const @import("Scope.zig").Cancel,
 };
 
 /// Runs a command with stdout and stderr merged into one pipe, under a
@@ -214,7 +214,7 @@ pub fn bash(a: Allocator, bp: BashParams) Output {
             timed_out = true;
             break;
         }
-        if (bp.cancel.load(.seq_cst)) {
+        if (bp.cancel.requested()) {
             cancelled = true;
             break;
         }

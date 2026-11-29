@@ -1,55 +1,134 @@
-//! `oi rpc`: an Agent Client Protocol (ACP) agent over stdio, JSON-RPC 2.0
-//! with newline-delimited messages. A reader job owns stdin so that
-//! `session/cancel` and permission replies are seen while a turn runs on
-//! the main thread; all writes to stdout are serialised.
+//! `oi rpc`: an Agent Client Protocol agent over stdio, ACP v2 (Preview,
+//! schema v2.0.0-beta.4): JSON-RPC 2.0 with newline-delimited messages.
 //!
-//! Methods: initialize, session/new, session/load, session/prompt,
-//! session/set_model, session/cancel (notification), plus oi/* extensions
-//! (oi/models, oi/sessions, oi/tree, oi/rewind, oi/checkpoint/export,
-//! oi/checkpoint/import). Agent -> client: session/update notifications and
-//! session/request_permission requests.
+//! A reader job owns stdin and queues every line; the main thread handles
+//! them between kernel pumps, so any number of sessions (and their
+//! sub-agents) run at once while requests keep being answered.
+//!
+//! Prompt lifecycle (v2): `session/prompt` answers `{messageId}` as soon as
+//! the user message is inserted; progress arrives as `session/update`
+//! notifications (`state_update` running → idle with the stop reason).
+//! A prompt sent while the session is busy is held and inserted when the
+//! current work ends. Updates are upserts keyed by id (`tool_call_update`
+//! creates a tool call on first sight).
+//!
+//! Sub-agents are child sessions: announced with `subagent_update` on the
+//! parent before anything carries their id, then reported with ordinary
+//! updates under the child's sessionId (the parent's `agent` tool call links
+//! to it with `session` content). A child accepts only `session/cancel`.
+//!
+//! Methods: initialize, session/new, session/list, session/resume,
+//! session/close, session/prompt, session/cancel, session/set_config_option,
+//! plus `_oi/*` extensions (tree, rewind, checkpoint export/import, models).
+//! Agent -> client: session/update, session/request_permission,
+//! $/cancel_request.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("json.zig");
 const util = @import("util.zig");
+const config = @import("config.zig");
 const agent = @import("agent.zig");
 const checkpoint = @import("checkpoint.zig");
 const dispatch = @import("dispatch.zig");
 const plane = @import("plane/plane.zig");
+const catalog = @import("catalog.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
+const Turn = @import("Turn.zig");
 const version = @import("build_options").version;
 
-pub const protocol_version = 1;
+pub const protocol_version = 2;
 
-/// JSON-RPC error codes.
+/// JSON-RPC / ACP error codes.
 const Code = struct {
     const parse_error = -32700;
+    const invalid_request = -32600;
     const method_not_found = -32601;
     const invalid_params = -32602;
     const internal = -32603;
+    const request_cancelled = -32800;
+    const resource_not_found = -32002;
+    const unsupported_version = -32022;
+};
+
+/// A session active on this connection (session/new or session/resume).
+const Sess = struct {
+    rpc: *Rpc,
+    id: []const u8,
+    cwd: []const u8,
+    model: catalog.Model,
+    effort: []const u8,
+    /// The turn this connection started (null: idle, or a turn the kernel
+    /// started on its own, which the sink reports).
+    turn: ?*Turn = null,
+    /// Prompts received while busy, inserted in order when the work ends.
+    held: std.ArrayList(Held) = .empty,
+    arena: std.heap.ArenaAllocator,
+
+    const Held = struct {
+        /// The request id as JSON (gpa).
+        id: []u8,
+        text: []u8,
+        blocks: []u8,
+        key: []u8,
+    };
+
+    fn freeHeld(s: *Sess, h: Held) void {
+        const gpa = s.rpc.k.gpa;
+        gpa.free(h.id);
+        gpa.free(h.text);
+        gpa.free(h.blocks);
+        gpa.free(h.key);
+    }
 };
 
 const Rpc = struct {
     k: *Kernel,
     io: Io,
+    gpa: Allocator,
     out_mu: Io.Mutex = .init,
     in_mu: Io.Mutex = .init,
-    in_cond: Io.Condition = .init,
-    /// Requests and notifications for the main thread (owned by k.gpa).
+    /// Lines from stdin for the main thread (gpa).
     inbox: std.ArrayList([]u8) = .empty,
-    /// Replies to our own requests (session/request_permission).
-    responses: std.ArrayList([]u8) = .empty,
     eof: bool = false,
+    initialized: bool = false,
+    /// A request other than initialize was handled (initialize is then final).
+    started: bool = false,
     next_id: u32 = 0,
+    sessions: std.StringHashMapUnmanaged(*Sess) = .empty,
+    /// Our session/request_permission request id -> kernel ask id.
+    perms: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// kernel ask id -> (request id, session) for $/cancel_request and state.
+    asks: std.AutoHashMapUnmanaged(u32, AskInfo) = .empty,
+    /// `agent` tool call id -> child session id (gpa), for `session` content.
+    agent_calls: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    const AskInfo = struct { req: u32, sid: []const u8 };
 
     fn deinit(r: *Rpc) void {
-        for (r.inbox.items) |l| r.k.gpa.free(l);
-        for (r.responses.items) |l| r.k.gpa.free(l);
-        r.inbox.deinit(r.k.gpa);
-        r.responses.deinit(r.k.gpa);
+        const gpa = r.gpa;
+        for (r.inbox.items) |l| gpa.free(l);
+        r.inbox.deinit(gpa);
+        var it = r.sessions.valueIterator();
+        while (it.next()) |s| {
+            for (s.*.held.items) |h| s.*.freeHeld(h);
+            s.*.held.deinit(gpa);
+            s.*.arena.deinit();
+            gpa.destroy(s.*);
+        }
+        r.sessions.deinit(gpa);
+        r.perms.deinit(gpa);
+        var ai = r.asks.valueIterator();
+        while (ai.next()) |x| gpa.free(x.sid);
+        r.asks.deinit(gpa);
+        var ac = r.agent_calls.iterator();
+        while (ac.next()) |e| {
+            gpa.free(e.key_ptr.*);
+            gpa.free(e.value_ptr.*);
+        }
+        r.agent_calls.deinit(gpa);
     }
 };
 
@@ -60,11 +139,11 @@ pub fn serve(k: *Kernel) u8 {
         std.debug.print("oi rpc: {s}\n", .{diag.message()});
         return 1;
     };
-    var r: Rpc = .{ .k = k, .io = k.io };
+    var r: Rpc = .{ .k = k, .io = k.io, .gpa = k.gpa };
     defer r.deinit();
     const sink_id = k.subscribe(.init(&r, sink));
     defer k.unsubscribe(sink_id);
-    k.asker = .init(&r, ask);
+    k.asker = .init(&r, ask, dismiss);
     defer k.asker = null;
 
     var reader = k.io.concurrent(readLoop, .{&r}) catch {
@@ -75,30 +154,28 @@ pub fn serve(k: *Kernel) u8 {
 
     while (true) {
         r.in_mu.lockUncancelable(r.io);
-        while (r.inbox.items.len == 0 and !r.eof) {
-            // Wake up now and then so the plane can run timers between requests.
-            r.in_cond.waitTimeout(r.io, &r.in_mu, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
-            if (r.inbox.items.len == 0 and !r.eof) {
-                r.in_mu.unlock(r.io);
-                k.pumpOnce();
-                r.in_mu.lockUncancelable(r.io);
-            }
+        var batch = r.inbox;
+        r.inbox = .empty;
+        const eof = r.eof;
+        r.in_mu.unlock(r.io);
+        for (batch.items) |line| {
+            var arena: std.heap.ArenaAllocator = .init(k.gpa);
+            defer arena.deinit();
+            handle(&r, arena.allocator(), line);
+            k.gpa.free(line);
         }
-        if (r.inbox.items.len == 0) {
-            r.in_mu.unlock(r.io);
+        batch.deinit(k.gpa);
+        if (eof) {
+            // the connection ended: stop its work
+            k.requestCancel();
+            agent.waitIdleAll(k, 5000);
             return 0;
         }
-        const line = r.inbox.orderedRemove(0);
-        r.in_mu.unlock(r.io);
-        defer k.gpa.free(line);
-        var arena: std.heap.ArenaAllocator = .init(k.gpa);
-        defer arena.deinit();
-        handle(&r, arena.allocator(), line);
+        k.pumpFor(50);
     }
 }
 
-/// Reader job: splits stdin into lines and routes them. `session/cancel` is
-/// applied right here so it takes effect while a turn is running.
+/// Reader job: splits stdin into lines and queues them.
 fn readLoop(r: *Rpc) void {
     const gpa = r.k.gpa;
     var buf: [64 * 1024]u8 = undefined;
@@ -108,42 +185,25 @@ fn readLoop(r: *Rpc) void {
     while (true) {
         line.clearRetainingCapacity();
         const at_end = blk: {
-            _ = fr.interface.streamDelimiter(&line.writer, '\n') catch |e| switch (e) {
-                error.EndOfStream => break :blk true,
-                else => break :blk true,
-            };
+            _ = fr.interface.streamDelimiter(&line.writer, '\n') catch break :blk true;
             fr.interface.toss(1);
             break :blk false;
         };
         const text = util.trimSpace(line.written());
-        if (text.len > 0) route(r, text);
+        if (text.len > 0) {
+            if (gpa.dupe(u8, text)) |copy| {
+                r.in_mu.lockUncancelable(r.io);
+                r.inbox.append(gpa, copy) catch gpa.free(copy);
+                r.in_mu.unlock(r.io);
+                r.k.wake();
+            } else |_| {}
+        }
         if (at_end) break;
     }
     r.in_mu.lockUncancelable(r.io);
     r.eof = true;
     r.in_mu.unlock(r.io);
-    r.in_cond.broadcast(r.io);
-}
-
-fn route(r: *Rpc, text: []const u8) void {
-    const gpa = r.k.gpa;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const v = json.parseOrNull(arena.allocator(), text);
-    const method = if (v) |x| json.str(x, "method") else "";
-    if (v != null and std.mem.eql(u8, method, "session/cancel")) {
-        r.k.requestCancel();
-        return;
-    }
-    const copy = gpa.dupe(u8, text) catch return;
-    r.in_mu.lockUncancelable(r.io);
-    // A message without a method but with an id answers one of our requests;
-    // anything unparseable goes to the main thread for a parse error.
-    const is_response = v != null and method.len == 0 and json.get(v.?, "id") != null;
-    const list = if (is_response) &r.responses else &r.inbox;
-    list.append(gpa, copy) catch gpa.free(copy);
-    r.in_mu.unlock(r.io);
-    r.in_cond.broadcast(r.io);
+    r.k.wake();
 }
 
 // ---- output -----------------------------------------------------------------
@@ -158,7 +218,7 @@ fn write(r: *Rpc, msg: []const u8) void {
 
 /// Formats one message and writes it as a line.
 fn send(r: *Rpc, comptime fmt: []const u8, args: anytype) void {
-    var aw: Io.Writer.Allocating = .init(r.k.gpa);
+    var aw: Io.Writer.Allocating = .init(r.gpa);
     defer aw.deinit();
     aw.writer.print(fmt, args) catch return;
     write(r, aw.written());
@@ -178,7 +238,21 @@ const Request = struct {
         const id = q.id orelse return;
         send(q.r, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":{d},\"message\":{f}}}}}", .{ json.fmtValue(id), code, json.fmtString(msg) });
     }
+
+    fn failData(q: Request, code: i32, msg: []const u8, comptime data_fmt: []const u8, args: anytype) void {
+        const id = q.id orelse return;
+        send(q.r, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":{d},\"message\":{f},\"data\":" ++ data_fmt ++ "}}}}", .{ json.fmtValue(id), code, json.fmtString(msg) } ++ args);
+    }
 };
+
+/// Replies to a request whose id was stored as JSON text.
+fn replyRaw(r: *Rpc, id_json: []const u8, comptime fmt: []const u8, args: anytype) void {
+    send(r, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":" ++ fmt ++ "}}", .{id_json} ++ args);
+}
+
+fn failRaw(r: *Rpc, id_json: []const u8, code: i32, msg: []const u8) void {
+    send(r, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":{f}}}}}", .{ id_json, code, json.fmtString(msg) });
+}
 
 fn update(r: *Rpc, sid: []const u8, comptime fmt: []const u8, args: anytype) void {
     send(r, "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":{f},\"update\":" ++ fmt ++ "}}}}", .{json.fmtString(sid)} ++ args);
@@ -189,16 +263,18 @@ fn update(r: *Rpc, sid: []const u8, comptime fmt: []const u8, args: anytype) voi
 const Method = enum {
     initialize,
     @"session/new",
-    @"session/load",
+    @"session/list",
+    @"session/resume",
+    @"session/close",
     @"session/prompt",
-    @"session/set_model",
-    @"oi/set_model",
-    @"oi/models",
-    @"oi/sessions",
-    @"oi/tree",
-    @"oi/rewind",
-    @"oi/checkpoint/export",
-    @"oi/checkpoint/import",
+    @"session/cancel",
+    @"session/set_config_option",
+    @"$/cancel_request",
+    @"_oi/models",
+    @"_oi/tree",
+    @"_oi/rewind",
+    @"_oi/checkpoint/export",
+    @"_oi/checkpoint/import",
 };
 
 fn handle(r: *Rpc, a: Allocator, line: []const u8) void {
@@ -206,98 +282,179 @@ fn handle(r: *Rpc, a: Allocator, line: []const u8) void {
         write(r, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}");
         return;
     };
-    const q: Request = .{ .r = r, .id = json.get(v, "id") };
+    if (v == .array) {
+        write(r, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"batches are not supported\"}}");
+        return;
+    }
     const name = json.str(v, "method");
+    // a reply to one of our requests (session/request_permission)
+    if (name.len == 0) return onResponse(r, a, v);
+    const q: Request = .{ .r = r, .id = if (json.get(v, "id")) |id| (if (id == .null) null else id) else null };
     const params = json.get(v, "params") orelse json.emptyObject();
     const method = std.meta.stringToEnum(Method, name) orelse {
         const msg = std.fmt.allocPrint(a, "method not found: {s}", .{name}) catch "method not found";
         return q.fail(Code.method_not_found, msg);
     };
+    if (method == .initialize) {
+        if (r.started) return q.fail(Code.invalid_request, "initialize must come before any other request");
+    } else {
+        if (!r.initialized) return q.fail(Code.invalid_request, "initialize first");
+        r.started = true;
+    }
     handleMethod(r, a, q, method, params) catch q.fail(Code.internal, "out of memory");
 }
 
 fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.Value) Allocator.Error!void {
     const k = r.k;
     switch (method) {
-        .initialize => q.reply(
-            "{{\"protocolVersion\":{d},\"agentCapabilities\":{{\"loadSession\":true,\"promptCapabilities\":{{\"image\":false,\"audio\":false,\"embeddedContext\":true}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}}}},\"authMethods\":[],\"agentInfo\":{{\"name\":\"oi\",\"version\":{f}}}}}",
-            .{ protocol_version, json.fmtString(version) },
-        ),
-        .@"session/new" => {
-            const sid = k.store.createSession(a, json.strOr(params, "cwd", k.cfg.cwd), null) catch return q.fail(Code.internal, k.store.errmsg());
-            q.reply("{{\"sessionId\":{f}}}", .{json.fmtString(sid)});
-        },
-        .@"session/load" => {
-            const info = (k.store.getSession(a, json.str(params, "sessionId")) catch null) orelse return q.fail(Code.invalid_params, "unknown sessionId");
-            try replayHistory(r, a, info);
-            // a loaded session continues on its last model (session/set_model overrides)
-            const m = k.sessionLastModel(a, info.id);
-            if (m.len > 0 and !std.mem.eql(u8, m, k.cfg.model)) {
-                var d: Kernel.Diagnostic = .{};
-                k.setModel(m, &d) catch {};
+        .initialize => {
+            const pv = json.get(params, "protocolVersion") orelse return q.fail(Code.invalid_params, "protocolVersion is required");
+            if (pv != .integer or pv.integer < 0 or pv.integer > 65535) return q.fail(Code.invalid_params, "protocolVersion must be an integer in 0..65535");
+            if (pv.integer < protocol_version) {
+                return q.failData(Code.unsupported_version, "Unsupported protocol version", "{{\"requested\":{d},\"supported\":[{d}]}}", .{ pv.integer, protocol_version });
             }
-            q.reply("null", .{});
+            r.initialized = true;
+            q.reply("{{\"protocolVersion\":{d},\"info\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}},\"capabilities\":{{\"session\":{{\"prompt\":{{\"embeddedContext\":{{}}}}}}}}}}", .{ protocol_version, json.fmtString(version) });
         },
-        .@"session/prompt" => {
-            const info = (k.store.getSession(a, json.str(params, "sessionId")) catch null) orelse return q.fail(Code.invalid_params, "unknown sessionId");
-            const text = try promptText(a, params);
-            const res = agent.prompt(k, a, info.id, text);
-            if (res.err.len > 0 and std.mem.eql(u8, res.stop_reason, "error")) return q.fail(Code.internal, res.err);
-            q.reply("{{\"stopReason\":\"{s}\"}}", .{stopReason(res.stop_reason)});
+        .@"session/new" => {
+            const cwd = json.strOr(params, "cwd", k.cfg.cwd);
+            if (!std.fs.path.isAbsolute(cwd)) return q.fail(Code.invalid_params, "cwd must be an absolute path");
+            const sid = k.store.createSession(a, cwd, .{}) catch return q.fail(Code.internal, k.store.errmsg());
+            const s = try activate(r, sid, cwd, k.model);
+            q.reply("{{\"sessionId\":{f},\"configOptions\":{s},\"availableCommands\":[]}}", .{ json.fmtString(sid), try configOptions(r, a, s) });
         },
-        .@"session/set_model", .@"oi/set_model" => {
-            const model = json.strOr(params, "modelId", json.str(params, "model"));
-            var d: Kernel.Diagnostic = .{};
-            k.setModel(model, &d) catch return q.fail(Code.invalid_params, d.message());
-            q.reply("{{\"modelId\":{f}}}", .{json.fmtString(k.cfg.model)});
+        .@"session/list" => {
+            const want_cwd = json.str(params, "cwd");
+            var b: std.ArrayList(u8) = .empty;
+            try b.appendSlice(a, "{\"sessions\":[");
+            const list = k.store.listSessions(a, 200) catch return q.fail(Code.internal, k.store.errmsg());
+            var n: usize = 0;
+            for (list) |s| {
+                if (want_cwd.len > 0 and !std.mem.eql(u8, s.cwd, want_cwd)) continue;
+                if (n > 0) try b.append(a, ',');
+                n += 1;
+                var ts: [32]u8 = undefined;
+                try b.print(a, "{{\"sessionId\":{f},\"cwd\":{f},\"title\":{f},\"updatedAt\":\"{s}\"}}", .{
+                    json.fmtString(s.id), json.fmtString(s.cwd), json.fmtString(s.title), rfc3339(&ts, lastActivity(k, a, s)),
+                });
+            }
+            try b.appendSlice(a, "]}");
+            q.reply("{s}", .{b.items});
         },
-        .@"oi/models" => {
-            var aw: Io.Writer.Allocating = .init(a);
-            const w = &aw.writer;
-            w.print("{{\"current\":{f},\"models\":[", .{json.fmtString(k.cfg.model)}) catch return error.OutOfMemory;
+        .@"session/resume" => {
+            const want = json.str(params, "sessionId");
+            const info = (k.store.getSession(a, want) catch null) orelse return notFound(q, want);
+            if (!std.mem.eql(u8, info.id, want)) return notFound(q, want);
+            if (info.parent_session.len > 0) return q.fail(Code.invalid_params, "a sub-agent session cannot be resumed");
+            // a resumed session continues on its last model
+            var model = k.model;
+            const last = k.sessionLastModel(a, info.id);
+            if (last.len > 0) if (k.catalog.resolve(last)) |m| {
+                model = m;
+            };
+            const s = r.sessions.get(info.id) orelse try activate(r, info.id, json.strOr(params, "cwd", info.cwd), model);
+            if (json.get(params, "replayFrom")) |rf| if (rf == .object and std.mem.eql(u8, json.str(rf, "type"), "start")) {
+                try replayHistory(r, a, info);
+                update(r, info.id, "{{\"sessionUpdate\":\"replay_complete\"}}", .{});
+            };
+            // current-state synchronization: announce children, then the state
+            announceChildren(r, a, info.id);
+            sendState(r, a, info.id, if (k.scopeOf(info.id) != null) "running" else "idle", "", "");
+            q.reply("{{\"configOptions\":{s},\"availableCommands\":[]}}", .{try configOptions(r, a, s)});
+        },
+        .@"session/close" => {
+            const sid = json.str(params, "sessionId");
+            // closing an unknown or already-closed session still succeeds
+            if (r.sessions.get(sid)) |s| {
+                dropHeld(r, s, "the session was closed");
+                _ = k.cancelSession(sid);
+                // background sub-agents stop with the session
+                for (k.agents.children.items) |c| if (std.mem.eql(u8, c.parent_sid, sid)) c.scope.cancel.set();
+                deactivate(r, sid);
+            }
+            q.reply("{{}}", .{});
+        },
+        .@"session/prompt" => try prompt(r, a, q, params),
+        .@"session/cancel" => {
+            const sid = json.str(params, "sessionId");
+            if (r.sessions.get(sid)) |s| {
+                dropHeld(r, s, "cancelled");
+                _ = k.cancelSession(sid);
+            } else if (isChild(r, a, sid)) {
+                // a child advertises cancel: stop just that sub-agent
+                _ = k.cancelSession(sid);
+            }
+            // notification: no reply
+        },
+        .@"session/set_config_option" => {
+            const sid = json.str(params, "sessionId");
+            const s = r.sessions.get(sid) orelse return if (isChild(r, a, sid)) q.fail(Code.invalid_params, "not permitted for a sub-agent session") else notFound(q, sid);
+            const id = json.str(params, "configId");
+            const value = json.str(params, "value");
+            if (std.mem.eql(u8, id, "model")) {
+                s.model = k.catalog.resolve(value) orelse return q.fail(Code.invalid_params, try std.fmt.allocPrint(a, "unknown model \"{s}\"", .{value}));
+            } else if (std.mem.eql(u8, id, "mode")) {
+                k.cfg.mode = config.PermissionMode.parse(value) orelse return q.fail(Code.invalid_params, "mode must be ask, auto or read-only");
+            } else if (std.mem.eql(u8, id, "effort")) {
+                for (config.effort_levels) |l| {
+                    if (std.mem.eql(u8, l, value)) break;
+                } else return q.fail(Code.invalid_params, "unknown effort level");
+                s.effort = try s.arena.allocator().dupe(u8, value);
+            } else return q.fail(Code.invalid_params, "unknown configId");
+            q.reply("{{\"configOptions\":{s}}}", .{try configOptions(r, a, s)});
+        },
+        .@"$/cancel_request" => {
+            // best effort: held prompts are dropped; everything else runs to completion
+            const want = json.get(params, "requestId") orelse return;
+            const want_text = try json.stringify(a, want);
+            var it = r.sessions.valueIterator();
+            while (it.next()) |sp| {
+                const s = sp.*;
+                var i: usize = 0;
+                while (i < s.held.items.len) {
+                    if (std.mem.eql(u8, s.held.items[i].id, want_text)) {
+                        const h = s.held.orderedRemove(i);
+                        failRaw(r, h.id, Code.request_cancelled, "request cancelled");
+                        s.freeHeld(h);
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+        },
+        .@"_oi/models" => {
+            var b: std.ArrayList(u8) = .empty;
+            try b.print(a, "{{\"current\":{f},\"models\":[", .{json.fmtString(k.cfg.model)});
             var n: usize = 0;
             for (k.catalog.providers.values()) |p| {
                 for (p.models.values()) |m| {
                     if (m.api == .unsupported) continue;
-                    if (n > 0) w.writeByte(',') catch return error.OutOfMemory;
-                    w.print("{{\"modelId\":{f},\"name\":{f},\"api\":\"{s}\",\"context\":{d}}}", .{
+                    if (n > 0) try b.append(a, ',');
+                    try b.print(a, "{{\"modelId\":{f},\"name\":{f},\"api\":\"{s}\",\"context\":{d}}}", .{
                         json.fmtString(try m.ref(a)), json.fmtString(m.name), m.api.name(), m.context_window,
-                    }) catch return error.OutOfMemory;
+                    });
                     n += 1;
                 }
             }
-            w.writeAll("]}") catch return error.OutOfMemory;
-            q.reply("{s}", .{aw.written()});
+            try b.appendSlice(a, "]}");
+            q.reply("{s}", .{b.items});
         },
-        .@"oi/sessions" => {
-            var aw: Io.Writer.Allocating = .init(a);
-            const w = &aw.writer;
-            w.writeAll("{\"sessions\":[") catch return error.OutOfMemory;
-            const list = k.store.listSessions(a, 50) catch return q.fail(Code.internal, k.store.errmsg());
-            for (list, 0..) |s, i| {
-                if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
-                w.print("{{\"sessionId\":{f},\"title\":{f},\"cwd\":{f},\"events\":{d}}}", .{
-                    json.fmtString(s.id), json.fmtString(s.title), json.fmtString(s.cwd), s.n_events,
-                }) catch return error.OutOfMemory;
-            }
-            w.writeAll("]}") catch return error.OutOfMemory;
-            q.reply("{s}", .{aw.written()});
-        },
-        .@"oi/tree" => {
+        .@"_oi/tree" => {
             var aw: Io.Writer.Allocating = .init(a);
             checkpoint.renderTree(k, a, json.str(params, "sessionId"), &aw.writer) catch |e| return q.fail(Code.invalid_params, errorText(e));
             q.reply("{{\"tree\":{f}}}", .{json.fmtString(aw.written())});
         },
-        .@"oi/rewind" => {
+        .@"_oi/rewind" => {
             const ev = (k.store.getEvent(a, json.str(params, "eventId")) catch null) orelse return q.fail(Code.invalid_params, "unknown eventId");
+            if (k.scopeOf(ev.session_id) != null) return q.fail(Code.invalid_params, "the session is busy");
             k.store.setHead(ev.session_id, ev.id) catch return q.fail(Code.internal, k.store.errmsg());
             q.reply("{{\"sessionId\":{f},\"head\":{f}}}", .{ json.fmtString(ev.session_id), json.fmtString(ev.id) });
         },
-        .@"oi/checkpoint/export" => {
+        .@"_oi/checkpoint/export" => {
             const data = checkpoint.exportSession(k, a, json.str(params, "sessionId")) catch |e| return q.fail(Code.invalid_params, errorText(e));
             q.reply("{s}", .{util.trimSpace(data)});
         },
-        .@"oi/checkpoint/import" => {
+        .@"_oi/checkpoint/import" => {
             const doc = try json.stringify(a, json.get(params, "checkpoint") orelse .null);
             const sid = checkpoint.importSession(k, a, doc, json.str(params, "cwd")) catch |e| return q.fail(Code.invalid_params, errorText(e));
             q.reply("{{\"sessionId\":{f}}}", .{json.fmtString(sid)});
@@ -305,24 +462,432 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
     }
 }
 
+fn notFound(q: Request, sid: []const u8) void {
+    q.failData(Code.resource_not_found, "unknown or inactive session", "{{\"sessionId\":{f}}}", .{json.fmtString(sid)});
+}
+
+fn activate(r: *Rpc, sid: []const u8, cwd: []const u8, model: catalog.Model) Allocator.Error!*Sess {
+    const gpa = r.gpa;
+    const s = try gpa.create(Sess);
+    s.* = .{ .rpc = r, .id = "", .cwd = "", .model = model, .effort = "", .arena = .init(gpa) };
+    const sa = s.arena.allocator();
+    s.id = try sa.dupe(u8, sid);
+    s.cwd = try sa.dupe(u8, cwd);
+    s.effort = try sa.dupe(u8, r.k.cfg.effort);
+    try r.sessions.put(gpa, s.id, s);
+    return s;
+}
+
+fn deactivate(r: *Rpc, sid: []const u8) void {
+    const kv = r.sessions.fetchRemove(sid) orelse return;
+    const s = kv.value;
+    if (s.turn) |t| {
+        // the cancelled turn ends without this session record
+        t.on_done = .init(t, struct {
+            fn done(tt: *Turn, _: *Kernel, _: Kernel.Result) void {
+                tt.destroy();
+            }
+        }.done);
+    }
+    for (s.held.items) |h| s.freeHeld(h);
+    s.held.deinit(r.gpa);
+    s.arena.deinit();
+    r.gpa.destroy(s);
+}
+
+fn isChild(r: *Rpc, a: Allocator, sid: []const u8) bool {
+    const info = (r.k.store.getSession(a, sid) catch null) orelse return false;
+    return info.parent_session.len > 0 and std.mem.eql(u8, info.id, sid);
+}
+
+// ---- prompts -----------------------------------------------------------------
+
+fn prompt(r: *Rpc, a: Allocator, q: Request, params: json.Value) Allocator.Error!void {
+    const k = r.k;
+    const sid = json.str(params, "sessionId");
+    const s = r.sessions.get(sid) orelse return if (isChild(r, a, sid)) q.fail(Code.invalid_params, "not permitted for a sub-agent session") else notFound(q, sid);
+    const blocks = json.get(params, "prompt") orelse return q.fail(Code.invalid_params, "prompt is required");
+    if (blocks != .array or blocks.array.items.len == 0) return q.fail(Code.invalid_params, "prompt must be a non-empty array of content blocks");
+    const text = promptText(a, blocks) catch |e| return switch (e) {
+        error.Unsupported => q.fail(Code.invalid_params, "unsupported content block (oi accepts text, resource_link and resource)"),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    const raw_key = json.str(params, "idempotencyKey");
+    if (raw_key.len > 255) return q.fail(Code.invalid_params, "idempotencyKey is longer than 255 characters");
+    const key = if (raw_key.len > 0) try keyDigest(a, sid, raw_key) else "";
+    // a retried submission: answer with the message it inserted
+    if (key.len > 0) if (findKey(k, a, sid, key)) |mid| return q.reply("{{\"messageId\":{f}}}", .{json.fmtString(mid)});
+
+    const id_json = try json.stringify(a, q.id orelse .null);
+    const blocks_json = try json.stringify(a, blocks);
+    if (s.turn != null or k.scopeOf(sid) != null) {
+        // busy: hold it until the current work ends
+        const gpa = r.gpa;
+        try s.held.append(gpa, .{ .id = try gpa.dupe(u8, id_json), .text = try gpa.dupe(u8, text), .blocks = try gpa.dupe(u8, blocks_json), .key = try gpa.dupe(u8, key) });
+        return;
+    }
+    startTurn(r, s, id_json, text, blocks_json, key);
+}
+
+/// Inserts a prompt: starts the turn, answers {messageId}, echoes the user
+/// message. The turn's state updates follow from the sink.
+fn startTurn(r: *Rpc, s: *Sess, id_json: []const u8, text: []const u8, blocks_json: []const u8, key: []const u8) void {
+    const k = r.k;
+    const t = agent.startPrompt(k, .{ .sid = s.id, .text = text, .model = s.model, .effort = s.effort, .key = key }, .init(s, turnDone)) catch |e| {
+        return failRaw(r, id_json, Code.internal, switch (e) {
+            error.Busy => "the session is busy",
+            error.OutOfMemory => "out of memory",
+            error.Store => k.store.errmsg(),
+        });
+    };
+    s.turn = t;
+    replyRaw(r, id_json, "{{\"messageId\":{f}}}", .{json.fmtString(t.user_event_id)});
+    update(r, s.id, "{{\"sessionUpdate\":\"user_message\",\"messageId\":{f},\"content\":{s}}}", .{ json.fmtString(t.user_event_id), blocks_json });
+}
+
+fn turnDone(s: *Sess, k: *Kernel, _: Kernel.Result) void {
+    const r = s.rpc;
+    const t = s.turn.?;
+    s.turn = null;
+    var arena: std.heap.ArenaAllocator = .init(k.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const res = t.result;
+    sendUsage(r, a, s.id, s.model);
+    sendState(r, a, s.id, "idle", stopReason(res.stop_reason), if (std.mem.eql(u8, res.stop_reason, "error") or std.mem.eql(u8, res.stop_reason, "budget")) res.err else "");
+    t.destroy();
+    // the next held prompt
+    if (s.held.items.len > 0) {
+        const h = s.held.orderedRemove(0);
+        defer s.freeHeld(h);
+        startTurn(r, s, h.id, h.text, h.blocks, h.key);
+    }
+}
+
+fn dropHeld(r: *Rpc, s: *Sess, why: []const u8) void {
+    for (s.held.items) |h| {
+        failRaw(r, h.id, Code.request_cancelled, why);
+        s.freeHeld(h);
+    }
+    s.held.clearRetainingCapacity();
+}
+
+/// A per-session digest of an idempotency key (keys stay private).
+fn keyDigest(a: Allocator, sid: []const u8, key: []const u8) Allocator.Error![]const u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(sid);
+    h.update("\x00");
+    h.update(key);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return a.dupe(u8, &std.fmt.bytesToHex(d[0..16].*, .lower));
+}
+
+fn findKey(k: *Kernel, a: Allocator, sid: []const u8, key: []const u8) ?[]const u8 {
+    const events = k.store.allEvents(a, sid) catch return null;
+    for (events) |ev| {
+        if (!std.mem.eql(u8, ev.kind, "user")) continue;
+        const v = json.parseOrNull(a, ev.payload) orelse continue;
+        if (std.mem.eql(u8, json.str(v, "key"), key)) return ev.id;
+    }
+    return null;
+}
+
 /// Flattens ACP prompt content blocks into one user message.
-fn promptText(a: Allocator, params: json.Value) Allocator.Error![]const u8 {
-    var aw: Io.Writer.Allocating = .init(a);
-    const w = &aw.writer;
-    for (json.arr(params, "prompt")) |blk| {
+fn promptText(a: Allocator, blocks: json.Value) error{ OutOfMemory, Unsupported }![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    for (json.items(blocks)) |blk| {
         const t = json.str(blk, "type");
         if (std.mem.eql(u8, t, "text")) {
-            if (aw.written().len > 0) w.writeAll("\n\n") catch return error.OutOfMemory;
-            w.writeAll(json.str(blk, "text")) catch return error.OutOfMemory;
+            if (b.items.len > 0) try b.appendSlice(a, "\n\n");
+            try b.appendSlice(a, json.str(blk, "text"));
         } else if (std.mem.eql(u8, t, "resource")) {
             const res = json.get(blk, "resource") orelse json.emptyObject();
-            w.print("\n\n<resource uri={f}>\n{s}\n</resource>", .{ json.fmtString(json.str(res, "uri")), json.str(res, "text") }) catch return error.OutOfMemory;
+            try b.print(a, "\n\n<resource uri={f}>\n{s}\n</resource>", .{ json.fmtString(json.str(res, "uri")), json.str(res, "text") });
         } else if (std.mem.eql(u8, t, "resource_link")) {
-            w.print("\n\n(see {s})", .{json.str(blk, "uri")}) catch return error.OutOfMemory;
+            try b.print(a, "\n\n(see {s})", .{json.str(blk, "uri")});
+        } else return error.Unsupported;
+    }
+    return b.items;
+}
+
+// ---- state, usage, config ---------------------------------------------------------
+
+/// A `state_update` for a session, with its background sub-agents listed.
+fn sendState(r: *Rpc, a: Allocator, sid: []const u8, state: []const u8, stop: []const u8, err: []const u8) void {
+    var b: std.ArrayList(u8) = .empty;
+    b.print(a, "{{\"sessionUpdate\":\"state_update\",\"state\":\"{s}\"", .{state}) catch return;
+    if (stop.len > 0) b.print(a, ",\"stopReason\":\"{s}\"", .{stop}) catch {};
+    if (err.len > 0) b.print(a, ",\"error\":{{\"code\":{d},\"message\":{f}}}", .{ Code.internal, json.fmtString(err) }) catch {};
+    b.appendSlice(a, ",\"background\":[") catch {};
+    var n: usize = 0;
+    for (r.k.agents.childrenOf(a, sid)) |c| {
+        if (!c.background or c.state == .done) continue;
+        b.print(a, "{s}{{\"type\":\"subagent\",\"sessionId\":{f}}}", .{ if (n > 0) "," else "", json.fmtString(c.id) }) catch {};
+        n += 1;
+    }
+    b.appendSlice(a, "]}") catch {};
+    update(r, sid, "{s}", .{b.items});
+}
+
+fn sendUsage(r: *Rpc, a: Allocator, sid: []const u8, model: catalog.Model) void {
+    const k = r.k;
+    const path = k.store.headPath(a, sid) catch return;
+    const used = agent.lastInputTokens(path);
+    update(r, sid, "{{\"sessionUpdate\":\"usage_update\",\"used\":{d},\"size\":{d},\"cost\":{{\"amount\":{d},\"currency\":\"USD\"}}}}", .{
+        @max(used, 0), model.context_window, sessionCost(k, a, sid),
+    });
+}
+
+/// Cumulative cost of a session and all of its sub-agents (ACP: a
+/// parent's cost includes its descendants).
+fn sessionCost(k: *Kernel, a: Allocator, sid: []const u8) f64 {
+    var total: f64 = 0;
+    var ids: std.ArrayList([]const u8) = .empty;
+    ids.append(a, sid) catch return 0;
+    for (k.store.descendants(a, sid) catch &.{}) |d| ids.append(a, d.id) catch {};
+    for (ids.items) |id| {
+        for (k.store.allEvents(a, id) catch &.{}) |ev| {
+            if (!std.mem.eql(u8, ev.kind, "assistant") and !std.mem.eql(u8, ev.kind, "compaction")) continue;
+            const v = json.parseOrNull(a, ev.payload) orelse continue;
+            total += json.float(json.get(v, "usage") orelse .null, "cost_usd");
         }
     }
-    return aw.written();
+    return total;
 }
+
+fn configOptions(r: *Rpc, a: Allocator, s: *Sess) Allocator.Error![]const u8 {
+    const k = r.k;
+    var b: std.ArrayList(u8) = .empty;
+    const current = try s.model.ref(a);
+    try b.print(a, "[{{\"configId\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":{f},\"options\":[", .{json.fmtString(current)});
+    try b.print(a, "{{\"value\":{f},\"name\":{f}}}", .{ json.fmtString(current), json.fmtString(if (s.model.name.len > 0) s.model.name else current) });
+    // the current provider's other models
+    var n: usize = 0;
+    if (k.catalog.get(s.model.provider)) |p| for (p.models.values()) |m| {
+        if (m.api == .unsupported or std.mem.eql(u8, m.id, s.model.id)) continue;
+        if (n >= 40) break;
+        try b.print(a, ",{{\"value\":{f},\"name\":{f}}}", .{ json.fmtString(try m.ref(a)), json.fmtString(if (m.name.len > 0) m.name else m.id) });
+        n += 1;
+    };
+    try b.print(a, "]}},{{\"configId\":\"mode\",\"name\":\"Permissions\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"{s}\",\"options\":[{{\"value\":\"ask\",\"name\":\"Ask\",\"description\":\"Reads run; writes, shell and MCP ask\"}},{{\"value\":\"auto\",\"name\":\"Auto\",\"description\":\"Everything inside the sandbox policy runs\"}},{{\"value\":\"read-only\",\"name\":\"Read-only\",\"description\":\"Writes, shell and MCP are denied\"}}]}}", .{k.cfg.mode.name()});
+    try b.print(a, ",{{\"configId\":\"effort\",\"name\":\"Effort\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":{f},\"options\":[", .{json.fmtString(s.effort)});
+    for (config.effort_levels, 0..) |l, i| try b.print(a, "{s}{{\"value\":\"{s}\",\"name\":\"{s}\"}}", .{ if (i > 0) "," else "", l, l });
+    try b.appendSlice(a, "]}]");
+    return b.items;
+}
+
+// ---- kernel sink ------------------------------------------------------------------
+
+/// Kernel updates become session/update notifications. Sub-agents are
+/// announced on their parent first.
+fn sink(r: *Rpc, u: Kernel.Update) void {
+    var arena: std.heap.ArenaAllocator = .init(r.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sid = u.session_id;
+    if (sid.len == 0) {
+        if (u.kind == .notice or u.kind == .@"error") std.debug.print("oi: {s}\n", .{u.text});
+        return;
+    }
+    // only sessions active here, and their sub-agents
+    if (!r.sessions.contains(sid) and !(u.root_session_id.len > 0 and r.sessions.contains(u.root_session_id))) return;
+    switch (u.kind) {
+        .text => update(r, sid, "{{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":{f},\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{ json.fmtString(u.message_id), json.fmtString(u.text) }),
+        .thinking => update(r, sid, "{{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":{f},\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{ json.fmtString(u.message_id), json.fmtString(u.text) }),
+        .tool_call => {
+            if (u.tool_id.len == 0) return; // inner Codemode/plugin calls are not tool calls of the session
+            const title = std.fmt.allocPrint(a, "{s} {s}", .{ u.tool_name, util.firstLine(u.text, 120) }) catch u.tool_name;
+            update(r, sid, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"name\":{f},\"title\":{f},\"kind\":\"{s}\",\"status\":\"in_progress\",\"rawInput\":{s}}}", .{
+                json.fmtString(u.tool_id), json.fmtString(u.tool_name), json.fmtString(title), toolKind(u.tool_name), if (u.raw.len > 0) u.raw else "{}",
+            });
+        },
+        .tool_result => {
+            if (u.tool_id.len == 0) return;
+            const status = if (u.is_error) "failed" else "completed";
+            if (r.agent_calls.get(u.tool_id)) |child| {
+                update(r, sid, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"status\":\"{s}\",\"content\":[{{\"type\":\"session\",\"sessionId\":{f}}},{{\"type\":\"content\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}]}}", .{
+                    json.fmtString(u.tool_id), status, json.fmtString(child), json.fmtString(u.text),
+                });
+                return;
+            }
+            update(r, sid, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"status\":\"{s}\",\"content\":[{{\"type\":\"content\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}]}}", .{
+                json.fmtString(u.tool_id), status, json.fmtString(u.text),
+            });
+        },
+        .notice => update(r, sid, "{{\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":{f}}}", .{json.fmtString(util.firstLine(u.text, 300))}),
+        .@"error" => update(r, sid, "{{\"sessionUpdate\":\"notice\",\"severity\":\"error\",\"title\":{f}}}", .{json.fmtString(util.firstLine(u.text, 300))}),
+        .turn_start => {
+            // root work: running (a turn started by this connection, or one
+            // the kernel started on its own after a background report)
+            if (u.depth == 0) sendState(r, a, sid, "running", "", "");
+        },
+        .turn_end => {
+            // turns this connection started report idle from turnDone (with
+            // the error detail); this covers turns the kernel started itself
+            const owned = if (r.sessions.get(sid)) |s| s.turn != null else false;
+            if (u.depth == 0 and !owned) {
+                if (r.sessions.get(sid)) |s| sendUsage(r, a, sid, s.model);
+                sendState(r, a, sid, "idle", stopReason(u.text), "");
+            }
+        },
+        .agent_start => {
+            const parent = u.parent_session_id;
+            const cap = "{\"cancel\":{}}";
+            update(r, parent, "{{\"sessionUpdate\":\"subagent_update\",\"sessionId\":{f},\"title\":{f},\"description\":{f},\"capabilities\":{s},\"state\":{{\"state\":\"running\"}}}}", .{
+                json.fmtString(sid), json.fmtString(util.firstLine(u.text, 120)), json.fmtString(u.agent), cap,
+            });
+            if (u.parent_tool_id.len > 0) {
+                const key = r.gpa.dupe(u8, u.parent_tool_id) catch return;
+                const val = r.gpa.dupe(u8, sid) catch {
+                    r.gpa.free(key);
+                    return;
+                };
+                if (r.agent_calls.fetchPut(r.gpa, key, val) catch null) |old| {
+                    r.gpa.free(old.key);
+                    r.gpa.free(old.value);
+                }
+                update(r, parent, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"content\":[{{\"type\":\"session\",\"sessionId\":{f}}}]}}", .{ json.fmtString(u.parent_tool_id), json.fmtString(sid) });
+            }
+            sendState(r, a, sid, "running", "", "");
+            if (u.raw.len > 0) {
+                const mid = util.newId(a, r.io, "m_") catch "m_task";
+                update(r, sid, "{{\"sessionUpdate\":\"session_message\",\"messageId\":{f},\"senderSessionId\":{f},\"content\":[{{\"type\":\"text\",\"text\":{f}}}]}}", .{ json.fmtString(mid), json.fmtString(parent), json.fmtString(u.raw) });
+            }
+        },
+        .agent_end => {
+            const stop = stopReason(u.text);
+            sendState(r, a, sid, "idle", stop, "");
+            update(r, u.parent_session_id, "{{\"sessionUpdate\":\"subagent_update\",\"sessionId\":{f},\"state\":{{\"state\":\"idle\",\"stopReason\":\"{s}\"}}}}", .{ json.fmtString(sid), stop });
+        },
+        .agent_status => update(r, sid, "{{\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":{f}}}", .{json.fmtString(util.firstLine(u.text, 300))}),
+    }
+}
+
+/// session/resume: announce the session's sub-agents (current state).
+fn announceChildren(r: *Rpc, a: Allocator, sid: []const u8) void {
+    for (r.k.store.children(a, sid) catch &.{}) |c| {
+        var state: []const u8 = "idle";
+        for (r.k.agents.children.items) |live| if (std.mem.eql(u8, live.id, c.id) and live.state != .done) {
+            state = "running";
+        };
+        update(r, sid, "{{\"sessionUpdate\":\"subagent_update\",\"sessionId\":{f},\"title\":{f},\"description\":{f},\"capabilities\":{{\"cancel\":{{}}}},\"state\":{{\"state\":\"{s}\"}},\"cwd\":{f}}}", .{
+            json.fmtString(c.id), json.fmtString(c.title), json.fmtString(c.agent), state, json.fmtString(c.cwd),
+        });
+    }
+}
+
+// ---- approvals ----------------------------------------------------------------------
+
+/// session/request_permission, addressed to the session that asks (a
+/// sub-agent's requests carry its own sessionId). The session reports
+/// requires_action until the user answers.
+fn ask(r: *Rpc, k: *Kernel, q: Kernel.Ask) void {
+    var arena: std.heap.ArenaAllocator = .init(r.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    r.next_id += 1;
+    const id = r.next_id;
+    r.perms.put(r.gpa, id, q.id) catch return k.answer(q.id, .no);
+    r.asks.put(r.gpa, q.id, .{ .req = id, .sid = r.gpa.dupe(u8, q.session_id) catch "" }) catch {};
+    const always = std.fmt.allocPrint(a, "Always allow {s}", .{q.tool}) catch "Always allow";
+    const subj = (if (q.command.len > 0 and q.call_id.len > 0)
+        std.fmt.allocPrint(a, "{{\"type\":\"command\",\"command\":{f},\"cwd\":{f},\"toolCallId\":{f}}}", .{ json.fmtString(q.command), json.fmtString(q.cwd), json.fmtString(q.call_id) })
+    else if (q.command.len > 0)
+        std.fmt.allocPrint(a, "{{\"type\":\"command\",\"command\":{f},\"cwd\":{f}}}", .{ json.fmtString(q.command), json.fmtString(q.cwd) })
+    else
+        std.fmt.allocPrint(a, "{{\"type\":\"tool_call\",\"toolCall\":{{\"toolCallId\":{f},\"name\":{f},\"title\":{f},\"kind\":\"{s}\"}}}}", .{
+            json.fmtString(if (q.call_id.len > 0) q.call_id else (std.fmt.allocPrint(a, "perm-{d}", .{id}) catch "perm")), json.fmtString(q.tool), json.fmtString(q.summary), toolKind(q.tool),
+        })) catch "null";
+    sendState(r, a, q.session_id, "requires_action", "", "");
+    send(r, "{{\"jsonrpc\":\"2.0\",\"id\":\"oi-{d}\",\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":{f},\"title\":{f},\"description\":{f},\"subject\":{s},\"options\":[{{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}},{{\"optionId\":\"always\",\"name\":{f},\"kind\":\"allow_always\"}},{{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}}]}}}}", .{
+        id, json.fmtString(q.session_id), json.fmtString(util.firstLine(q.summary, 200)), json.fmtString(q.label), subj, json.fmtString(always),
+    });
+}
+
+/// The agent was cancelled before the client answered: withdraw the request.
+fn dismiss(r: *Rpc, ask_id: u32) void {
+    const kv = r.asks.fetchRemove(ask_id) orelse return;
+    defer r.gpa.free(kv.value.sid);
+    _ = r.perms.remove(kv.value.req);
+    send(r, "{{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{{\"requestId\":\"oi-{d}\"}}}}", .{kv.value.req});
+}
+
+fn onResponse(r: *Rpc, a: Allocator, v: json.Value) void {
+    const id_text = json.str(v, "id");
+    if (!std.mem.startsWith(u8, id_text, "oi-")) return;
+    const id = std.fmt.parseInt(u32, id_text[3..], 10) catch return;
+    const ask_id = (r.perms.fetchRemove(id) orelse return).value;
+    var sid: []const u8 = "";
+    if (r.asks.fetchRemove(ask_id)) |kv| {
+        sid = a.dupe(u8, kv.value.sid) catch "";
+        r.gpa.free(kv.value.sid);
+    }
+    const outcome = json.get(json.get(v, "result") orelse .null, "outcome") orelse .null;
+    var ans: Kernel.AskAnswer = .no;
+    if (std.mem.eql(u8, json.str(outcome, "outcome"), "selected")) {
+        const opt = json.str(outcome, "optionId");
+        if (std.mem.eql(u8, opt, "allow")) ans = .yes;
+        if (std.mem.eql(u8, opt, "always")) ans = .always;
+    }
+    r.k.answer(ask_id, ans);
+    if (sid.len > 0 and r.k.scopeOf(sid) != null) sendState(r, a, sid, "running", "", "");
+}
+
+// ---- history replay ---------------------------------------------------------------
+
+/// Streams a session's current branch as session/update upserts
+/// (session/resume with replayFrom: start).
+fn replayHistory(r: *Rpc, a: Allocator, info: Store.SessionInfo) Allocator.Error!void {
+    const events = r.k.store.path(a, info.head) catch return;
+    for (events) |ev| {
+        const v = json.parseOrNull(a, ev.payload) orelse continue;
+        const eql = std.mem.eql;
+        if (eql(u8, ev.kind, "user")) {
+            update(r, info.id, "{{\"sessionUpdate\":\"user_message\",\"messageId\":{f},\"content\":[{{\"type\":\"text\",\"text\":{f}}}]}}", .{ json.fmtString(ev.id), json.fmtString(json.str(v, "text")) });
+        } else if (eql(u8, ev.kind, "assistant")) {
+            const mid = json.strOr(v, "message_id", ev.id);
+            var text: std.ArrayList(u8) = .empty;
+            var thought: std.ArrayList(u8) = .empty;
+            for (json.arr(v, "content")) |blk| {
+                const t = json.str(blk, "type");
+                if (eql(u8, t, "text")) {
+                    try text.appendSlice(a, json.str(blk, "text"));
+                } else if (eql(u8, t, "thinking")) {
+                    try thought.appendSlice(a, json.str(blk, "thinking"));
+                }
+            }
+            if (thought.items.len > 0) update(r, info.id, "{{\"sessionUpdate\":\"agent_thought\",\"messageId\":{f},\"content\":[{{\"type\":\"text\",\"text\":{f}}}]}}", .{ json.fmtString(mid), json.fmtString(thought.items) });
+            if (text.items.len > 0) update(r, info.id, "{{\"sessionUpdate\":\"agent_message\",\"messageId\":{f},\"content\":[{{\"type\":\"text\",\"text\":{f}}}]}}", .{ json.fmtString(mid), json.fmtString(text.items) });
+            for (json.arr(v, "content")) |blk| {
+                if (!eql(u8, json.str(blk, "type"), "tool_use")) continue;
+                const input = json.get(blk, "input") orelse json.emptyObject();
+                const name = json.str(blk, "name");
+                const title = try std.fmt.allocPrint(a, "{s} {s}", .{ name, dispatch.preview(a, name, input) });
+                update(r, info.id, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"name\":{f},\"title\":{f},\"kind\":\"{s}\",\"status\":\"pending\",\"rawInput\":{f}}}", .{
+                    json.fmtString(json.str(blk, "id")), json.fmtString(name), json.fmtString(title), toolKind(name), json.fmtValue(input),
+                });
+            }
+        } else if (eql(u8, ev.kind, "agent_spawn")) {
+            update(r, info.id, "{{\"sessionUpdate\":\"subagent_update\",\"sessionId\":{f},\"title\":{f},\"description\":{f},\"state\":{{\"state\":\"idle\"}}}}", .{
+                json.fmtString(json.str(v, "child")), json.fmtString(json.str(v, "description")), json.fmtString(json.str(v, "agent")),
+            });
+        } else if (eql(u8, ev.kind, "tool_result")) {
+            const child = json.str(v, "child");
+            if (child.len > 0) {
+                update(r, info.id, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"status\":\"{s}\",\"content\":[{{\"type\":\"session\",\"sessionId\":{f}}},{{\"type\":\"content\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}]}}", .{
+                    json.fmtString(json.str(v, "tool_use_id")), if (json.boolean(v, "is_error")) "failed" else "completed", json.fmtString(child), json.fmtString(json.str(v, "content")),
+                });
+            } else {
+                update(r, info.id, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"status\":\"{s}\",\"content\":[{{\"type\":\"content\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}]}}", .{
+                    json.fmtString(json.str(v, "tool_use_id")), if (json.boolean(v, "is_error")) "failed" else "completed", json.fmtString(json.str(v, "content")),
+                });
+            }
+        }
+    }
+}
+
+// ---- helpers ------------------------------------------------------------------------
 
 fn errorText(e: anyerror) []const u8 {
     return switch (e) {
@@ -337,9 +902,10 @@ fn errorText(e: anyerror) []const u8 {
 
 /// Maps a kernel stop reason onto ACP's StopReason.
 pub fn stopReason(s: []const u8) []const u8 {
-    const passthrough = [_][]const u8{ "end_turn", "max_tokens", "refusal", "cancelled" };
+    const passthrough = [_][]const u8{ "end_turn", "max_tokens", "refusal", "cancelled", "error" };
     for (passthrough) |p| if (std.mem.eql(u8, s, p)) return p;
     if (std.mem.eql(u8, s, "max_steps")) return "max_turn_requests";
+    if (std.mem.eql(u8, s, "budget")) return "_budget";
     return "end_turn";
 }
 
@@ -350,102 +916,36 @@ pub fn toolKind(name: []const u8) []const u8 {
     if (eql(u8, name, "write") or eql(u8, name, "edit")) return "edit";
     if (eql(u8, name, "bash") or eql(u8, name, "codemode")) return "execute";
     if (eql(u8, name, "tool_search")) return "search";
+    if (eql(u8, name, "agent")) return "think";
     return "other";
 }
 
-/// Streams a session's current branch to the client as session/update
-/// notifications (ACP session/load semantics).
-fn replayHistory(r: *Rpc, a: Allocator, info: Store.SessionInfo) Allocator.Error!void {
-    const events = r.k.store.path(a, info.head) catch return;
-    for (events) |ev| {
-        const v = json.parseOrNull(a, ev.payload) orelse continue;
-        if (std.mem.eql(u8, ev.kind, "user")) {
-            update(r, info.id, "{{\"sessionUpdate\":\"user_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{json.fmtString(json.str(v, "text"))});
-        } else if (std.mem.eql(u8, ev.kind, "assistant")) {
-            for (json.arr(v, "content")) |blk| {
-                const t = json.str(blk, "type");
-                if (std.mem.eql(u8, t, "text")) {
-                    update(r, info.id, "{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{json.fmtString(json.str(blk, "text"))});
-                } else if (std.mem.eql(u8, t, "tool_use")) {
-                    const input = json.get(blk, "input") orelse json.emptyObject();
-                    const name = json.str(blk, "name");
-                    const title = try std.fmt.allocPrint(a, "{s} {s}", .{ name, dispatch.preview(a, name, input) });
-                    update(r, info.id, "{{\"sessionUpdate\":\"tool_call\",\"toolCallId\":{f},\"title\":{f},\"kind\":\"{s}\",\"status\":\"pending\",\"rawInput\":{f}}}", .{
-                        json.fmtString(json.str(blk, "id")), json.fmtString(title), toolKind(name), json.fmtValue(input),
-                    });
-                }
-            }
-        } else if (std.mem.eql(u8, ev.kind, "tool_result")) {
-            update(r, info.id, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"status\":\"{s}\",\"content\":[{{\"type\":\"content\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}]}}", .{
-                json.fmtString(json.str(v, "tool_use_id")), if (json.boolean(v, "is_error")) "failed" else "completed", json.fmtString(json.str(v, "content")),
-            });
-        }
-    }
+/// The time of a session's latest event (ns), or its creation.
+fn lastActivity(k: *Kernel, a: Allocator, s: Store.SessionInfo) i64 {
+    if (s.head.len == 0) return s.created_ns;
+    const ev = (k.store.getEvent(a, s.head) catch null) orelse return s.created_ns;
+    return ev.ts_ns;
 }
 
-/// Kernel sink: live updates become session/update notifications.
-fn sink(r: *Rpc, u: Kernel.Update) void {
-    const sid = if (u.session_id.len > 0) u.session_id else r.k.current_sid;
-    switch (u.kind) {
-        .text => update(r, sid, "{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{json.fmtString(u.text)}),
-        .thinking => update(r, sid, "{{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{json.fmtString(u.text)}),
-        .tool_call => {
-            if (u.tool_id.len == 0) return; // inner Codemode/plugin calls are not top-level tool calls
-            var buf: [512]u8 = undefined;
-            const title = std.fmt.bufPrint(&buf, "{s} {s}", .{ u.tool_name, util.firstLine(u.text, 120) }) catch u.tool_name;
-            update(r, sid, "{{\"sessionUpdate\":\"tool_call\",\"toolCallId\":{f},\"title\":{f},\"kind\":\"{s}\",\"status\":\"in_progress\"}}", .{
-                json.fmtString(u.tool_id), json.fmtString(title), toolKind(u.tool_name),
-            });
-        },
-        .tool_result => {
-            if (u.tool_id.len == 0) return;
-            update(r, sid, "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{f},\"status\":\"{s}\",\"content\":[{{\"type\":\"content\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}]}}", .{
-                json.fmtString(u.tool_id), if (u.is_error) "failed" else "completed", json.fmtString(u.text),
-            });
-        },
-        .notice, .@"error" => std.debug.print("oi: {s}\n", .{u.text}),
-        .turn_end => {},
-    }
-}
-
-/// session/request_permission round trip. Blocks the main thread; the
-/// reader job keeps collecting messages meanwhile.
-fn ask(r: *Rpc, sid: []const u8, tool: []const u8, summary: []const u8) Kernel.AskAnswer {
-    r.next_id += 1;
-    const id = r.next_id;
-    var always_buf: [256]u8 = undefined;
-    const always = std.fmt.bufPrint(&always_buf, "Always allow {s}", .{tool}) catch "Always allow";
-    send(r, "{{\"jsonrpc\":\"2.0\",\"id\":\"oi-{d}\",\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":{f},\"toolCall\":{{\"toolCallId\":\"perm-{d}\",\"title\":{f},\"kind\":\"{s}\",\"status\":\"pending\"}},\"options\":[{{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}},{{\"optionId\":\"always\",\"name\":{f},\"kind\":\"allow_always\"}},{{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}}]}}}}", .{
-        id, json.fmtString(sid), id, json.fmtString(summary), toolKind(tool), json.fmtString(always),
-    });
-    var want_buf: [32]u8 = undefined;
-    const want = std.fmt.bufPrint(&want_buf, "oi-{d}", .{id}) catch unreachable;
-    const deadline = util.monoMs(r.io) + 10 * std.time.ms_per_min;
-    var arena: std.heap.ArenaAllocator = .init(r.k.gpa);
-    defer arena.deinit();
-    r.in_mu.lockUncancelable(r.io);
-    defer r.in_mu.unlock(r.io);
-    while (true) {
-        for (r.responses.items, 0..) |line, i| {
-            const v = json.parseOrNull(arena.allocator(), line) orelse continue;
-            if (!std.mem.eql(u8, json.str(v, "id"), want)) continue;
-            r.k.gpa.free(r.responses.orderedRemove(i));
-            const outcome = json.get(json.get(v, "result") orelse .null, "outcome") orelse .null;
-            if (!std.mem.eql(u8, json.str(outcome, "outcome"), "selected")) return .no;
-            const opt = json.str(outcome, "optionId");
-            if (std.mem.eql(u8, opt, "allow")) return .yes;
-            if (std.mem.eql(u8, opt, "always")) return .always;
-            return .no;
-        }
-        if (r.eof or r.k.cancelled() or util.monoMs(r.io) > deadline) return .no;
-        r.in_cond.waitTimeout(r.io, &r.in_mu, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
-    }
+/// RFC 3339 UTC timestamp.
+fn rfc3339(buf: []u8, ns: i64) []const u8 {
+    const secs: u64 = @intCast(@max(@divTrunc(ns, std.time.ns_per_s), 0));
+    const es = std.time.epoch.EpochSeconds{ .secs = secs };
+    const day = es.getEpochDay().calculateYearDay();
+    const md = day.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        day.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+    }) catch "1970-01-01T00:00:00Z";
 }
 
 test stopReason {
     try std.testing.expectEqualStrings("max_turn_requests", stopReason("max_steps"));
     try std.testing.expectEqualStrings("end_turn", stopReason("stop_sequence"));
     try std.testing.expectEqualStrings("cancelled", stopReason("cancelled"));
+    try std.testing.expectEqualStrings("error", stopReason("error"));
     try std.testing.expectEqualStrings("execute", toolKind("codemode"));
     try std.testing.expectEqualStrings("other", toolKind("mcp__x"));
+    var b: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("2026-11-30T00:00:00Z", rfc3339(&b, 1795996800 * std.time.ns_per_s));
 }

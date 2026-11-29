@@ -40,7 +40,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         var tc = try json.object(a, .{ .includeThoughts = true });
         if (m.efforts.len > 0) {
             // Gemini 3+: discrete levels (enum names)
-            const effort = m.effort(k.cfg.effort);
+            const effort = m.effort(req.effortOf(k));
             try tc.object.put(a, "thinkingLevel", .{ .string = try std.ascii.allocUpperString(a, effort) });
         } else {
             try tc.object.put(a, "thinkingBudget", .{ .integer = -1 }); // dynamic (2.5 family)

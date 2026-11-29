@@ -36,9 +36,8 @@ const Server = struct {
     cmds: std.ArrayList(*Cmd) = .empty,
 
     perm_mu: Io.Mutex = .init,
-    /// permission id -> decision (both owned by gpa).
-    perms: std.StringHashMapUnmanaged([]const u8) = .empty,
-    perm_seq: u32 = 0,
+    /// Open approval requests: permission id ("p<n>") -> kernel ask id.
+    perms: std.StringHashMapUnmanaged(u32) = .empty,
 
     conns: Io.Group = .init,
 };
@@ -53,7 +52,35 @@ const Cmd = struct {
     result: []u8 = &.{},
     done: Io.Event = .unset,
 
-    const Kind = enum { new, prompt, rewind, @"export", import };
+    const Kind = enum { new, prompt, rewind, @"export", import, cancel, children };
+};
+
+/// A turn started by POST /session/{id}/prompt.
+const Running = struct {
+    srv: *Server,
+    /// Set when the client waits for the result ("wait": true).
+    cmd: ?*Cmd,
+    sid: []const u8,
+    model: []const u8,
+    turn: ?*@import("Turn.zig") = null,
+
+    fn done(r: *Running, k: *Kernel, _: Kernel.Result) void {
+        const t = r.turn.?;
+        const res = t.result;
+        if (r.cmd) |cmd| {
+            const gpa = r.srv.gpa;
+            const err_json = if (res.err.len == 0) gpa.dupe(u8, "null") catch "" else json.quote(gpa, res.err) catch "\"error\"";
+            defer gpa.free(err_json);
+            cmd.result = std.fmt.allocPrint(gpa, "{{\"session_id\":{f},\"model\":{f},\"stop_reason\":{f},\"steps\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d},\"error\":{s}}}", .{
+                json.fmtString(r.sid), json.fmtString(r.model), json.fmtString(res.stop_reason), res.steps, res.tokens_in, res.tokens_out, res.cost_usd, err_json,
+            }) catch &.{};
+            cmd.done.set(k.io);
+        }
+        t.destroy();
+        r.srv.gpa.free(r.sid);
+        r.srv.gpa.free(r.model);
+        r.srv.gpa.destroy(r);
+    }
 };
 
 /// Runs the daemon until the process is killed.
@@ -90,7 +117,7 @@ pub fn run(k: *Kernel, port: u16) u8 {
         w.interface.flush() catch {};
     }
 
-    k.asker = .init(&srv, ask);
+    k.asker = .init(&srv, ask, dismiss);
     defer k.asker = null;
     var acceptor = io.concurrent(acceptLoop, .{ &srv, &listener }) catch {
         std.debug.print("oi serve: cannot start the accept loop\n", .{});
@@ -101,27 +128,26 @@ pub fn run(k: *Kernel, port: u16) u8 {
         srv.conns.cancel(io);
     }
 
-    // Main thread: execute kernel commands in order.
+    // Main thread: execute kernel commands in order, and pump the kernel
+    // in between so turns on any number of sessions advance together.
     while (true) {
         srv.cmd_mu.lockUncancelable(io);
-        while (srv.cmds.items.len == 0) {
-            srv.cmd_cond.waitTimeout(io, &srv.cmd_mu, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
-            if (srv.cmds.items.len == 0) {
-                // idle: let the plane run its timers
-                srv.cmd_mu.unlock(io);
-                k.pumpOnce();
-                srv.cmd_mu.lockUncancelable(io);
-            }
-        }
-        const cmd = srv.cmds.orderedRemove(0);
+        var batch = srv.cmds;
+        srv.cmds = .empty;
         srv.cmd_mu.unlock(io);
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        exec(&srv, arena.allocator(), cmd) catch {
-            cmd.status = 500;
-            cmd.result = gpa.dupe(u8, "{\"error\":\"out of memory\"}") catch &.{};
-        };
-        cmd.done.set(io);
+        for (batch.items) |cmd| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const deferred = exec(&srv, arena.allocator(), cmd) catch blk: {
+                cmd.status = 500;
+                cmd.result = gpa.dupe(u8, "{\"error\":\"out of memory\"}") catch &.{};
+                break :blk false;
+            };
+            // a waited-for prompt answers when its turn ends
+            if (!deferred) cmd.done.set(io);
+        }
+        batch.deinit(gpa);
+        k.pumpFor(50);
     }
 }
 
@@ -142,15 +168,38 @@ fn writePrivate(io: Io, dir: []const u8, path: []const u8, data: []const u8) !vo
     try f.writeStreamingAll(io, data);
 }
 
-fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!void {
+/// Runs a command on the main thread. Returns true when the command's
+/// `done` is set later (a prompt that waits for its turn).
+fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
     const k = srv.k;
     const gpa = srv.gpa;
     switch (cmd.kind) {
+        .cancel => {
+            const ok = k.cancelSession(cmd.sid);
+            cmd.status = if (ok) 202 else 409;
+            cmd.result = try gpa.dupe(u8, if (ok) "{\"ok\":true}" else "{\"error\":\"no turn is running on this session\"}");
+        },
+        .children => {
+            var b: std.ArrayList(u8) = .empty;
+            try b.appendSlice(a, "{\"children\":[");
+            for (k.store.children(a, cmd.sid) catch &.{}, 0..) |c, i| {
+                var state: []const u8 = "done";
+                for (k.agents.children.items) |live| if (std.mem.eql(u8, live.id, c.id)) {
+                    state = @tagName(live.state);
+                };
+                if (i > 0) try b.append(a, ',');
+                try b.print(a, "{{\"id\":{f},\"agent\":{f},\"title\":{f},\"state\":\"{s}\",\"events\":{d},\"spawn_event\":{f}}}", .{
+                    json.fmtString(c.id), json.fmtString(c.agent), json.fmtString(c.title), state, c.n_events, json.fmtString(c.spawn_event),
+                });
+            }
+            try b.appendSlice(a, "]}");
+            cmd.result = try gpa.dupe(u8, b.items);
+        },
         .new => {
-            const sid = k.store.createSession(a, if (cmd.arg.len > 0) cmd.arg else k.cfg.cwd, null) catch {
+            const sid = k.store.createSession(a, if (cmd.arg.len > 0) cmd.arg else k.cfg.cwd, .{}) catch {
                 cmd.status = 500;
                 cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(k.store.errmsg())});
-                return;
+                return false;
             };
             cmd.result = try std.fmt.allocPrint(gpa, "{{\"id\":{f}}}", .{json.fmtString(sid)});
         },
@@ -158,25 +207,40 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!void {
             const info = (k.store.getSession(a, cmd.sid) catch null) orelse {
                 cmd.status = 404;
                 cmd.result = try gpa.dupe(u8, "{\"error\":\"no such session\"}");
-                return;
+                return false;
             };
             const v = json.parseOrNull(a, cmd.arg) orelse json.emptyObject();
-            // explicit model, else the model this session last used
-            var model = json.str(v, "model");
-            if (model.len == 0) model = k.sessionLastModel(a, info.id);
-            if (model.len > 0 and !std.mem.eql(u8, model, k.cfg.model)) {
-                var d: Kernel.Diagnostic = .{};
-                k.setModel(model, &d) catch {
+            // explicit model, else the model this session last used, else the default
+            var model_ref = json.str(v, "model");
+            if (model_ref.len == 0) model_ref = k.sessionLastModel(a, info.id);
+            var model = k.model;
+            if (model_ref.len > 0) {
+                if (k.catalog.resolve(model_ref)) |m| {
+                    model = m;
+                } else if (json.str(v, "model").len > 0) {
                     cmd.status = 400;
-                    cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(d.message())});
-                    return;
-                };
+                    cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(try std.fmt.allocPrint(a, "unknown model \"{s}\"", .{model_ref}))});
+                    return false;
+                }
             }
-            const res = agent.prompt(k, a, info.id, json.str(v, "text"));
-            const err_json = if (res.err.len == 0) "null" else try json.quote(a, res.err);
-            cmd.result = try std.fmt.allocPrint(gpa, "{{\"session_id\":{f},\"model\":{f},\"stop_reason\":{f},\"steps\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d},\"error\":{s}}}", .{
-                json.fmtString(info.id), json.fmtString(k.cfg.model), json.fmtString(res.stop_reason), res.steps, res.tokens_in, res.tokens_out, res.cost_usd, err_json,
-            });
+            const wait = json.boolean(v, "wait");
+            const run_state = try gpa.create(Running);
+            run_state.* = .{ .srv = srv, .cmd = if (wait) cmd else null, .sid = try gpa.dupe(u8, info.id), .model = try model.ref(gpa) };
+            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model }, .init(run_state, Running.done)) catch |e| {
+                gpa.free(run_state.sid);
+                gpa.free(run_state.model);
+                gpa.destroy(run_state);
+                cmd.status = if (e == error.Busy) 409 else 500;
+                cmd.result = try gpa.dupe(u8, switch (e) {
+                    error.Busy => "{\"error\":\"a turn is already running on this session\"}",
+                    error.OutOfMemory => "{\"error\":\"out of memory\"}",
+                    error.Store => "{\"error\":\"store error\"}",
+                });
+                return false;
+            };
+            if (wait) return true;
+            cmd.status = 202;
+            cmd.result = try std.fmt.allocPrint(gpa, "{{\"session_id\":{f},\"model\":{f},\"status\":\"running\"}}", .{ json.fmtString(info.id), json.fmtString(run_state.model) });
         },
         .rewind => {
             const ev = (k.store.getEvent(a, cmd.arg) catch null) orelse return notInSession(srv, cmd);
@@ -188,7 +252,7 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!void {
             const data = checkpoint.exportSession(k, a, cmd.sid) catch |e| {
                 cmd.status = 404;
                 cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(errorText(e))});
-                return;
+                return false;
             };
             cmd.result = try gpa.dupe(u8, data);
         },
@@ -196,16 +260,18 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!void {
             const sid = checkpoint.importSession(k, a, cmd.arg, "") catch |e| {
                 cmd.status = 400;
                 cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(errorText(e))});
-                return;
+                return false;
             };
             cmd.result = try std.fmt.allocPrint(gpa, "{{\"id\":{f}}}", .{json.fmtString(sid)});
         },
     }
+    return false;
 }
 
-fn notInSession(srv: *Server, cmd: *Cmd) Allocator.Error!void {
+fn notInSession(srv: *Server, cmd: *Cmd) Allocator.Error!bool {
     cmd.status = 404;
     cmd.result = try srv.gpa.dupe(u8, "{\"error\":\"no such event in this session\"}");
+    return false;
 }
 
 fn errorText(e: anyerror) []const u8 {
@@ -229,6 +295,7 @@ fn submit(srv: *Server, cmd: *Cmd) void {
     };
     srv.cmd_mu.unlock(srv.io);
     srv.cmd_cond.signal(srv.io);
+    srv.k.wake();
     cmd.done.waitUncancelable(srv.io);
 }
 
@@ -353,6 +420,7 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
         }
         if (get and sub.len == 0) return withStore(srv, a, request, sid, showSession);
         if (get and eql(u8, sub, "tree")) return withStore(srv, a, request, sid, showTree);
+        if (get and eql(u8, sub, "children")) return command(srv, request, .{ .kind = .children, .sid = sid }, 200);
         // via the main thread: export re-applies redaction with the live secret set
         if (get and eql(u8, sub, "checkpoint")) return command(srv, request, .{ .kind = .@"export", .sid = sid }, 200);
         if (post and eql(u8, sub, "prompt")) {
@@ -360,10 +428,7 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
             if (json.str(v, "text").len == 0) return respondJson(request, 400, "{\"error\":\"text is required\"}");
             return command(srv, request, .{ .kind = .prompt, .sid = sid, .arg = req.body }, 200);
         }
-        if (post and eql(u8, sub, "cancel")) {
-            srv.k.requestCancel();
-            return respondJson(request, 202, "{\"ok\":true}");
-        }
+        if (post and eql(u8, sub, "cancel")) return command(srv, request, .{ .kind = .cancel, .sid = sid }, 202);
         if (post and eql(u8, sub, "rewind")) {
             const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
             return command(srv, request, .{ .kind = .rewind, .sid = sid, .arg = json.str(v, "event_id") }, 200);
@@ -376,15 +441,12 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
         if (!eql(u8, decision, "allow") and !eql(u8, decision, "always") and !eql(u8, decision, "reject")) {
             return respondJson(request, 400, "{\"error\":\"decision must be allow|always|reject\"}");
         }
-        const key = srv.gpa.dupe(u8, sid) catch return;
-        const val = srv.gpa.dupe(u8, decision) catch return;
         srv.perm_mu.lockUncancelable(srv.io);
-        const prev = srv.perms.fetchPut(srv.gpa, key, val) catch null;
+        const kv = srv.perms.fetchRemove(sid);
         srv.perm_mu.unlock(srv.io);
-        if (prev) |p| {
-            srv.gpa.free(p.key);
-            srv.gpa.free(p.value);
-        }
+        const e = kv orelse return respondJson(request, 404, "{\"error\":\"no such permission request (answered, expired or cancelled)\"}");
+        srv.gpa.free(e.key);
+        srv.k.answer(e.value, if (eql(u8, decision, "allow")) .yes else if (eql(u8, decision, "always")) .always else .no);
         return respondJson(request, 200, "{\"ok\":true}");
     }
     respondJson(request, 404, "{\"error\":\"not found\"}");
@@ -468,18 +530,14 @@ const Subscriber = struct {
     filter: []const u8,
 
     fn sink(sub: *Subscriber, u: Kernel.Update) void {
-        if (sub.filter.len > 0 and u.session_id.len > 0 and !std.mem.startsWith(u8, u.session_id, sub.filter)) return;
-        const kind = switch (u.kind) {
-            .text => "text",
-            .thinking => "thinking",
-            .tool_call => "tool_call",
-            .tool_result => "tool_result",
-            .notice => "notice",
-            .@"error" => "error",
-            .turn_end => "turn_end",
-        };
-        const msg = std.fmt.allocPrint(sub.gpa, "event: {s}\ndata: {{\"session_id\":{f},\"text\":{f},\"tool_id\":{f},\"tool_name\":{f},\"is_error\":{}}}\n\n", .{
-            kind, json.fmtString(u.session_id), json.fmtString(u.text), json.fmtString(u.tool_id), json.fmtString(u.tool_name), u.is_error,
+        // a session filter also matches its sub-agents' sessions
+        if (sub.filter.len > 0 and u.session_id.len > 0 and !std.mem.startsWith(u8, u.session_id, sub.filter) and
+            !(u.root_session_id.len > 0 and std.mem.startsWith(u8, u.root_session_id, sub.filter))) return;
+        const kind = u.kind.name();
+        const msg = std.fmt.allocPrint(sub.gpa, "event: {s}\ndata: {{\"session_id\":{f},\"text\":{f},\"tool_id\":{f},\"tool_name\":{f},\"is_error\":{},\"parent_session_id\":{f},\"parent_tool_id\":{f},\"root_session_id\":{f},\"agent\":{f},\"depth\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d}}}\n\n", .{
+            kind,                                json.fmtString(u.session_id),     json.fmtString(u.text),            json.fmtString(u.tool_id), json.fmtString(u.tool_name), u.is_error,
+            json.fmtString(u.parent_session_id), json.fmtString(u.parent_tool_id), json.fmtString(u.root_session_id), json.fmtString(u.agent),   u.depth,                     u.tokens_in,
+            u.tokens_out,                        u.cost_usd,
         }) catch return;
         sub.mu.lockUncancelable(sub.io);
         sub.queue.append(sub.gpa, msg) catch sub.gpa.free(msg);
@@ -545,33 +603,35 @@ fn events(srv: *Server, request: *http.Server.Request, filter: []const u8) void 
     }
 }
 
-/// Permission requests go out on the SSE stream as `notice` events carrying
-/// a permission id; any authenticated client answers with POST /permission/{id}.
-fn ask(srv: *Server, sid: []const u8, tool: []const u8, summary: []const u8) Kernel.AskAnswer {
-    const k = srv.k;
-    srv.perm_seq += 1;
+/// Permission requests go out on the SSE stream as `permission` events
+/// carrying a permission id; any authenticated client answers with
+/// POST /permission/{id}. Other turns keep running meanwhile.
+fn ask(srv: *Server, k: *Kernel, q: Kernel.Ask) void {
     var pid_buf: [16]u8 = undefined;
-    const perm_id = std.fmt.bufPrint(&pid_buf, "p{d}", .{srv.perm_seq}) catch unreachable;
-    var text_buf: [1024]u8 = undefined;
-    const text = std.fmt.bufPrint(&text_buf, "permission {s}: {s} (POST /permission/{s} {{\"decision\":\"allow|always|reject\"}})", .{ perm_id, util.cutUtf8(summary, 800), perm_id }) catch summary;
-    k.emit(.{ .kind = .notice, .session_id = sid, .tool_name = tool, .tool_id = perm_id, .text = text });
-    const deadline = util.monoMs(srv.io) + 5 * std.time.ms_per_min;
-    while (util.monoMs(srv.io) < deadline and !k.cancelled()) {
-        srv.perm_mu.lockUncancelable(srv.io);
-        const kv = srv.perms.fetchRemove(perm_id);
+    const perm_id = std.fmt.bufPrint(&pid_buf, "p{d}", .{q.id}) catch unreachable;
+    const key = srv.gpa.dupe(u8, perm_id) catch return k.answer(q.id, .no);
+    srv.perm_mu.lockUncancelable(srv.io);
+    srv.perms.put(srv.gpa, key, q.id) catch {
         srv.perm_mu.unlock(srv.io);
-        if (kv) |e| {
-            defer {
-                srv.gpa.free(e.key);
-                srv.gpa.free(e.value);
-            }
-            if (std.mem.eql(u8, e.value, "allow")) return .yes;
-            if (std.mem.eql(u8, e.value, "always")) return .always;
-            return .no;
-        }
-        srv.io.sleep(.fromMilliseconds(50), .awake) catch return .no;
-    }
-    return .no;
+        srv.gpa.free(key);
+        return k.answer(q.id, .no);
+    };
+    srv.perm_mu.unlock(srv.io);
+    var text_buf: [1024]u8 = undefined;
+    const label = if (q.label.len > 0) (std.fmt.allocPrint(srv.gpa, "[{s}] ", .{q.label}) catch "") else "";
+    defer if (label.len > 0) srv.gpa.free(label);
+    const text = std.fmt.bufPrint(&text_buf, "permission {s}: {s}{s} (POST /permission/{s} {{\"decision\":\"allow|always|reject\"}})", .{ perm_id, label, util.cutUtf8(q.summary, 800), perm_id }) catch q.summary;
+    k.emit(.{ .kind = .notice, .session_id = q.session_id, .parent_session_id = q.parent_session_id, .agent = q.agent, .tool_name = q.tool, .tool_id = perm_id, .text = text });
+}
+
+/// The agent was cancelled before the client answered.
+fn dismiss(srv: *Server, id: u32) void {
+    var pid_buf: [16]u8 = undefined;
+    const perm_id = std.fmt.bufPrint(&pid_buf, "p{d}", .{id}) catch return;
+    srv.perm_mu.lockUncancelable(srv.io);
+    const kv = srv.perms.fetchRemove(perm_id);
+    srv.perm_mu.unlock(srv.io);
+    if (kv) |e| srv.gpa.free(e.key);
 }
 
 test isLoopbackHost {
@@ -593,7 +653,9 @@ pub const openapi_spec =
     \\    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
     \\    "schemas": {
     \\      "Session": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "cwd": {"type": "string"}, "head": {"type": "string"}, "events": {"type": "integer"}, "created_ns": {"type": "integer"}}},
-    \\      "Event": {"type": "object", "properties": {"id": {"type": "string"}, "kind": {"type": "string", "enum": ["user", "assistant", "tool_result", "inner_tool_call", "tools_activated", "compaction", "plugin_load", "plugin_reload", "steer"]}, "ts_ns": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "tainted": {"type": "boolean"}, "payload": {"type": "object"}}},
+    \\      "Event": {"type": "object", "properties": {"id": {"type": "string"}, "kind": {"type": "string", "enum": ["user", "assistant", "tool_result", "inner_tool_call", "tools_activated", "compaction", "plugin_load", "plugin_reload", "steer", "agent_spawn", "agent_report"]}, "ts_ns": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "tainted": {"type": "boolean"}, "payload": {"type": "object"}}},
+    \\      "Child": {"type": "object", "description": "A sub-agent session started by this session", "properties": {"id": {"type": "string"}, "agent": {"type": "string"}, "title": {"type": "string"}, "state": {"type": "string", "enum": ["queued", "running", "done"]}, "events": {"type": "integer"}, "spawn_event": {"type": "string"}}},
+    \\      "Update": {"type": "object", "description": "Data of every /events message", "properties": {"session_id": {"type": "string"}, "text": {"type": "string"}, "tool_id": {"type": "string"}, "tool_name": {"type": "string"}, "is_error": {"type": "boolean"}, "parent_session_id": {"type": "string", "description": "set for a sub-agent's session"}, "parent_tool_id": {"type": "string", "description": "the parent's agent tool call"}, "root_session_id": {"type": "string"}, "agent": {"type": "string"}, "depth": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}}},
     \\      "TurnResult": {"type": "object", "properties": {"session_id": {"type": "string"}, "model": {"type": "string"}, "stop_reason": {"type": "string"}, "steps": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}, "error": {"type": ["string", "null"]}}},
     \\      "Error": {"type": "object", "properties": {"error": {"type": "string"}}}
     \\    }
@@ -607,13 +669,14 @@ pub const openapi_spec =
     \\    },
     \\    "/session/{id}": {"get": {"summary": "Session with its current branch (root to head)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "session", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/Session"}, {"type": "object", "properties": {"path": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}}}}]}}}}, "404": {"description": "not found"}}}},
     \\    "/session/{id}/tree": {"get": {"summary": "Event tree (text)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "tree", "content": {"text/plain": {}}}}}},
-    \\    "/session/{id}/prompt": {"post": {"summary": "Run a turn (blocks until the model ends its turn; deltas stream on /events)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}}}}}}, "responses": {"200": {"description": "turn finished", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text or unknown model"}}}},
-    \\    "/session/{id}/cancel": {"post": {"summary": "Cancel the running turn", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"202": {"description": "cancelling"}}}},
+    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn. Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "wait": {"type": "boolean", "default": false}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text or unknown model"}, "409": {"description": "a turn is already running on this session"}}}},
+    \\    "/session/{id}/cancel": {"post": {"summary": "Cancel this session's running turn and the sub-agents it waits on (background sub-agents keep running)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"202": {"description": "cancelling"}, "409": {"description": "no turn is running"}}}},
+    \\    "/session/{id}/children": {"get": {"summary": "The sub-agent sessions this session started", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "children", "content": {"application/json": {"schema": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/components/schemas/Child"}}}}}}}}}},
     \\    "/session/{id}/rewind": {"post": {"summary": "Move the head to an earlier event", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"event_id": {"type": "string"}}}}}}, "responses": {"200": {"description": "moved"}}}},
     \\    "/session/{id}/checkpoint": {"get": {"summary": "Export a portable checkpoint (no credentials)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "checkpoint document"}}}},
     \\    "/checkpoint": {"post": {"summary": "Import a checkpoint", "requestBody": {"content": {"application/json": {}}}, "responses": {"201": {"description": "imported"}}}},
     \\    "/permission/{id}": {"post": {"summary": "Answer a permission request announced on /events", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"decision": {"type": "string", "enum": ["allow", "always", "reject"]}}}}}}, "responses": {"200": {"description": "recorded"}}}},
-    \\    "/events": {"get": {"summary": "Server-Sent Events: text, thinking, tool_call, tool_result, notice, error, turn_end", "parameters": [{"name": "session", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "event stream", "content": {"text/event-stream": {}}}}}},
+    \\    "/events": {"get": {"summary": "Server-Sent Events (data: Update): text, thinking, tool_call, tool_result, notice, error, turn_start, turn_end, agent_start, agent_end, agent_status. ?session= also matches that session's sub-agents.", "parameters": [{"name": "session", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "event stream", "content": {"text/event-stream": {}}}}}},
     \\    "/openapi.json": {"get": {"summary": "This document", "responses": {"200": {"description": "OpenAPI 3.1"}}}}
     \\  }
     \\}
