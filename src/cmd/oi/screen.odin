@@ -14,6 +14,7 @@ package main
 
 import "base:runtime"
 import "core:c"
+import "core:encoding/base64"
 import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
@@ -331,6 +332,17 @@ Ui :: struct {
 	scroll:     int,    // rows scrolled up from the bottom; 0 follows new output
 	last_total: int,
 	detail:     bool,   // ctrl+o: full tool output and thinking
+	// conversation layout of the last frame, for mouse hit tests
+	tr:         struct {x, y, w, hh, total, start, max_scroll, thumb, pos: int},
+	selecting:  bool,   // the left button went down in the conversation
+	sel_on:     bool,   // a selection is shown
+	sel_a:      [2]int, // where the drag started: conversation row, column
+	sel_b:      [2]int, // where it is now
+	drag_bar:   bool,   // the scrollbar thumb is being dragged
+	drag_grab:  int,    // row within the thumb that was grabbed
+	foot:       struct {y: int, spans: [3]struct {x0, x1: int, cmd: string}}, // clickable status bar items
+	held:       string, // the prompt being typed when a status bar click opened a picker
+	foot_pick:  bool,   // that picker is open; closing it puts `held` back
 	cur, prev:  Buf,
 	redraw:     bool,
 	cursor:     struct {x, y: int},
@@ -345,6 +357,8 @@ Ui :: struct {
 	quit:       bool,
 	hint:       string,
 	hint_at:    time.Tick,
+	toast:      string, // brief confirmation box at the top right, such as a clipboard copy
+	toast_at:   time.Tick,
 	// approval prompt
 	asking:     bool,
 	ask_tool:   string,
@@ -679,6 +693,14 @@ ui_key :: proc(ui: ^Ui, key: Key) {
 		secret_key(ui, key)
 		return
 	}
+	#partial switch key.kind {
+	case .Mouse_Down, .Mouse_Drag, .Mouse_Up:
+		mouse(ui, key)
+		return
+	case .Wheel_Up, .Wheel_Down, .Page_Up, .Page_Down:
+	case:
+		ui.sel_on = false
+	}
 	page := max(ui.cur.h - 8, 3)
 	#partial switch key.kind {
 	case .Page_Up:    ui.scroll += page; return
@@ -719,6 +741,28 @@ ui_key :: proc(ui: ^Ui, key: Key) {
 		if ui.in_kernel do cancel_turn(ui)
 		ui.quit = true
 	}
+	if ui.foot_pick && (len(ui.ed.draft) == 0 || ui.ed.dismissed) { // the picker was used or closed
+		set_draft(&ui.ed, ui.held)
+		ui.ed.dismissed = true
+		delete(ui.held, heap())
+		ui.held = ""
+		ui.foot_pick = false
+	}
+}
+
+// Opens a command's picker in the input box, as if "/cmd " had been typed.
+// A prompt being typed is held and comes back when the picker closes.
+open_picker :: proc(ui: ^Ui, cmd: string) {
+	if ui.in_kernel {
+		set_hint(ui, fmt.tprintf("/%s opens when the turn ends", cmd))
+		return
+	}
+	draft := utf8.runes_to_string(ui.ed.draft[:], context.temp_allocator)
+	if !ui.foot_pick {
+		ui.held = strings.clone(draft if !strings.has_prefix(draft, "/") else "", heap())
+		ui.foot_pick = true
+	}
+	set_draft(&ui.ed, fmt.tprintf("/%s ", cmd))
 }
 
 approval_key :: proc(ui: ^Ui, key: Key) {
@@ -957,6 +1001,14 @@ frame :: proc(ui: ^Ui) {
 
 	draw_header(ui, W)
 	draw_transcript(ui, 2, 1, W - 4, box_y - 1)
+	if ui.toast != "" && armed(ui.toast_at, 2) {
+		msg := fmt.tprintf("✓ %s", ui.toast)
+		tw := str_width(msg) + 4
+		if tw < W - 4 && box_y > 4 {
+			draw_box(b, W - 3 - tw, 1, tw, 3, {fg = GREEN})
+			buf_text(b, W - 1 - tw, 2, msg, {fg = GREEN, attrs = {.Bold}})
+		}
+	}
 
 	border := Style{fg = CYAN} if !ui.busy else Style{fg = BORDER}
 	title, title_st := "", Style{}
@@ -1022,18 +1074,32 @@ draw_header :: proc(ui: ^Ui, W: int) {
 	}
 }
 
+transcript_rows :: proc(ui: ^Ui, w: int) -> [dynamic][]Cell {
+	rows := make([dynamic][]Cell, context.temp_allocator)
+	for e, i in ui.entries {
+		if e.gap && i > 0 do append(&rows, nil)
+		append(&rows, ..entry_rows(ui, e, w))
+	}
+	return rows
+}
+
+// The selection as ordered (first, last) points, inclusive.
+sel_range :: proc(ui: ^Ui) -> (a, b: [2]int) {
+	a, b = ui.sel_a, ui.sel_b
+	if b[0] < a[0] || (b[0] == a[0] && b[1] < a[1]) do a, b = b, a
+	return
+}
+
+// The conversation area plus a 1-column scrollbar at its right edge.
 draw_transcript :: proc(ui: ^Ui, x, y, w, hh: int) {
+	ui.tr = {x = x, y = y, w = w, hh = hh}
 	if hh <= 0 do return
 	b := &ui.cur
 	if len(ui.entries) == 0 {
 		draw_welcome(ui, x, y, w, hh)
 		return
 	}
-	rows := make([dynamic][]Cell, context.temp_allocator)
-	for e, i in ui.entries {
-		if e.gap && i > 0 do append(&rows, nil)
-		append(&rows, ..entry_rows(ui, e, w))
-	}
+	rows := transcript_rows(ui, w)
 	total := len(rows)
 	if ui.scroll > 0 && total > ui.last_total do ui.scroll += total - ui.last_total
 	ui.last_total = total
@@ -1041,18 +1107,138 @@ draw_transcript :: proc(ui: ^Ui, x, y, w, hh: int) {
 	ui.scroll = clamp(ui.scroll, 0, max_scroll)
 	start := max(0, total - hh - ui.scroll)
 	for i in 0 ..< min(hh, total - start) do buf_cells(b, x, y + i, rows[start + i], w)
-	if total > hh {
-		thumb := max(1, hh * hh / total)
-		pos := (start * (hh - thumb)) / max(max_scroll, 1)
-		for i in 0 ..< hh {
-			on := i >= pos && i < pos + thumb
-			buf_text(b, x + w + 1, y + i, "┃" if on else "│", {fg = GRAY if on else BORDER})
+	if ui.sel_on {
+		sa, sb := sel_range(ui)
+		for i in 0 ..< min(hh, total - start) {
+			r := start + i
+			if r < sa[0] || r > sb[0] do continue
+			c0 := sa[1] if r == sa[0] else 0
+			c1 := sb[1] + 1 if r == sb[0] else max(len(rows[r]), 1)
+			for cx in max(c0, 0) ..< min(c1, w) {
+				cl := &b.cells[(y + i) * b.w + x + cx]
+				cl.st.attrs ~= {.Reverse}
+			}
 		}
 	}
-	if ui.scroll > 0 {
-		badge := fmt.tprintf(" ↓ %d more · pgdn ", ui.scroll)
-		buf_text(b, x + w - str_width(badge), y + hh - 1, badge, {attrs = {.Reverse}})
+	thumb, pos := 0, 0
+	if total > hh {
+		thumb = max(1, hh * hh / total)
+		pos = (start * (hh - thumb)) / max(max_scroll, 1)
+		for i in 0 ..< hh {
+			on := i >= pos && i < pos + thumb
+			bg := (pal(250) if ui.drag_bar else pal(244)) if on else BAR_BG
+			buf_fill(b, x + w + 1, y + i, 1, 1, {bg = bg})
+		}
 	}
+	ui.tr = {x, y, w, hh, total, start, max_scroll, thumb, pos}
+}
+
+// Left-button drags select conversation text (copied on release) or move
+// the scrollbar thumb; a click on the scrollbar track jumps there.
+mouse :: proc(ui: ^Ui, key: Key) {
+	t := &ui.tr
+	in_rows := key.y >= t.y && key.y < t.y + t.hh
+	#partial switch key.kind {
+	case .Mouse_Down:
+		ui.sel_on = false
+		if key.y == ui.foot.y {
+			for sp in ui.foot.spans do if sp.cmd != "" && key.x >= sp.x0 && key.x < sp.x1 do open_picker(ui, sp.cmd)
+			return
+		}
+		if t.total > t.hh && in_rows && key.x > t.x + t.w {
+			off := key.y - t.y
+			ui.drag_bar = true
+			ui.drag_grab = off - t.pos if off >= t.pos && off < t.pos + t.thumb else t.thumb / 2
+			scroll_to_thumb(ui, off)
+			return
+		}
+		if in_rows && key.x >= t.x - 1 && key.x < t.x + t.w && len(ui.entries) > 0 {
+			ui.selecting = true
+			p := [2]int{t.start + key.y - t.y, max(key.x - t.x, 0)}
+			ui.sel_a, ui.sel_b = p, p
+		}
+	case .Mouse_Drag:
+		if ui.drag_bar {
+			scroll_to_thumb(ui, key.y - t.y)
+			return
+		}
+		if !ui.selecting do return
+		y := key.y
+		if y < t.y { // past the top or bottom edge: scroll along
+			ui.scroll += 1
+			y = t.y
+		} else if y >= t.y + t.hh {
+			ui.scroll = max(ui.scroll - 1, 0)
+			y = t.y + t.hh - 1
+		}
+		ui.sel_b = {t.start + y - t.y, clamp(key.x - t.x, 0, t.w - 1)}
+		ui.sel_on = ui.sel_b != ui.sel_a
+	case .Mouse_Up:
+		ui.drag_bar = false
+		if ui.selecting {
+			ui.selecting = false
+			if ui.sel_on do copy_selection(ui)
+		}
+	}
+}
+
+scroll_to_thumb :: proc(ui: ^Ui, off: int) {
+	t := &ui.tr
+	span := max(t.hh - t.thumb, 1)
+	pos := clamp(off - ui.drag_grab, 0, span)
+	ui.scroll = t.max_scroll - pos * t.max_scroll / span
+}
+
+selection_text :: proc(ui: ^Ui) -> string {
+	rows := transcript_rows(ui, ui.tr.w)
+	sa, sb := sel_range(ui)
+	out := strings.builder_make(context.temp_allocator)
+	for r in max(sa[0], 0) ..= min(sb[0], len(rows) - 1) {
+		row := rows[r]
+		c0 := sa[1] if r == sa[0] else 0
+		c1 := min(sb[1] + 1 if r == sb[0] else len(row), len(row))
+		line := strings.builder_make(context.temp_allocator)
+		for cx in max(c0, 0) ..< c1 do if row[cx].r != 0 do strings.write_rune(&line, row[cx].r)
+		if r > sa[0] do strings.write_byte(&out, '\n')
+		strings.write_string(&out, strings.trim_right(strings.to_string(line), " "))
+	}
+	return strings.to_string(out)
+}
+
+// Copies with OSC 52 (the terminal's clipboard, which also works over SSH)
+// and with the desktop's clipboard tool when there is one.
+copy_selection :: proc(ui: ^Ui) {
+	text := selection_text(ui)
+	if text == "" do return
+	tty_write(ui.tty, fmt.tprintf("\x1b]52;c;%s\x07", base64.encode(transmute([]u8)text, allocator = context.temp_allocator)))
+	tools: [][]string
+	when ODIN_OS == .Darwin {
+		tools = {{"pbcopy"}}
+	} else {
+		if os.get_env("WAYLAND_DISPLAY", context.temp_allocator) != "" {
+			tools = {{"wl-copy"}}
+		} else if os.get_env("DISPLAY", context.temp_allocator) != "" {
+			tools = {{"xclip", "-selection", "clipboard"}, {"xsel", "--clipboard", "--input"}}
+		}
+	}
+	for cmd in tools {
+		r, w, perr := os.pipe()
+		if perr != nil do break
+		p, err := os.process_start(os.Process_Desc{command = cmd, stdin = r})
+		os.close(r)
+		if err != nil {
+			os.close(w)
+			continue
+		}
+		os.write(w, transmute([]u8)text)
+		os.close(w)
+		_, _ = os.process_wait(p)
+		break
+	}
+	n := utf8.rune_count(text)
+	delete(ui.toast, heap())
+	ui.toast = fmt.aprintf("Copied %d character%s to the clipboard", n, n == 1 ? "" : "s", allocator = heap())
+	ui.toast_at = time.tick_now()
 }
 
 draw_welcome :: proc(ui: ^Ui, x, y, w, hh: int) {
@@ -1190,13 +1376,20 @@ draw_status :: proc(ui: ^Ui, y: int, right_in: string) {
 	}
 	x := buf_text(b, 0, y, fmt.tprintf(" %s ", mode_name(k.cfg.mode)), badge)
 	left := k.cfg.model
-	if eff := h.model_effort(k.model, k.cfg.effort); eff != "" do left = fmt.tprintf("%s · %s", left, eff)
+	eff := h.model_effort(k.model, k.cfg.effort)
+	if eff != "" do left = fmt.tprintf("%s · %s", left, eff)
+	ui.foot.y = y
+	ui.foot.spans[0] = {0, x, "mode"}
+	mx := x + 1 + str_width(k.cfg.model)
+	ui.foot.spans[1] = {x + 1, mx, "model"}
+	ui.foot.spans[2] = {mx + 3, mx + 3 + str_width(eff), "effort"} if eff != "" else {}
 	left = fmt.tprintf("%s · %s", left, ui.sid != "" ? h.short_id(ui.sid) : "new session")
 	right := right_in
 	switch {
 	case armed(ui.ed.ctrl_c_at, 2): right = "press ctrl+c again to exit"
 	case armed(ui.ed.esc_at, 1):    right = ui.busy && len(ui.ed.draft) == 0 ? "press esc again to cancel" : "press esc again to clear"
 	case ui.hint != "" && armed(ui.hint_at, 3): right = ui.hint
+	case right == "" && ui.scroll > 0: right = fmt.tprintf("↓ %d more lines · pgdn", ui.scroll)
 	case right == "" && ui.busy:    right = "ctrl+c cancel · ctrl+o detail"
 	case right == "":               right = "/ commands · shift+tab mode · ctrl+o detail"
 	}
@@ -1208,12 +1401,12 @@ draw_status :: proc(ui: ^Ui, y: int, right_in: string) {
 // ---- lifecycle ----------------------------------------------------------------------
 
 screen_enter :: proc(ui: ^Ui) {
-	tty_write(ui.tty, "\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h")
+	tty_write(ui.tty, "\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[?1002h\x1b[?1006h")
 	ui.redraw = true
 }
 
 screen_leave :: proc(ui: ^Ui) {
-	tty_write(ui.tty, "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
+	tty_write(ui.tty, "\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
 }
 
 // Runs the interactive session; ok is false when there is no terminal to use.
@@ -1268,7 +1461,7 @@ tui_run :: proc(k: ^h.Kernel, cli: ^Cli, sid: string) -> (code: int, ok: bool) {
 		}
 		frame(ui)
 		timeout := 250
-		if armed(ui.ed.ctrl_c_at, 2) || armed(ui.ed.esc_at, 1) || armed(ui.hint_at, 3) do timeout = 100
+		if armed(ui.ed.ctrl_c_at, 2) || armed(ui.ed.esc_at, 1) || armed(ui.hint_at, 3) || armed(ui.toast_at, 2) do timeout = 100
 		ui_key(ui, next_key(&ui.keys, timeout))
 	}
 

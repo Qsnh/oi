@@ -5,7 +5,7 @@
 A coding-agent harness in one native binary. The Odin kernel owns all I/O, state and enforcement, and runs the agent loop natively. Plugins and model-written Codemode scripts run in quickjs-ng isolates, with no syscalls of their own. Shell commands and MCP servers run under an OS sandbox (Landlock on Linux).
 
 ```
-make            # ./oi  (3.4 MB stripped; quickjs-ng + SQLite statically linked)
+make            # ./oi  (3.6 MiB stripped; quickjs-ng + SQLite statically linked)
 make lib        # build/libharness.so + include/oi.h
 make test       # Odin unit tests + end-to-end suite (offline, no API key)
 ```
@@ -35,14 +35,52 @@ oi doctor                           # sandbox / runtime / model / credential sta
 - **Commands.** Type `/` to open the command menu. It filters as you type: exact names first, then prefixes, then substrings, then letters in order, so `/mdl` finds `/model`. Enter runs the highlighted command. `/model`, `/effort`, `/mode`, `/resume`, `/rewind`, `/provider` and `/logout` open a picker for their argument; Tab completes and Esc closes.
 - **Providers.** `/provider` lists every provider with how it is connected: env var, config, keychain, or local. Picking an unconnected one asks for its API key without showing it, stores the key in the OS keychain, and opens `/model` on that provider. `/logout` removes a stored key.
 - **Turns.** A prompt typed while a turn runs waits in a queue. Ctrl+C or Esc twice cancels the turn. Approvals pop up above the input box and take one key: `1`/`y` allow, `2`/`a` always allow, `3`/`n`/Esc deny.
-- **Keys.** PgUp/PgDn and the mouse wheel scroll; Ctrl+O shows full tool output and thinking. Shift+Tab cycles the permission mode; the UI saves the new mode as `permission_mode` in the config file that sets it (the project's `.oi/config.json` if it does, otherwise `~/.config/oi/config.json`). Alt+Enter, Ctrl+J, or `\` then Enter inserts a newline, and pasted text stays one prompt. Up and Down move between lines, then through prompt history (kept in `<data>/history`). Ctrl+D, or Ctrl+C twice, exits; Ctrl+Z suspends. Since the UI captures the mouse, most terminals select text with Shift+drag.
+- **Keys.** PgUp/PgDn and the mouse wheel scroll; Ctrl+O shows full tool output and thinking. Shift+Tab cycles the permission mode, which is saved to config (see Configuration). Alt+Enter, Ctrl+J, or `\` then Enter inserts a newline, and pasted text stays one prompt. Up and Down move between lines, then through prompt history (kept in `<data>/history`). Ctrl+D, or Ctrl+C twice, exits; Ctrl+Z suspends. Drag over the conversation to select text; letting go copies it to the clipboard (OSC 52, plus `wl-copy`, `xclip`, `xsel` or `pbcopy` when available). Drag the scrollbar thumb, or click its track, to scroll. Shift+drag still uses the terminal's own selection.
 - **Command output.** stdout and stderr are captured while the UI runs, so command output and anything plugins print appear in the conversation.
 
 `/help` lists every command and key. With stdin not a terminal, `oi` reads prompts line by line instead.
 
 Flags: `-y` (auto-approve), `--read-only`, `-m/--model provider/model`, `--effort`, `--no-net`, `--sandbox auto|require|off`, `--write-root DIR`, `--plugin FILE`, `--no-plugins`. The default model is `anthropic/claude-opus-5-5` at effort `high`; see Providers below.
 
-Config is read from `~/.config/oi/config.json`, then `.oi/config.json`. The keys are `model`, `effort`, `providers`, `prompt_cache`, `permission_mode` (`ask`|`auto`|`read-only`), `sandbox`, `network`, `write_roots`, `max_steps`, `compact_threshold`, `bash_timeout_ms`, `codemode_mem_mb` and `codemode_timeout_ms`. `AGENTS.md` in the workspace (and in `~/.config/oi/`) is added to the system prompt.
+`AGENTS.md` in the workspace (and in `~/.config/oi/`) is added to the system prompt.
+
+## Configuration
+
+oi reads two JSON files, the later one winning key by key:
+
+1. `~/.config/oi/config.json` (or `$XDG_CONFIG_HOME/oi/config.json`): your defaults.
+2. `.oi/config.json` in the working directory: per-project overrides.
+
+Then `OI_MODEL` and command-line flags override both, for that run only. Neither file has to exist.
+
+```json
+{
+  "model": "deepseek/deepseek-v4-pro",
+  "effort": "max",
+  "permission_mode": "auto",
+  "sandbox": "auto",
+  "network": true,
+  "write_roots": ["/tmp/scratch"]
+}
+```
+
+| Key | Values | Default |
+|---|---|---|
+| `model` | `provider/model`; see Providers | `anthropic/claude-opus-5-5` |
+| `effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, clamped to what the model accepts | `high` |
+| `permission_mode` | `ask`, `auto` (approve everything) or `read-only` | `ask` |
+| `providers` | custom providers and key refs; see Providers | |
+| `prompt_cache` | `5m`, `1h` or `off` | `5m` |
+| `sandbox` | `auto`, `require` or `off` | `auto` |
+| `network` | outbound network for shell and MCP children | `true` |
+| `write_roots` | extra writable directories (appended across files) | |
+| `max_tokens` | output token cap per request | `64000` |
+| `max_steps` | steps per turn | `200` |
+| `compact_threshold` | input tokens that trigger compaction | `400000` |
+| `bash_timeout_ms` | shell command timeout | `120000` |
+| `codemode_mem_mb`, `codemode_timeout_ms` | code-mode memory and time limits | `64`, `60000` |
+
+**Saved choices.** Picking a model (`/model`), an effort (`/effort`) or a permission mode (`/mode`, Shift+Tab) in the full-screen UI writes it back, so the next run starts the same way. It goes to the project's `.oi/config.json` when that file already sets the key, otherwise to the user file. Other keys are kept, and the file is rewritten pretty-printed with sorted keys. `/model` and `/effort` also save from the line-by-line mode. Flags, `OI_MODEL` and resuming a session that used another model never write config.
 
 ## Providers
 
@@ -214,9 +252,11 @@ The plugin layer is not trusted to enforce anything. Enforcement lives in the ke
 
 ## Testing
 
-`make test` runs 24 Odin unit tests and 78 end-to-end checks. The end-to-end suite uses a scripted mock provider (`OI_MOCK_SCRIPT`, with every request recorded to `OI_MOCK_RECORD`), a pty-driven terminal UI session (read through a small VT emulator), a fake MCP server, an ACP client, the HTTP daemon, the C ABI, Landlock, replay, and a local stand-in for all four LLM wire APIs. The stand-in covers each API's round trip and same-model reasoning replay, cross-provider conversion, retries, usage and cost normalization, and the OpenCode Zen free tier.
+`make test` runs 24 Odin unit tests and 82 end-to-end checks. The end-to-end suite uses a scripted mock provider (`OI_MOCK_SCRIPT`, with every request recorded to `OI_MOCK_RECORD`), a pty-driven terminal UI session (read through a small VT emulator), a fake MCP server, an ACP client, the HTTP daemon, the C ABI, Landlock, replay, and a local stand-in for all four LLM wire APIs. The stand-in covers each API's round trip and same-model reasoning replay, cross-provider conversion, retries, usage and cost normalization, and the OpenCode Zen free tier.
 
 ## Deviations from the design draft
+
+The full design, updated to match the build, is in [DESIGN.md](DESIGN.md).
 
 - **Native loop.** The agent loop is native Odin. QuickJS hosts plugins and Codemode only. Plugins shape the loop through `before_model` / `before_tool` hooks, prompts and tools, but cannot replace it.
 - **Not fully static.** quickjs-ng and SQLite are statically linked, but TLS uses the system libcurl, which is dynamically linked.

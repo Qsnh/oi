@@ -418,7 +418,7 @@ repl_command :: proc(k: ^h.Kernel, sid: ^string, line: string) -> bool {
 			fmt.eprintln(e)
 			return false
 		}
-		fmt.eprintfln("model → %s (%s)", k.cfg.model, h.WIRE_API_NAMES[k.model.api])
+		fmt.eprintfln("model → %s (%s)%s", k.cfg.model, h.WIRE_API_NAMES[k.model.api], save_setting(k, "model", k.cfg.model))
 	case "effort":
 		if arg == "" {
 			eff := h.model_effort(k.model, k.cfg.effort)
@@ -433,12 +433,13 @@ repl_command :: proc(k: ^h.Kernel, sid: ^string, line: string) -> bool {
 		}
 		k.cfg.effort = strings.clone(arg)
 		eff := h.model_effort(k.model, k.cfg.effort)
+		saved := save_setting(k, "effort", arg)
 		if eff == "" {
-			fmt.eprintfln("effort → %s (%s does not reason; applies when you switch models)", arg, k.cfg.model)
+			fmt.eprintfln("effort → %s (%s does not reason; applies when you switch models)%s", arg, k.cfg.model, saved)
 		} else if eff != arg {
-			fmt.eprintfln("effort → %s (%s accepts %s)", arg, k.cfg.model, eff)
+			fmt.eprintfln("effort → %s (%s accepts %s)%s", arg, k.cfg.model, eff, saved)
 		} else {
-			fmt.eprintfln("effort → %s", eff)
+			fmt.eprintfln("effort → %s%s", eff, saved)
 		}
 	case "mode":
 		if arg == "" {
@@ -465,6 +466,14 @@ repl_command :: proc(k: ^h.Kernel, sid: ^string, line: string) -> bool {
 		}
 	}
 	return false
+}
+
+// Writes a setting the user just chose to their config so later runs start
+// with it, and returns a note for the confirmation line.
+save_setting :: proc(k: ^h.Kernel, key, value: string) -> string {
+	path, err := h.config_set(&k.cfg, key, value)
+	if err != "" do return fmt.tprintf(" · not saved: %s", err)
+	return fmt.tprintf(" · saved to %s", home_path(path))
 }
 
 provider_command :: proc(k: ^h.Kernel, id: string) {

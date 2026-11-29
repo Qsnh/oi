@@ -11,6 +11,7 @@ import "core:mem/virtual"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -374,13 +375,14 @@ Key_Kind :: enum {
 	None, Rune, Paste, Enter, Newline, Tab, Shift_Tab, Backspace, Delete,
 	Left, Right, Up, Down, Home, End, Word_Left, Word_Right, Word_Backspace, Word_Delete,
 	Esc, Ctrl_C, Ctrl_D, Ctrl_K, Ctrl_U, Ctrl_L, Ctrl_Z, Ctrl_P, Ctrl_O, Eof,
-	Page_Up, Page_Down, Wheel_Up, Wheel_Down,
+	Page_Up, Page_Down, Wheel_Up, Wheel_Down, Mouse_Down, Mouse_Drag, Mouse_Up,
 }
 
 Key :: struct {
 	kind: Key_Kind,
 	r:    rune,
 	text: string, // Paste
+	x, y: int,    // mouse events: 0-based cell
 }
 
 Key_Reader :: struct {
@@ -525,9 +527,19 @@ csi_key :: proc(kr: ^Key_Reader) -> Key {
 	key_take(kr, i + 1)
 	if final == '~' && params == "200" do return read_paste(kr)
 	if strings.has_prefix(params, "<") && (final == 'M' || final == 'm') { // SGR mouse
-		if final == 'M' && strings.has_prefix(params, "<64;") do return {kind = .Wheel_Up}
-		if final == 'M' && strings.has_prefix(params, "<65;") do return {kind = .Wheel_Down}
-		return {}
+		f := strings.split(params[1:], ";", context.temp_allocator)
+		if len(f) != 3 do return {}
+		btn, _ := strconv.parse_int(f[0])
+		mx, _ := strconv.parse_int(f[1])
+		my, _ := strconv.parse_int(f[2])
+		key := Key{x = mx - 1, y = my - 1}
+		switch btn &~ 28 { // without the shift/alt/ctrl bits
+		case 64: key.kind = .Wheel_Up
+		case 65: key.kind = .Wheel_Down
+		case 0:  key.kind = .Mouse_Up if final == 'm' else .Mouse_Down // left button
+		case 32: key.kind = .Mouse_Drag // motion with the left button held
+		}
+		return key
 	}
 	mod := ""
 	if j := strings.index_byte(params, ';'); j >= 0 do mod = params[j + 1:]

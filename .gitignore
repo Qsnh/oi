@@ -4,3 +4,5 @@
 *.db
 *.db-wal
 *.db-shm
+.oi
+.amp

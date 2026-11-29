@@ -358,20 +358,24 @@ EOF
 # (cursor moves, SGR bold, clears; all the UI emits). Types /mode, Tab opens
 # the picker, Down + Enter picks "auto"; a bracketed paste with a \r line
 # break is one prompt; the reply's **it** must be bold; Ctrl-D exits.
-out=$(cd "$W" && OI_MOCK_SCRIPT="$T/s9.jsonl" OI_MOCK_RECORD="$T/s9.rec" timeout 30 python3 -I - "$OI" <<'EOF' 2>&1
-import codecs, fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata
+out=$(cd "$W" && OI_MOCK_SCRIPT="$T/s9.jsonl" OI_MOCK_RECORD="$T/s9.rec" timeout 30 env -u WAYLAND_DISPLAY -u DISPLAY python3 -I - "$OI" <<'EOF' 2>&1
+import base64, codecs, fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata
 W, H = 100, 30
 pid, fd = pty.fork()
 if pid == 0:
     os.execv(sys.argv[1], [sys.argv[1]])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
 cells = [[(" ", False)] * W for _ in range(H)]
-cx = cy = 0; bold = False; pend = ""; dec = codecs.getincrementaldecoder("utf-8")("replace")
+cx = cy = 0; bold = False; pend = ""; osc = []; dec = codecs.getincrementaldecoder("utf-8")("replace")
 def feed(data):
     global cx, cy, bold, pend, cells
     t = pend + dec.decode(data); pend = ""; i = 0
     while i < len(t):
         ch = t[i]
+        if t.startswith("\x1b]", i):  # OSC, e.g. 52 (clipboard)
+            j = t.find("\x07", i)
+            if j < 0: pend = t[i:]; return
+            osc.append(t[i + 2:j]); i = j + 1; continue
         if ch == "\x1b":
             m = re.compile(r"\x1b\[([0-9;?<]*)([@-~])").match(t, i)
             if not m:
@@ -396,6 +400,12 @@ def feed(data):
         if 0 <= cy < H and 0 <= cx < W: cells[cy][cx] = (ch, bold)
         cx += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
 def screen(): return "\n".join("".join(c for c, _ in row) for row in cells)
+def pump(t):
+    end = time.time() + t
+    while time.time() < end:
+        if select.select([fd], [], [], 0.05)[0]:
+            try: feed(os.read(fd, 65536))
+            except OSError: break
 def until(s, t=10):
     end = time.time() + t
     while s not in screen() and time.time() < end:
@@ -414,6 +424,24 @@ until("1 step")
 row = next(r for r in cells if "Got it." in "".join(c for c, _ in r))
 line = "".join(c for c, _ in row); j = line.index("Got it.")
 print("bold-rendered" if row[j + 4][1] and row[j + 5][1] and not row[j][1] else "bold-missing")
+ry = cells.index(row)
+# drag across "Got it." and let go: the selection is copied with OSC 52
+os.write(fd, b"\x1b[<0;%d;%dM" % (j + 1, ry + 1)); time.sleep(0.05)
+os.write(fd, b"\x1b[<32;%d;%dM" % (j + 7, ry + 1)); time.sleep(0.05)
+os.write(fd, b"\x1b[<0;%d;%dm" % (j + 7, ry + 1)); pump(0.5)
+clip = [base64.b64decode(o.split(";", 2)[2]).decode() for o in osc if o.startswith("52;")]
+print("copied:" + (clip[-1] if clip else "<nothing>"))
+# fill the conversation past the screen, then click the top of the scrollbar
+os.write(fd, b"/help\r"); until("typing during a turn queues")
+assert "/mode auto" not in screen(), screen()
+os.write(fd, b"\x1b[<0;%d;2M" % W); time.sleep(0.05); os.write(fd, b"\x1b[<0;%d;2m" % W)
+until("/mode auto")
+print("scrollbar-jumped")
+# clicking the mode badge in the status bar opens the mode picker
+os.write(fd, b"\x1b[<0;2;%dM" % H); time.sleep(0.05); os.write(fd, b"\x1b[<0;2;%dm" % H)
+until("Permission modes")
+print("footer-picker")
+os.write(fd, b"\x1b"); time.sleep(0.3)
 os.write(fd, b"\x04")
 _, status = os.waitpid(pid, 0)
 print("exit", os.waitstatus_to_exitcode(status))
@@ -432,8 +460,15 @@ EOF
 check "slash menu completes and picks an argument" 'grep -q "^picked-auto" <<<"$out"' "$out"
 check "pasted line breaks stay in one prompt" 'grep -q "first\\\\nsecond" "$T/s9.rec"' "$(cat "$T/s9.rec" 2>/dev/null | head -c 600)"
 check "replies render Markdown" 'grep -q "^bold-rendered" <<<"$out"' "$out"
+check "dragging over text copies it (OSC 52)" 'grep -qx "copied:Got it." <<<"$out"' "$out"
+check "clicking the scrollbar track scrolls there" 'grep -q "^scrollbar-jumped" <<<"$out"' "$out"
+check "clicking the status bar mode opens its picker" 'grep -q "^footer-picker" <<<"$out"' "$out"
 check "ctrl+d exits cleanly" 'grep -q "^exit 0" <<<"$out"' "$out"
 check "the picked mode survives a restart" 'grep -q "^restarted-in-auto" <<<"$out" && grep -q "\"permission_mode\": \"auto\"" "$T/config/oi/config.json"' "$out"
+W="$T/w-model"; mkdir -p "$W"
+out=$(cd "$W" && printf '/model deepseek/deepseek-v4-pro\n/effort max\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1 \
+	&& printf '/status\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1)
+check "the picked model and effort survive a restart" 'grep -q "^model     deepseek/deepseek-v4-pro" <<<"$out" && grep -q "^effort    max" <<<"$out"' "$out"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ $fail -eq 0 ]
