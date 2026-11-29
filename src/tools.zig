@@ -2,6 +2,7 @@
 //! plain inputs and return plain outputs, never touching kernel state.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("json.zig");
@@ -157,32 +158,43 @@ pub const BashParams = struct {
 /// deadline; the process tree is killed on timeout or cancel.
 pub fn bash(a: Allocator, bp: BashParams) Output {
     const io = bp.io;
-    const ends = platform.pipe() catch return .{ .content = "pipe failed", .is_error = true };
+    // POSIX: stdout and stderr share one pipe, so their output interleaves
+    // exactly as a terminal would show it. Windows cannot hand an anonymous
+    // pipe to a child through std (it reopens the handle, which pipes refuse),
+    // so there the two streams get their own pipes and are read together.
+    const merged = builtin.os.tag != .windows;
+    const ends: [2]Io.File = if (merged)
+        platform.pipe() catch return .{ .content = "pipe failed", .is_error = true }
+    else
+        undefined;
     var child = std.process.spawn(io, .{
         .argv = bp.argv,
         .cwd = .{ .path = bp.cwd },
         .environ_map = bp.env,
         .stdin = .ignore,
-        .stdout = .{ .file = ends[1] },
-        .stderr = .{ .file = ends[1] },
+        .stdout = if (merged) .{ .file = ends[1] } else .pipe,
+        .stderr = if (merged) .{ .file = ends[1] } else .pipe,
     }) catch |x| {
-        ends[0].close(io);
-        ends[1].close(io);
+        if (merged) {
+            ends[0].close(io);
+            ends[1].close(io);
+        }
         return Output.err(a, "failed to start shell: {s}", .{@errorName(x)});
     };
-    ends[1].close(io);
-    defer ends[0].close(io);
+    if (merged) ends[1].close(io);
+    defer if (merged) ends[0].close(io);
+    const n_streams = if (merged) 1 else 2;
+    const streams: [n_streams]Io.File = if (merged) .{ends[0]} else .{ child.stdout.?, child.stderr.? };
 
     var out: std.ArrayList(u8) = .empty;
     var timed_out = false;
     var cancelled = false;
     const deadline = util.monoMs(io) + bp.timeout_ms;
 
-    var mr_buf: Io.File.MultiReader.Buffer(1) = undefined;
+    var mr_buf: Io.File.MultiReader.Buffer(n_streams) = undefined;
     var mr: Io.File.MultiReader = undefined;
-    mr.init(a, io, mr_buf.toStreams(), &.{ends[0]});
+    mr.init(a, io, mr_buf.toStreams(), &streams);
     defer mr.deinit();
-    const r = mr.reader(0);
     while (true) {
         const done = blk: {
             mr.fill(4096, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |x| switch (x) {
@@ -191,9 +203,12 @@ pub fn bash(a: Allocator, bp: BashParams) Output {
             };
             break :blk false;
         };
-        const got = r.buffered();
-        if (out.items.len < max_output * 4) out.appendSlice(a, got[0..@min(got.len, max_output * 4 - out.items.len)]) catch {};
-        r.tossBuffered();
+        for (0..n_streams) |i| {
+            const r = mr.reader(i);
+            const got = r.buffered();
+            if (out.items.len < max_output * 4) out.appendSlice(a, got[0..@min(got.len, max_output * 4 - out.items.len)]) catch {};
+            r.tossBuffered();
+        }
         if (done) break;
         if (util.monoMs(io) > deadline) {
             timed_out = true;
