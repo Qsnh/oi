@@ -103,6 +103,36 @@ config_load :: proc(cfg: ^Config) -> string {
 	return ""
 }
 
+// Sets one top-level string key in the config file that decides it: the
+// project's .oi/config.json when it already sets the key, otherwise the
+// user's config.json. Other keys are kept; the file is rewritten with sorted
+// keys. Returns the file written.
+config_set :: proc(cfg: ^Config, key, value: string) -> (path: string, err: string) {
+	context.allocator = context.temp_allocator
+	project := pjoin({cfg.cwd, ".oi", "config.json"})
+	path = pjoin({config_home_dir(), "config.json"})
+	if data, e := os.read_entire_file(project, context.temp_allocator); e == nil {
+		if v, ok := parse_json(string(data)); ok {
+			if _, has := obj_get(v, key); has do path = project
+		}
+	}
+	root := make(json.Object)
+	if data, e := os.read_entire_file(path, context.temp_allocator); e == nil {
+		v, ok := parse_json(string(data))
+		obj, is_obj := v.(json.Object)
+		if !ok || !is_obj do return path, fmt.tprintf("%s is not a JSON object; not changing it", path)
+		root = obj
+	}
+	root[key] = json.String(value)
+	out, merr := json.marshal(root, {pretty = true, use_spaces = true, spaces = 2, sort_maps_by_key = true})
+	if merr != nil do return path, "could not encode the config"
+	os.make_directory_all(filepath.dir(path))
+	if e := os.write_entire_file(path, fmt.tprintf("%s\n", string(out))); e != nil {
+		return path, fmt.tprintf("could not write %s", path)
+	}
+	return path, ""
+}
+
 config_apply_json :: proc(cfg: ^Config, v: json.Value) -> string {
 	if _, ok := v.(json.Object); !ok {
 		return "config must be an object"

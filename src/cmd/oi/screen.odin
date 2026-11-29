@@ -356,6 +356,7 @@ Ui :: struct {
 	key_label:  string,
 	key_hint:   string,
 	key_buf:    [dynamic]rune,
+	mode_seen:  h.Permission_Mode, // last mode written to config
 	// captured stdout and stderr
 	mu:         sync.Mutex,
 	out_r:      posix.FD,
@@ -914,6 +915,14 @@ home_path :: proc(p: string) -> string {
 
 frame :: proc(ui: ^Ui) {
 	drain_output(ui)
+	if ui.k.cfg.mode != ui.mode_seen { // shift+tab or /mode: keep it for later runs
+		ui.mode_seen = ui.k.cfg.mode
+		if path, err := h.config_set(&ui.k.cfg, "permission_mode", mode_name(ui.k.cfg.mode)); err != "" {
+			set_hint(ui, err)
+		} else {
+			set_hint(ui, fmt.tprintf("mode saved to %s", home_path(path)))
+		}
+	}
 	cols, rows := term_size()
 	if cols != ui.cur.w || rows != ui.cur.h || ui.redraw {
 		buf_resize(&ui.cur, cols, rows, Cell{' ', {}})
@@ -1237,6 +1246,7 @@ tui_run :: proc(k: ^h.Kernel, cli: ^Cli, sid: string) -> (code: int, ok: bool) {
 		ui.out_r = fds[0]
 		thread.create_and_start_with_data(ui, out_reader, self_cleanup = true)
 	}
+	ui.mode_seen = k.cfg.mode
 	h.kernel_unsubscribe(k, cli.sink_id)
 	h.kernel_subscribe(k, tui_sink, ui)
 	k.asker = h.Asker{tui_ask, ui}

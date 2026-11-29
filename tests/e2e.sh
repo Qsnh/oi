@@ -417,12 +417,23 @@ print("bold-rendered" if row[j + 4][1] and row[j + 5][1] and not row[j][1] else 
 os.write(fd, b"\x04")
 _, status = os.waitpid(pid, 0)
 print("exit", os.waitstatus_to_exitcode(status))
+# a restart keeps the mode picked above (written to config.json)
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1]])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
+cells = [[(" ", False)] * W for _ in range(H)]
+until("type / for commands")
+print("restarted-in-" + "".join(c for c, _ in cells[H - 1]).split()[0])
+os.write(fd, b"\x04")
+os.waitpid(pid, 0)
 EOF
 )
 check "slash menu completes and picks an argument" 'grep -q "^picked-auto" <<<"$out"' "$out"
 check "pasted line breaks stay in one prompt" 'grep -q "first\\\\nsecond" "$T/s9.rec"' "$(cat "$T/s9.rec" 2>/dev/null | head -c 600)"
 check "replies render Markdown" 'grep -q "^bold-rendered" <<<"$out"' "$out"
 check "ctrl+d exits cleanly" 'grep -q "^exit 0" <<<"$out"' "$out"
+check "the picked mode survives a restart" 'grep -q "^restarted-in-auto" <<<"$out" && grep -q "\"permission_mode\": \"auto\"" "$T/config/oi/config.json"' "$out"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ $fail -eq 0 ]
