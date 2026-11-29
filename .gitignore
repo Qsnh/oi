@@ -1,9 +1,10 @@
+/zig-out/
+/.zig-cache/
 /oi
 /oi-*
 /oi.exe
-/build/
 *.db
 *.db-wal
 *.db-shm
 .oi
-.amp
+/build/

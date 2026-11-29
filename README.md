@@ -2,7 +2,7 @@
 
 # oi
 
-A coding-agent harness in one native binary. The Odin kernel owns all I/O, state and enforcement, and runs the agent loop natively. Plugins and model-written Codemode scripts run in quickjs-ng isolates, with no syscalls of their own. Shell commands and MCP servers run under an OS sandbox (Landlock on Linux).
+A coding-agent harness in one native binary. The Zig kernel owns all I/O, state and enforcement, and runs the agent loop natively. Plugins and model-written Codemode scripts run in quickjs-ng isolates, with no syscalls of their own. Shell commands and MCP servers run under an OS sandbox (Landlock on Linux).
 
 ## Install
 
@@ -14,23 +14,25 @@ curl -fsSL https://github.com/egoist/oi/releases/latest/download/install.sh | sh
 irm https://github.com/egoist/oi/releases/latest/download/install.ps1 | iex           # Windows
 ```
 
-The script downloads the binary for your platform (Linux x64/arm64, macOS arm64, Windows x64), checks its SHA-256 against the release's `checksums.txt`, and installs it to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\oi`, added to your PATH). Set `OI_VERSION` for a specific release and `OI_INSTALL_DIR` for another directory. On Linux, oi needs libcurl (`libcurl4` on Debian/Ubuntu).
+The script downloads the binary for your platform (Linux x64/arm64, macOS arm64, Windows x64/arm64), checks its SHA-256 against the release's `checksums.txt`, and installs it to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\oi`, added to your PATH). Set `OI_VERSION` for a specific release and `OI_INSTALL_DIR` for another directory. The Linux binaries are fully static, so they run on any distribution.
 
 **Updates.** Interactive sessions check for a new release once a day in the background and install it, checksum-verified, for the next start. `oi update` updates now, and `oi update --check` only reports. Turn automatic updates off with `"auto_update": false` in config or `OI_NO_UPDATE=1`. Local builds report version `dev` and never update themselves.
 
-**Releases.** Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds and tests every platform, then publishes the binaries, `checksums.txt`, `latest.json` (what the updater reads) and both install scripts as a GitHub release. Tags with a `-` suffix become prereleases, which the updater ignores. Pushes and pull requests run the same builds and tests without publishing.
+**Releases.** Pushing a `v*` tag runs `.github/workflows/release.yml`. One Linux runner runs the full test suite and cross-compiles every platform, each platform then runs a smoke test natively, and the job publishes the binaries, `checksums.txt`, `latest.json` (what the updater reads) and both install scripts as a GitHub release. Tags with a `-` suffix become prereleases, which the updater ignores. Pushes and pull requests run the same builds and tests without publishing.
 
 ## Build
 
 ```
-make            # ./oi  (3.6 MiB stripped; quickjs-ng + SQLite statically linked)
-make lib        # build/libharness.so + include/oi.h
-make test       # Odin unit tests + end-to-end suite (offline, no API key)
+zig build                       # zig-out/bin/oi (debug)
+zig build -Doptimize=small      # release build, stripped (2.8 MiB, fully static with -Dtarget=x86_64-linux-musl)
+zig build lib                   # zig-out/lib/libharness.{so,dylib,dll} + zig-out/include/oi.h
+zig build test                  # unit tests
+zig build e2e                   # end-to-end suite against this build (offline, no API key)
 ```
 
-Requires the Odin compiler (pinned in `mise.toml`: `mise install`), a C compiler, and libcurl. The tests also use `python3`, `curl` and `sqlite3`. `make ODIN_FLAGS="-o:speed -define:OI_VERSION=1.2.3"` stamps a version.
+Requires only Zig 0.17.1 (pinned in `mise.toml`: `mise install`). Zig compiles the vendored quickjs-ng and SQLite itself, and HTTPS goes through Zig's standard library, so there is no C toolchain or libcurl to install. The end-to-end tests also use `python3`, `curl`, `sqlite3` and a C compiler (for the C ABI check). `-Dversion=1.2.3` stamps a version.
 
-On Windows, run `scripts/build-windows.ps1` from a Visual Studio developer shell that has clang-cl. It builds `oi.exe` with Odin's bundled static libcurl.
+Any platform cross-compiles from any other: `zig build -Doptimize=small -Dtarget=x86_64-windows-gnu`, `-Dtarget=aarch64-macos`, `-Dtarget=aarch64-linux-musl`, and so on.
 
 ## Using it
 
@@ -106,7 +108,7 @@ Then `OI_MODEL` and command-line flags override both, for that run only. Neither
 
 ## Providers
 
-oi speaks four wire APIs natively over libcurl and SSE, with no SDKs. Every model resolves to one of them:
+oi speaks four wire APIs natively over Zig's `std.http` client (TLS included) and SSE, with no SDKs. Every model resolves to one of them:
 
 | Wire API | Endpoint | Used for |
 | --- | --- | --- |
@@ -164,7 +166,7 @@ Two exceptions:
 - **Compaction reads the cache:** its request reuses the loop's exact system prompt, tools and history, and appends the summarize instruction at the end.
 - **`tool_search` activations don't invalidate the cache on current Claude models** (Opus 5.5, Fable 5.x, Sonnet 5.5, Haiku 5.5, …). `tools[]` stays as first sent, and each activated tool arrives as a `tool_addition` block in a system message at the point in history where it was found (beta `inline-tools-2026-09-15`). Other providers get the full, sorted tool list.
 
-`make test` checks all of this on real multi-step sessions: tools and system byte-identical, and each request a strict prefix-extension of the previous one.
+`zig build e2e` checks all of this on real multi-step sessions: tools and system byte-identical, and each request a strict prefix-extension of the previous one.
 
 Per provider:
 
@@ -193,8 +195,8 @@ The turn footer shows the cache-hit share, e.g. `4.0k in / 49 out · 40% cached 
 ```
 clients      CLI/REPL · ACP stdio (oi rpc) · HTTP+SSE (oi serve) · C ABI (libharness)
                                    │ all drive one Kernel
-kernel       event-sourced SQLite tree · capability gate · LLM supervisor (curl SSE)
-(Odin)       native agent loop · worker-thread jobs + main-thread pump · MCP supervisor
+kernel       event-sourced SQLite tree · capability gate · LLM supervisor (std.http SSE)
+(Zig)        native agent loop · worker-thread jobs + main-thread pump · MCP supervisor
                  │ host functions only                     │ re-exec `oi __sandbox`
 planes       quickjs-ng isolates                         OS sandbox (Landlock / Seatbelt)
              plugins (per-plugin runtime, byte cap)      bash, stdio MCP servers
@@ -274,14 +276,14 @@ The plugin layer is not trusted to enforce anything. Enforcement lives in the ke
 
 ## Testing
 
-`make test` runs 24 Odin unit tests and 82 end-to-end checks. The end-to-end suite uses a scripted mock provider (`OI_MOCK_SCRIPT`, with every request recorded to `OI_MOCK_RECORD`), a pty-driven terminal UI session (read through a small VT emulator), a fake MCP server, an ACP client, the HTTP daemon, the C ABI, Landlock, replay, and a local stand-in for all four LLM wire APIs. The stand-in covers each API's round trip and same-model reasoning replay, cross-provider conversion, retries, usage and cost normalization, and the OpenCode Zen free tier.
+`zig build test` runs 53 unit tests and `zig build e2e` runs 82 end-to-end checks. The end-to-end suite uses a scripted mock provider (`OI_MOCK_SCRIPT`, with every request recorded to `OI_MOCK_RECORD`), a pty-driven terminal UI session (read through a small VT emulator), a fake MCP server, an ACP client, the HTTP daemon, the C ABI, Landlock, replay, and a local stand-in for all four LLM wire APIs. The stand-in covers each API's round trip and same-model reasoning replay, cross-provider conversion, retries, usage and cost normalization, and the OpenCode Zen free tier.
 
 ## Deviations from the design draft
 
 The full design, updated to match the build, is in [DESIGN.md](DESIGN.md).
 
-- **Native loop.** The agent loop is native Odin. QuickJS hosts plugins and Codemode only. Plugins shape the loop through `before_model` / `before_tool` hooks, prompts and tools, but cannot replace it.
-- **Not fully static.** quickjs-ng and SQLite are statically linked, but TLS uses the system libcurl, which is dynamically linked.
+- **Native loop.** The agent loop is native Zig. QuickJS hosts plugins and Codemode only. Plugins shape the loop through `before_model` / `before_tool` hooks, prompts and tools, but cannot replace it.
+- **Fully static on Linux only.** quickjs-ng and SQLite are compiled in, and TLS is Zig's own, so the Linux (musl) binaries have no dynamic dependencies. macOS and Windows binaries link only the operating system's own libraries.
 - **Network control is on/off only.** Landlock filters TCP by port, not by host, so there is no hostname allowlist.
 - **MCP is stdio only.** Streamable-HTTP transport is not built yet.
 - **Platform support.** The macOS Seatbelt profile is written but not yet exercised. On Windows:

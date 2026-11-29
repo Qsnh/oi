@@ -1,4 +1,4 @@
-# oi design: an Odin microkernel with quickjs-ng
+# oi design: a Zig microkernel with quickjs-ng
 
 This is the architecture specification for `oi`, a coding-agent harness in one native binary. It started as a design draft. This copy describes the system as built, and each section marks where the build departs from the draft and why. The README covers usage. This file covers structure and reasoning.
 
@@ -13,10 +13,10 @@ and to put an OS-level security boundary under all of them.
 
 | | Draft target | As built |
 |---|---|---|
-| Binary | under 10 MB, fully static | about 3.6 MiB stripped. quickjs-ng and SQLite are linked statically. libcurl is the system library, linked dynamically. |
+| Binary | under 10 MB, fully static | about 2.8 MiB stripped (`-Doptimize=small`). quickjs-ng and SQLite are compiled in, TLS is Zig's own, and the Linux (musl) build is fully static. |
 | Turn-1 tools | `read`, `write`, `edit`, `bash`, under 1,000 prompt tokens | the same four, plus `tool_search` and `codemode`: about 900 tokens together with the system prompt |
 | JS engines | one quickjs-ng engine for plugins and Codemode | the same |
-| Guest syscalls | none: every capability goes through Odin's gate | the same |
+| Guest syscalls | none: every capability goes through the kernel's gate | the same |
 
 ## Where other harnesses stood in late 2026
 
@@ -34,18 +34,18 @@ No single tool also had a small embeddable native binary, reversible loop-level 
 | [Vercel `fx`](https://deepwiki.com/vercel-labs/fx) | Zig (about 6.3 MiB, `libfx`) | minimal prompt, MCP through lazy `capability_search` ([Flavio Copes](https://flaviocopes.com/fx/)) | compiled Zig core, ACP server, opaque `checkpoint()` | permission modes, keychain OAuth, untrusted-evidence tagging |
 | [DeepSeek `dsh`](https://github.com/deepseek-ai/deepseek-harness) | Node / TypeScript | plugin tools plus Programmatic Tool Calling ([DataCamp](https://www.datacamp.com/blog/what-is-deepseek-harness)) | [Cordis](https://floatboat.ai/blog/cordis-plugin-framework) reversible plugins; even the loop is swappable | Cordis is explicitly not an OS or credential boundary |
 | [OpenCode](https://github.com/anomalyco/opencode) | local HTTP server | built-in coding tools, MCP, multi-provider routing | OpenAPI 3.1 server behind the TUI, IDE, desktop app and SDK ([Analytics Vidhya](https://www.analyticsvidhya.com/blog/2026/09/opencode-ai-explained/)) | local process, coarse OS isolation |
-| **oi** | Odin binary, C ABI library, daemon | 4 core tools, lazy `tool_search`, quickjs-ng Codemode | handle-scoped reversible JS plugins, SQLite event tree | Landlock / Seatbelt sandbox, credentials only from the keychain or named env refs |
+| **oi** | Zig binary, C ABI library, daemon | 4 core tools, lazy `tool_search`, quickjs-ng Codemode | handle-scoped reversible JS plugins, SQLite event tree | Landlock / Seatbelt sandbox, credentials only from the keychain or named env refs |
 
 ## Three layers: clients, kernel, execution planes
 
-The core rule: **Odin owns all I/O, state and enforcement.** quickjs-ng runs plugin policy and model-written Codemode scripts. Clients never touch the filesystem or the models directly. Guest JS reaches the operating system only through host functions that the capability gate checks.
+The core rule: **the Zig kernel owns all I/O, state and enforcement.** quickjs-ng runs plugin policy and model-written Codemode scripts. Clients never touch the filesystem or the models directly. Guest JS reaches the operating system only through host functions that the capability gate checks.
 
 ```
 clients      full-screen TUI and line mode (oi) · ACP stdio (oi rpc)
              HTTP + SSE (oi serve) · C ABI (libharness)
                                    │ all drive one Kernel
 kernel       event-sourced SQLite tree · capability gate · keychain · taint
-(Odin)       LLM supervisor (curl SSE, 4 wire APIs) · native agent loop
+(Zig)        LLM supervisor (std.http SSE, 4 wire APIs) · native agent loop
              worker-thread jobs + main-thread pump · MCP supervisor
                  │ host functions only                     │ re-exec `oi __sandbox`
 planes       quickjs-ng isolates                         OS sandbox
@@ -55,62 +55,66 @@ planes       quickjs-ng isolates                         OS sandbox
 ```
 
 - **Clients.** The CLI, an IDE over ACP JSON-RPC, a desktop UI over OpenAPI 3.1 and SSE, and a host program over the C ABI all drive the same session engine.
-- **Kernel.** Odin's explicit allocators and plain `foreign import` suit the stateful core: event storage, non-blocking provider streams, MCP process supervision and capability checks.
+- **Kernel.** Zig's explicit allocators, `std.Io` (futures with cancellation, worker groups) and direct C interop suit the stateful core: event storage, cancellable provider streams, MCP process supervision and capability checks. Each loop step works in its own arena, and the C libraries are compiled by `build.zig` and imported through translate-c.
 - **Planes.** [quickjs-ng](https://github.com/quickjs-ng/quickjs) runs plugins and Codemode scripts under heap and interrupt caps. OS primitives confine `bash`, file access and MCP child processes.
 
 > **Changed from the draft.** The draft had a scrollback-preserving CLI in the `fx` style. `oi` on a terminal is now a full-screen UI on the alternate screen, with a slash-command menu, pickers, mouse selection and a draggable scrollbar. It still reads prompts line by line, scrollback style, when stdin is not a terminal, and `-p` is one-shot. The draft also put the agent loop in the JS plane. It is native; see the next section.
 
 ## One kernel behind every client
 
-Other harnesses make you choose between OpenCode's multi-client HTTP daemon and `fx`'s dependency-free embeddable binary. In `oi`, every mode wraps one `Kernel` struct ([`kernel.odin`](src/harness/kernel.odin)):
+Other harnesses make you choose between OpenCode's multi-client HTTP daemon and `fx`'s dependency-free embeddable binary. In `oi`, every mode wraps one `Kernel` struct ([`Kernel.zig`](src/Kernel.zig)):
 
-- `make` builds `./oi` with `-build-mode:exe`. That binary is the CLI, `oi rpc` and `oi serve`.
-- `make lib` builds `libharness.so` with `-build-mode:shared` and exposes the C ABI in [`include/oi.h`](include/oi.h).
+- `zig build` builds `zig-out/bin/oi`. That binary is the CLI, `oi rpc` and `oi serve`.
+- `zig build lib` builds the shared library `libharness` from [`lib.zig`](src/lib.zig) and exposes the C ABI in [`include/oi.h`](include/oi.h).
 
-The plugin backend sits behind a small vtable, `Plugin_Runtime` ([`plane.odin`](src/harness/plane.odin)). quickjs-ng is the only backend today. The vtable is the seam for a Wasm backend later, such as quickjs-ng compiled to Wasm in a memory-isolated sandbox ([the Figma / QJS pattern](https://vladvitan.medium.com/run-javascript-in-a-go-web-server-using-webassembly-0c4ba47f442d)), without touching the daemon, the event log or the tools.
+Both link the same `oi` module ([`oi.zig`](src/oi.zig)), so the library is not a separate code path.
 
-```odin
-Plugin_Runtime_VTable :: struct {
-	load:      proc(rt: rawptr, handle: Plugin_Handle, name, src: string) -> string,
-	invoke:    proc(rt: rawptr, handle: Plugin_Handle, fn_ref: u32, payload_json: string, cont: Cont),
-	unload:    proc(rt: rawptr, handle: Plugin_Handle), // frees the isolate and its memory
-	interrupt: proc(rt: rawptr, handle: Plugin_Handle),
-	mem_used:  proc(rt: rawptr, handle: Plugin_Handle) -> (used: int, peak: int, cap: int),
-}
+The plugin backend sits behind a small vtable, `PluginRuntime` ([`plane.zig`](src/plane/plane.zig)), in the same pointer-plus-vtable shape as `std.mem.Allocator`. quickjs-ng is the only backend today. The vtable is the seam for a Wasm backend later, such as quickjs-ng compiled to Wasm in a memory-isolated sandbox ([the Figma / QJS pattern](https://vladvitan.medium.com/run-javascript-in-a-go-web-server-using-webassembly-0c4ba47f442d)), without touching the daemon, the event log or the tools.
+
+```zig
+pub const VTable = struct {
+    load: *const fn (ptr: *anyopaque, a: Allocator, handle: Handle, name: []const u8, src: []const u8) ?[]const u8,
+    invoke: *const fn (ptr: *anyopaque, handle: Handle, fn_ref: u32, payload_json: []const u8, cont: Cont) void,
+    unload: *const fn (ptr: *anyopaque, handle: Handle) usize, // frees the isolate; returns bytes still charged
+    interrupt: *const fn (ptr: *anyopaque, handle: Handle) void,
+    mem_used: *const fn (ptr: *anyopaque, handle: Handle) Isolate.MemUsage,
+    drain: *const fn (ptr: *anyopaque) bool, // runs queued guest jobs
+    pending: *const fn (ptr: *anyopaque) bool,
+};
 ```
 
-`invoke` is asynchronous and reports through a continuation (`Cont`), so a plugin call can await tools without blocking the kernel.
+`invoke` is asynchronous and reports through a continuation (`Kernel.Cont`), so a plugin call can await tools without blocking the kernel.
 
-The kernel works with no JS at all. The QuickJS plane (`Plane`: registries, plugin runtime, MCP supervisor) attaches through function-pointer seams on `Kernel`: `resolve_ext`, `start_ext`, `before_tool`, `transform_messages`, `extra_prompt` and `extra_tools`.
+The kernel works with no JS at all. The QuickJS plane (`Plane`: registries, plugin runtime, MCP supervisor) attaches through one interface on the kernel, `Kernel.Extension`: `resolve`, `start`, `before_tool`, `transform_messages`, `extra_prompt`, `extra_tools`, plus `pump` and `pending` for the event loop.
 
-> **Changed from the draft.** The draft had the default agent loop run as a hot-reloadable JS plugin. The loop is native Odin ([`agent.odin`](src/harness/agent.odin), [`loop.odin`](src/harness/loop.odin)). Plugins shape it through `before_model` and `before_tool` hooks, prompt sections and tools, but cannot replace it. That keeps the hot path, provider streaming and recording out of the JS heap, and the loop still runs when no plugin loads.
+> **Changed from the draft.** The draft had the default agent loop run as a hot-reloadable JS plugin. The loop is native Zig ([`agent.zig`](src/agent.zig), with the event loop in [`Kernel.zig`](src/Kernel.zig)). Plugins shape it through `before_model` and `before_tool` hooks, prompt sections and tools, but cannot replace it. That keeps the hot path, provider streaming and recording out of the JS heap, and the loop still runs when no plugin loads.
 
 ## Scoped handles make plugins reversible
 
-DeepSeek Harness showed with [Cordis](https://www.mindstudio.ai/blog/deepseek-harness-plugin-architecture) that clean unloading of hooks and tools keeps debris from building up as models change. That does not need a dependency-injection framework. `oi` gets the same guarantee in a few hundred lines ([`plane.odin`](src/harness/plane.odin), [`qjs_runtime.odin`](src/harness/qjs_runtime.odin)):
+DeepSeek Harness showed with [Cordis](https://www.mindstudio.ai/blog/deepseek-harness-plugin-architecture) that clean unloading of hooks and tools keeps debris from building up as models change. That does not need a dependency-injection framework. `oi` gets the same guarantee in a few hundred lines ([`plane.zig`](src/plane/plane.zig), [`Isolate.zig`](src/plane/Isolate.zig)):
 
 1. **Bounded memory.** Each plugin gets its own `JSRuntime`, created with `JS_NewRuntime2` and a byte-counting allocator. The allocator refuses an allocation that would pass the cap before QuickJS sees it, so the script gets a catchable out-of-memory error. The cap is 128 MB per plugin and 64 MB per Codemode call (`codemode_mem_mb`).
 2. **Every registration is tagged with its owner.** `host_register` reads the calling `Instance` from the C function's opaque pointer and records its `Plugin_Handle` on each tool, hook and prompt entry.
 3. **Unloading is deterministic.** `plane_unload` sweeps that handle's tools, hooks and prompts, then frees the runtime. The unit tests check that 0 bytes are still charged to it afterwards. `/reload` reloads every plugin this way.
 
-```odin
-plane_unload :: proc(k: ^Kernel, h: Plugin_Handle) {
-	p := plane(k)
-	sweep(&p.registries.tools, h)
-	sweep(&p.registries.hooks, h)
-	sweep(&p.registries.prompts, h)
-	p.plugins.vtable.unload(p.plugins.impl, h)
-	...
+```zig
+pub fn unload(p: *Plane, h: Handle) void {
+    sweep(ToolEntry, &p.tools, h);
+    sweep(HookEntry, &p.hooks, h);
+    sweep(PromptEntry, &p.prompts, h);
+    p.last_leak = p.runtime.unload(h);
+    ...
 }
 ```
 
 **Async.** Guest JS never blocks.
 
-- When a script awaits a tool call or another host operation, the host creates a Promise with `JS_NewPromiseCapability` and runs the work as a job on a worker thread.
-- The finished job goes on a completion queue. The main-thread pump (`pump_until`) runs its continuation, resolves the Promise and drains `JS_ExecutePendingJob`.
+- When a script awaits a tool call or another host operation, the host creates a Promise with `JS_NewPromiseCapability` and runs the work as a job (`Kernel.spawn`, a task in an `std.Io.Group`).
+- The finished job goes on a completion queue. The main-thread pump (`Kernel.pumpUntil`) runs its continuation, resolves the Promise and drains `JS_ExecutePendingJob`.
 - Only the main thread touches SQLite or a JS runtime.
+- The model stream is a job too: the HTTP request runs on a worker (`io.concurrent`) and forwards text deltas through the queue, so the main thread keeps pumping, and the terminal UI keeps reading keys and redrawing, while tokens arrive.
 
-**Deadlines and cancellation.** One synchronous plugin slice may run 30 s. A Codemode call has a 60 s wall clock that includes time spent awaiting tools. Ctrl+C and ACP `session/cancel` set an atomic flag on the kernel. The `JS_SetInterruptHandler` callback checks that flag along with the deadlines ([Query.Farm](https://query.farm/blog/quickjs-for-duckdb-2/)).
+**Deadlines and cancellation.** One synchronous plugin slice may run 30 s. A Codemode call has a 60 s wall clock that includes time spent awaiting tools. Ctrl+C and ACP `session/cancel` set an atomic flag on the kernel. The `JS_SetInterruptHandler` callback checks that flag along with the deadlines ([Query.Farm](https://query.farm/blog/quickjs-for-duckdb-2/)), and the pump cancels the model stream's future, which interrupts its blocking read.
 
 ## Deferred discovery and Codemode keep turn 1 small
 
@@ -150,7 +154,7 @@ A JS engine or plugin framework is a convenience for orchestration, never a secu
 
 ## An event-sourced tree for branching, checkpoints and replay
 
-The kernel never stores a mutable message array. Every model call, tool result, inner Codemode or plugin call, tool activation, plugin load or reload, and compaction is an immutable row in an append-only SQLite tree ([`store.odin`](src/harness/store.odin)):
+The kernel never stores a mutable message array. Every model call, tool result, inner Codemode or plugin call, tool activation, plugin load or reload, and compaction is an immutable row in an append-only SQLite tree ([`Store.zig`](src/Store.zig)):
 
 ```sql
 CREATE TABLE events (
@@ -182,14 +186,14 @@ The kernel stays small and puts experimentation in quickjs-ng, so each milestone
 
 | Milestone | Scope | Exit criterion | Status |
 |---|---|---|---|
-| M1 · Native core | Odin CLI, streaming LLM client, 4 core tools, SQLite event tree | one binary under 8 MB runs coding tasks end to end with branch and rewind | done; about 3.6 MiB stripped |
-| M2 · quickjs-ng plane | `foreign import` of quickjs-ng, allocator cap, Promise bridge, handle-scoped registries, Codemode, lazy `tool_search` | the draft's criterion was a hot-reloadable JS default loop; as built, plugins hot-reload around the native loop and MCP servers connect on demand | done, loop native (see above) |
+| M1 · Native core | Zig CLI, streaming LLM client, 4 core tools, SQLite event tree | one binary under 8 MB runs coding tasks end to end with branch and rewind | done; about 2.8 MiB stripped |
+| M2 · quickjs-ng plane | quickjs-ng through translate-c, allocator cap, Promise bridge, handle-scoped registries, Codemode, lazy `tool_search` | the draft's criterion was a hot-reloadable JS default loop; as built, plugins hot-reload around the native loop and MCP servers connect on demand | done, loop native (see above) |
 | M3 · Dual protocol | HTTP OpenAPI 3.1 + SSE, ACP JSON-RPC over stdio, `libharness` C ABI, checkpoint export and import | one session streams to the CLI and an IDE client at once, and resumes after the process is killed | done |
 | M4 · Sandbox and evals | Landlock / Seatbelt wrapper, keychain secret injection, taint framing, replay runner | no plaintext secrets in config; replay compares two plugin sets on recorded logs | done; Seatbelt not yet run in CI |
 
 Built beyond the draft:
 
-- four native wire APIs over libcurl: Anthropic Messages, OpenAI Responses, chat completions and Gemini,
+- four native wire APIs over `std.http`: Anthropic Messages, OpenAI Responses, chat completions and Gemini,
 - a model catalog from a built-in snapshot plus models.dev, with providers including DeepSeek, OpenRouter, OpenCode Zen and local servers,
 - per-provider prompt caching,
 - the full-screen terminal UI, with choices of model, effort and permission mode saved to config.

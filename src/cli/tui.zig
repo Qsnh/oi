@@ -1,0 +1,1864 @@
+//! Full-screen terminal UI on the alternate screen. Top to bottom: header,
+//! conversation, input box, status bar. The command menu, the approval
+//! prompt and API key entry pop up above the input box. Drawing goes
+//! through screen.zig's cell buffers, so a frame writes only what changed.
+//!
+//! The kernel is single-threaded (SQLite, QuickJS), so turns run on this
+//! thread. While a turn waits on the model stream or on tools the kernel
+//! calls `tick_hook`, which reads keys and redraws. stdout and stderr go to
+//! a pipe while the UI runs, so anything children or plugins print lands in
+//! the conversation instead of over the screen.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const oi = @import("oi");
+const term = @import("term.zig");
+const scr = @import("screen.zig");
+const Md = @import("markdown.zig");
+const repl = @import("repl.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Kernel = oi.Kernel;
+const util = oi.util;
+const json = oi.json;
+const Key = term.Key;
+const Style = scr.Style;
+const Cell = scr.Cell;
+const Buf = scr.Buf;
+const Choice = repl.Choice;
+
+const accent = Md.accent;
+const bold = Md.bold;
+const dim = Md.dim;
+const reset = Md.reset;
+
+const menu_rows = 8;
+const history_max = 500;
+
+fn nowMs(io: Io) i64 {
+    return util.monoMs(io);
+}
+
+/// `t` was set less than `ms` ago.
+fn armed(io: Io, t: i64, ms: i64) bool {
+    return t != 0 and nowMs(io) - t < ms;
+}
+
+fn runeBytes(r: u21, buf: *[4]u8) []const u8 {
+    const n = std.unicode.utf8Encode(r, buf) catch return "";
+    return buf[0..n];
+}
+
+fn runesToString(a: Allocator, runes: []const u21) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (runes) |r| {
+        var b: [4]u8 = undefined;
+        out.appendSlice(a, runeBytes(r, &b)) catch break;
+    }
+    return out.items;
+}
+
+// ---- the composer's line editor -------------------------------------------------------
+
+pub const Action = enum { none, submit, exit };
+
+/// A screen row of the draft: runes [start, end).
+const Row = struct { start: usize, end: usize };
+
+const Layout = struct {
+    rows: []Row,
+    crow: usize,
+    ccol: i32,
+};
+
+/// Splits the draft into screen rows of at most `w` columns (newlines start
+/// a row) and finds the cursor's row and column.
+fn layoutDraft(a: Allocator, d: []const u21, cur: usize, w: i32) Layout {
+    var rows: std.ArrayList(Row) = .empty;
+    var start: usize = 0;
+    var col: i32 = 0;
+    var crow: usize = 0;
+    var ccol: i32 = 0;
+    for (d, 0..) |r, i| {
+        if (i == cur) {
+            crow = rows.items.len;
+            ccol = col;
+        }
+        if (r == '\n') {
+            rows.append(a, .{ .start = start, .end = i }) catch {};
+            start = i + 1;
+            col = 0;
+            continue;
+        }
+        const rw = scr.runeWidth(r);
+        if (col + rw > w) {
+            rows.append(a, .{ .start = start, .end = i }) catch {};
+            start = i;
+            col = 0;
+            if (i == cur) {
+                crow = rows.items.len;
+                ccol = 0;
+            }
+        }
+        col += rw;
+    }
+    if (cur == d.len) {
+        if (col >= w) {
+            rows.append(a, .{ .start = start, .end = d.len }) catch {};
+            start = d.len;
+            col = 0;
+        }
+        crow = rows.items.len;
+        ccol = col;
+    }
+    rows.append(a, .{ .start = start, .end = d.len }) catch {};
+    return .{ .rows = rows.items, .crow = crow, .ccol = ccol };
+}
+
+/// Index in `row` nearest to column `col`.
+fn indexAtCol(d: []const u21, row: Row, col: i32) usize {
+    var c: i32 = 0;
+    for (row.start..row.end) |i| {
+        if (c >= col) return i;
+        c += scr.runeWidth(d[i]);
+    }
+    return row.end;
+}
+
+fn isWordRune(r: u21) bool {
+    return r != ' ' and r != '\n' and r != '\t' and r != '/' and r != '-' and r != '.';
+}
+
+pub const Editor = struct {
+    gpa: Allocator,
+    io: Io,
+    draft: std.ArrayList(u21) = .empty,
+    cur: usize = 0,
+    history: std.ArrayList([]const u8) = .empty,
+    hist_idx: usize = 0,
+    stash: std.ArrayList(u21) = .empty,
+    hist_path: []const u8 = "",
+    /// Highlighted menu item; null picks the current choice (or the first).
+    sel: ?usize = null,
+    /// Menu scroll.
+    scroll: usize = 0,
+    /// Esc closed the menu until the draft changes.
+    dismissed: bool = false,
+    ctrl_c_at: i64 = 0,
+    esc_at: i64 = 0,
+
+    pub fn init(e: *Editor, k: *Kernel) void {
+        if (!std.mem.eql(u8, k.cfg.db_path, ":memory:")) {
+            e.hist_path = util.join(k.arena.allocator(), &.{ util.dirname(k.cfg.db_path), "history" }) catch "";
+            e.historyLoad();
+        }
+        e.hist_idx = e.history.items.len;
+    }
+
+    pub fn deinit(e: *Editor) void {
+        for (e.history.items) |h| e.gpa.free(h);
+        e.history.deinit(e.gpa);
+        e.draft.deinit(e.gpa);
+        e.stash.deinit(e.gpa);
+    }
+
+    /// Entries are stored one per line with \ and newline escaped.
+    fn historyLoad(e: *Editor) void {
+        const data = util.readFile(e.gpa, e.io, e.hist_path, 16 << 20) orelse return;
+        defer e.gpa.free(data);
+        var lines: std.ArrayList([]const u8) = .empty;
+        defer lines.deinit(e.gpa);
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |l| lines.append(e.gpa, l) catch return;
+        const from = lines.items.len -| history_max;
+        for (lines.items[from..]) |l| {
+            if (l.len == 0) continue;
+            var b: std.ArrayList(u8) = .empty;
+            var esc = false;
+            for (l) |ch| {
+                if (esc) {
+                    b.append(e.gpa, if (ch == 'n') '\n' else ch) catch {};
+                    esc = false;
+                } else if (ch == '\\') {
+                    esc = true;
+                } else b.append(e.gpa, ch) catch {};
+            }
+            e.history.append(e.gpa, b.toOwnedSlice(e.gpa) catch continue) catch {};
+        }
+    }
+
+    pub fn historyAdd(e: *Editor, line: []const u8) void {
+        if (e.history.items.len > 0 and std.mem.eql(u8, e.history.items[e.history.items.len - 1], line)) return;
+        const copy = e.gpa.dupe(u8, line) catch return;
+        e.history.append(e.gpa, copy) catch {
+            e.gpa.free(copy);
+            return;
+        };
+        if (e.hist_path.len == 0) return;
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(e.gpa);
+        for (line) |ch| switch (ch) {
+            '\\' => b.appendSlice(e.gpa, "\\\\") catch return,
+            '\n' => b.appendSlice(e.gpa, "\\n") catch return,
+            else => b.append(e.gpa, ch) catch return,
+        };
+        b.append(e.gpa, '\n') catch return;
+        const dir = Io.Dir.cwd();
+        dir.createDirPath(e.io, util.dirname(e.hist_path)) catch {};
+        const f = dir.createFile(e.io, e.hist_path, .{ .truncate = false }) catch return;
+        defer f.close(e.io);
+        const end = f.length(e.io) catch return;
+        f.writePositionalAll(e.io, b.items, end) catch {};
+    }
+
+    pub fn text(e: *const Editor, a: Allocator) []const u8 {
+        return runesToString(a, e.draft.items);
+    }
+
+    pub fn setDraft(e: *Editor, s: []const u8) void {
+        e.draft.clearRetainingCapacity();
+        var it: scr.Runes = .{ .s = s };
+        while (it.next()) |r| e.draft.append(e.gpa, r) catch break;
+        e.cur = e.draft.items.len;
+        e.edited();
+    }
+
+    fn edited(e: *Editor) void {
+        e.sel = null;
+        e.scroll = 0;
+        e.dismissed = false;
+    }
+
+    pub fn insertText(e: *Editor, s: []const u8) void {
+        var after_cr = false;
+        var it: scr.Runes = .{ .s = s };
+        while (it.next()) |r| {
+            var ch = r;
+            if (ch == '\n' and after_cr) { // \r\n
+                after_cr = false;
+                continue;
+            }
+            after_cr = ch == '\r';
+            if (ch == '\r') ch = '\n'; // terminals paste line breaks as \r
+            if (ch < 0x20 and ch != '\n' and ch != '\t') continue;
+            e.draft.insert(e.gpa, e.cur, ch) catch break;
+            e.cur += 1;
+        }
+        e.edited();
+    }
+
+    fn wordLeft(e: *const Editor) usize {
+        var i = e.cur;
+        const d = e.draft.items;
+        while (i > 0 and !isWordRune(d[i - 1])) i -= 1;
+        while (i > 0 and isWordRune(d[i - 1])) i -= 1;
+        return i;
+    }
+
+    fn wordRight(e: *const Editor) usize {
+        var i = e.cur;
+        const d = e.draft.items;
+        while (i < d.len and !isWordRune(d[i])) i += 1;
+        while (i < d.len and isWordRune(d[i])) i += 1;
+        return i;
+    }
+
+    fn removeRange(e: *Editor, from: usize, to: usize) void {
+        if (to <= from) return;
+        e.draft.replaceRangeAssumeCapacity(from, to - from, &.{});
+    }
+
+    pub fn handleKey(e: *Editor, k: *Kernel, a: Allocator, menu: *Menu, key: Key, width: i32) Action {
+        const n = menu.items.len;
+        if (menu.visible) {
+            if (e.sel == null) e.sel = menu.defaultSel();
+            if (e.sel.? >= n) e.sel = n - 1;
+        }
+        if (key == .none) return .none; // a redraw tick
+        if (key != .ctrl_c) e.ctrl_c_at = 0;
+        if (key != .esc) e.esc_at = 0;
+        const lay = layoutDraft(a, e.draft.items, e.cur, width);
+        const rows = lay.rows;
+        const crow = lay.crow;
+        const ccol = lay.ccol;
+        switch (key) {
+            .eof => return .exit,
+            .rune => |r| {
+                var b: [4]u8 = undefined;
+                e.insertText(runeBytes(r, &b));
+            },
+            .paste => |t| e.insertText(t),
+            .enter => {
+                if (menu.visible) {
+                    const sel = e.sel.?;
+                    const item = menu.items[sel];
+                    if (menu.cmd_phase) {
+                        const c = &repl.list[menu.cmds[sel]];
+                        if (c.choices != null or std.mem.startsWith(u8, c.args, "<")) {
+                            e.setDraft(std.fmt.allocPrint(a, "/{s} ", .{c.name}) catch return .none); // open its argument picker
+                            return .none;
+                        }
+                        e.setDraft(item.label);
+                    } else {
+                        e.setDraft(std.fmt.allocPrint(a, "/{s} {s}", .{ menu.cmd.?.name, item.label }) catch return .none);
+                    }
+                    return .submit;
+                }
+                if (e.cur > 0 and e.draft.items[e.cur - 1] == '\\') {
+                    e.draft.items[e.cur - 1] = '\n';
+                    return .none;
+                }
+                for (e.draft.items) |r| if (r != ' ' and r != '\n' and r != '\t') return .submit;
+            },
+            .newline => e.insertText("\n"),
+            .tab => if (menu.visible) {
+                const sel = e.sel.?;
+                if (menu.cmd_phase) {
+                    const c = repl.list[menu.cmds[sel]];
+                    e.setDraft(std.fmt.allocPrint(a, "/{s}{s}", .{ c.name, if (c.args.len > 0) " " else "" }) catch return .none);
+                } else {
+                    e.setDraft(std.fmt.allocPrint(a, "/{s} {s}", .{ menu.cmd.?.name, menu.items[sel].label }) catch return .none);
+                }
+            },
+            .shift_tab => k.cfg.mode = k.cfg.mode.next(),
+            .up => {
+                if (menu.visible) {
+                    e.sel = (e.sel.? + n - 1) % n;
+                } else if (crow > 0) {
+                    e.cur = indexAtCol(e.draft.items, rows[crow - 1], ccol);
+                } else if (e.hist_idx > 0) {
+                    if (e.hist_idx == e.history.items.len) {
+                        e.stash.clearRetainingCapacity();
+                        e.stash.appendSlice(e.gpa, e.draft.items) catch {};
+                    }
+                    e.hist_idx -= 1;
+                    e.setDraft(e.history.items[e.hist_idx]);
+                    e.dismissed = true; // recalled commands don't reopen the menu
+                }
+            },
+            .down => {
+                if (menu.visible) {
+                    e.sel = (e.sel.? + 1) % n;
+                } else if (crow + 1 < rows.len) {
+                    e.cur = indexAtCol(e.draft.items, rows[crow + 1], ccol);
+                } else if (e.hist_idx < e.history.items.len) {
+                    e.hist_idx += 1;
+                    if (e.hist_idx == e.history.items.len) {
+                        e.setDraft(runesToString(a, e.stash.items));
+                    } else e.setDraft(e.history.items[e.hist_idx]);
+                    e.dismissed = true;
+                }
+            },
+            .left => e.cur -|= 1,
+            .right => {
+                if (e.cur < e.draft.items.len) e.cur += 1;
+            },
+            .home => e.cur = rows[crow].start,
+            .end => e.cur = rows[crow].end,
+            .word_left => e.cur = e.wordLeft(),
+            .word_right => e.cur = e.wordRight(),
+            .backspace => if (e.cur > 0) {
+                e.cur -= 1;
+                _ = e.draft.orderedRemove(e.cur);
+                e.edited();
+            },
+            .delete => if (e.cur < e.draft.items.len) {
+                _ = e.draft.orderedRemove(e.cur);
+                e.edited();
+            },
+            .word_backspace => {
+                const i = e.wordLeft();
+                e.removeRange(i, e.cur);
+                e.cur = i;
+                e.edited();
+            },
+            .word_delete => {
+                e.removeRange(e.cur, e.wordRight());
+                e.edited();
+            },
+            .ctrl_u => {
+                var s = rows[crow].start;
+                if (s == e.cur and s > 0) s -= 1; // at a line start: join with the line above
+                e.removeRange(s, e.cur);
+                e.cur = s;
+                e.edited();
+            },
+            .ctrl_k => {
+                var end = rows[crow].end;
+                if (end == e.cur and end < e.draft.items.len) end += 1;
+                e.removeRange(e.cur, end);
+                e.edited();
+            },
+            .esc => {
+                if (menu.visible) {
+                    e.dismissed = true;
+                } else if (e.draft.items.len > 0) {
+                    if (armed(e.io, e.esc_at, 1000)) {
+                        e.setDraft("");
+                        e.esc_at = 0;
+                    } else e.esc_at = nowMs(e.io);
+                }
+            },
+            .ctrl_c => {
+                if (e.draft.items.len > 0) {
+                    e.setDraft("");
+                    e.hist_idx = e.history.items.len;
+                } else if (armed(e.io, e.ctrl_c_at, 2000)) {
+                    return .exit;
+                } else e.ctrl_c_at = nowMs(e.io);
+            },
+            .ctrl_d => {
+                if (e.draft.items.len == 0) return .exit;
+                if (e.cur < e.draft.items.len) {
+                    _ = e.draft.orderedRemove(e.cur);
+                    e.edited();
+                }
+            },
+            else => {},
+        }
+        return .none;
+    }
+};
+
+// ---- the command menu -----------------------------------------------------------------
+
+pub const Menu = struct {
+    visible: bool = false,
+    /// Choosing a command (no space typed yet).
+    cmd_phase: bool = false,
+    /// Argument phase: the command being completed.
+    cmd: ?*const repl.Command = null,
+    items: []Choice = &.{},
+    /// Command phase: `repl.list` index of each item.
+    cmds: []usize = &.{},
+    noun: []const u8 = "",
+
+    fn defaultSel(m: *const Menu) usize {
+        for (m.items, 0..) |c, i| if (c.current) return i;
+        return 0;
+    }
+
+    /// While a turn runs, argument pickers stay closed: their sources read
+    /// the kernel's store, which is busy until the turn ends.
+    fn build(e: *const Editor, s: *repl.Session, a: Allocator, busy: bool) Menu {
+        var m: Menu = .{};
+        if (e.dismissed or e.draft.items.len == 0 or e.draft.items[0] != '/') return m;
+        const draft = e.text(a);
+        if (std.mem.findScalar(u8, draft, '\n') != null) return m;
+        const Ranked = struct { i: usize, r: u8 };
+        var ranked: std.ArrayList(Ranked) = .empty;
+        var items: std.ArrayList(Choice) = .empty;
+        const less = struct {
+            fn less(_: void, x: Ranked, y: Ranked) bool {
+                return x.r < y.r;
+            }
+        }.less;
+        if (std.mem.findScalar(u8, draft, ' ')) |sp| {
+            const cmd = repl.find(draft[1..sp]) orelse return m;
+            const source = cmd.choices orelse return m;
+            if (busy) return m;
+            const q = std.ascii.allocLowerString(a, std.mem.trimStart(u8, draft[sp + 1 ..], " \t")) catch return m;
+            const all = source(s, a, q) catch return m;
+            for (all, 0..) |c, i| {
+                var r = repl.matchRank(c.label, q);
+                if (r == null and q.len > 0 and std.ascii.findIgnoreCase(c.desc, q) != null) r = 4;
+                if (r) |rr| ranked.append(a, .{ .i = i, .r = rr }) catch {};
+            }
+            std.sort.insertion(Ranked, ranked.items, {}, less);
+            for (ranked.items) |x| items.append(a, all[x.i]) catch {};
+            m.cmd = cmd;
+            m.noun = cmd.noun;
+        } else {
+            const q = std.ascii.allocLowerString(a, draft[1..]) catch return m;
+            for (repl.list, 0..) |c, i| {
+                var r = repl.matchRank(c.name, q);
+                for (c.aliases) |al| {
+                    if (repl.matchRank(al, q)) |ra| {
+                        if (r == null or ra < r.?) r = ra;
+                    }
+                }
+                if (r) |rr| ranked.append(a, .{ .i = i, .r = rr }) catch {};
+            }
+            std.sort.insertion(Ranked, ranked.items, {}, less);
+            var cmds: std.ArrayList(usize) = .empty;
+            for (ranked.items) |x| {
+                const c = repl.list[x.i];
+                var desc = c.desc;
+                if (c.aliases.len > 0) {
+                    const al = std.mem.join(a, ", /", c.aliases) catch "";
+                    desc = std.fmt.allocPrint(a, "{s}  (/{s})", .{ c.desc, al }) catch c.desc;
+                }
+                items.append(a, .{ .label = std.fmt.allocPrint(a, "/{s}", .{c.name}) catch c.name, .desc = desc }) catch {};
+                cmds.append(a, x.i) catch {};
+            }
+            m.cmd_phase = true;
+            m.cmds = cmds.items;
+            m.noun = "Commands";
+        }
+        m.items = items.items;
+        m.visible = m.items.len > 0;
+        return m;
+    }
+};
+
+// ---- conversation entries -------------------------------------------------------------
+
+const EntryKind = enum { user, assistant, thinking, tool, text };
+const ToolState = enum { running, ok, failed };
+
+const Entry = struct {
+    kind: EntryKind,
+    /// Prompt, reply, thinking, tool preview, or preformatted ANSI.
+    text: std.ArrayList(u8) = .empty,
+    tool_id: []const u8 = "",
+    tool_name: []const u8 = "",
+    result: []const u8 = "",
+    state: ToolState = .running,
+    /// A blank row above.
+    gap: bool = true,
+    version: u32 = 0,
+    cache: std.ArrayList([]Cell) = .empty,
+    cache_arena: std.heap.ArenaAllocator,
+    cache_key: [3]i64 = .{ -1, -1, -1 },
+};
+
+const Piece = struct { text: []const u8, hang: i32 };
+
+const Tr = struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, hh: i32 = 0, total: i32 = 0, start: i32 = 0, max_scroll: i32 = 0, thumb: i32 = 0, pos: i32 = 0 };
+const Span = struct { x0: i32 = 0, x1: i32 = 0, cmd: []const u8 = "" };
+
+/// Output the capture thread collected; lives as long as the process,
+/// because the thread may still be blocked on the pipe after the UI exits.
+const Captured = struct {
+    io: Io,
+    mu: Io.Mutex = .init,
+    buf: std.ArrayList(u8) = .empty,
+    cap: term.Capture = .{},
+
+    fn reader(c: *Captured) void {
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            const n = c.cap.read(&chunk);
+            if (n <= 0) return;
+            c.mu.lockUncancelable(c.io);
+            c.buf.appendSlice(std.heap.page_allocator, chunk[0..@intCast(n)]) catch {};
+            c.mu.unlock(c.io);
+        }
+    }
+};
+
+pub const Ui = struct {
+    k: *Kernel,
+    gpa: Allocator,
+    io: Io,
+    s: *repl.Session,
+    tty: term.Tty,
+    saved: term.Saved,
+    keys: term.KeyReader,
+    ed: Editor,
+    title: std.ArrayList(u8) = .empty,
+    entries: std.ArrayList(*Entry) = .empty,
+    /// The reply or thinking block being streamed.
+    open: ?*Entry = null,
+    /// The captured output being appended to.
+    out_entry: ?*Entry = null,
+    /// Rows scrolled up from the bottom; 0 follows new output.
+    scroll: i32 = 0,
+    last_total: i32 = 0,
+    /// Ctrl+O: full tool output and thinking.
+    detail: bool = false,
+    /// Conversation layout of the last frame, for mouse hit tests.
+    tr: Tr = .{},
+    /// The left button went down in the conversation.
+    selecting: bool = false,
+    /// A selection is shown.
+    sel_on: bool = false,
+    /// Where the drag started and where it is now: conversation row, column.
+    sel_a: [2]i32 = .{ 0, 0 },
+    sel_b: [2]i32 = .{ 0, 0 },
+    /// The scrollbar thumb is being dragged, grabbed at this row of it.
+    drag_bar: bool = false,
+    drag_grab: i32 = 0,
+    /// Clickable status bar items.
+    foot_y: i32 = -1,
+    foot: [3]Span = .{ .{}, .{}, .{} },
+    /// The prompt being typed when a status bar click opened a picker.
+    held: []const u8 = "",
+    /// That picker is open; closing it puts `held` back.
+    foot_pick: bool = false,
+    cur: Buf = .{},
+    prev: Buf = .{},
+    redraw: bool = false,
+    cursor: ?scr.Cursor = null,
+    last_draw: i64 = 0,
+    /// A turn is running.
+    busy: bool = false,
+    /// A turn or command is running; the kernel is not reentrant.
+    in_kernel: bool = false,
+    in_tick: bool = false,
+    started: i64 = 0,
+    turn_error: bool = false,
+    queue: std.ArrayList([]const u8) = .empty,
+    quit: bool = false,
+    hint: std.ArrayList(u8) = .empty,
+    hint_at: i64 = 0,
+    /// Brief confirmation box at the top right, such as a clipboard copy.
+    toast: std.ArrayList(u8) = .empty,
+    toast_at: i64 = 0,
+    // approval prompt
+    asking: bool = false,
+    ask_tool: []const u8 = "",
+    ask_text: []const u8 = "",
+    ask_sel: usize = 0,
+    ask_answer: Kernel.AskAnswer = .no,
+    // API key entry
+    key_for: []const u8 = "",
+    key_label: []const u8 = "",
+    key_hint: []const u8 = "",
+    key_buf: std.ArrayList(u21) = .empty,
+    /// Last mode written to config.
+    mode_seen: oi.config.PermissionMode = .ask,
+    captured: ?*Captured = null,
+    out_part: std.ArrayList(u8) = .empty,
+    loop_arena: std.heap.ArenaAllocator,
+    tick_arena: std.heap.ArenaAllocator,
+    /// Kept for the key entry and the approval prompt (gpa).
+    owned: std.heap.ArenaAllocator,
+
+    /// Scratch memory for the current frame or key.
+    fn scratch(ui: *Ui) Allocator {
+        return if (ui.in_tick or ui.asking) ui.tick_arena.allocator() else ui.loop_arena.allocator();
+    }
+
+    fn fmt(ui: *Ui, comptime f: []const u8, args: anytype) []const u8 {
+        return std.fmt.allocPrint(ui.scratch(), f, args) catch "";
+    }
+
+    fn now(ui: *Ui) i64 {
+        return nowMs(ui.io);
+    }
+
+    // ---- entries ----------------------------------------------------------------------
+
+    fn entryNew(ui: *Ui, kind: EntryKind, gap: bool) *Entry {
+        const e = ui.gpa.create(Entry) catch @panic("out of memory");
+        e.* = .{ .kind = kind, .gap = gap, .cache_arena = .init(ui.gpa) };
+        ui.entries.append(ui.gpa, e) catch @panic("out of memory");
+        ui.out_entry = null;
+        return e;
+    }
+
+    fn entryAdd(ui: *Ui, e: *Entry, s: []const u8) void {
+        e.text.appendSlice(ui.gpa, s) catch {};
+        e.version += 1;
+    }
+
+    fn entryFree(ui: *Ui, e: *Entry) void {
+        e.text.deinit(ui.gpa);
+        ui.gpa.free(e.tool_id);
+        ui.gpa.free(e.tool_name);
+        ui.gpa.free(e.result);
+        e.cache_arena.deinit();
+        ui.gpa.destroy(e);
+    }
+
+    fn addText(ui: *Ui, ansi: []const u8, gap: bool) void {
+        ui.entryAdd(ui.entryNew(.text, gap), ansi);
+        ui.open = null;
+    }
+
+    fn clearEntries(ui: *Ui) void {
+        for (ui.entries.items) |e| ui.entryFree(e);
+        ui.entries.clearRetainingCapacity();
+        ui.open = null;
+        ui.out_entry = null;
+        ui.scroll = 0;
+        ui.last_total = 0;
+    }
+
+    fn findTool(ui: *Ui, id: []const u8) ?*Entry {
+        var i = ui.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = ui.entries.items[i];
+            if (e.kind == .tool and std.mem.eql(u8, e.tool_id, id)) return e;
+        }
+        return null;
+    }
+
+    fn addTool(ui: *Ui, id: []const u8, name: []const u8, preview: []const u8) void {
+        const n = ui.entries.items.len;
+        const prev_tool = n > 0 and ui.entries.items[n - 1].kind == .tool;
+        const e = ui.entryNew(.tool, !prev_tool);
+        e.tool_id = ui.gpa.dupe(u8, id) catch "";
+        e.tool_name = ui.gpa.dupe(u8, name) catch "";
+        ui.entryAdd(e, preview);
+        ui.open = null;
+    }
+
+    fn setResult(ui: *Ui, e: *Entry, content: []const u8, is_error: bool) void {
+        ui.gpa.free(e.result);
+        e.result = ui.gpa.dupe(u8, content) catch "";
+        e.state = if (is_error) .failed else .ok;
+        e.version += 1;
+    }
+
+    fn entryPieces(ui: *Ui, a: Allocator, e: *Entry) []Piece {
+        var out: std.ArrayList(Piece) = .empty;
+        const text = e.text.items;
+        const P = struct {
+            fn add(o: *std.ArrayList(Piece), al: Allocator, t: []const u8, hang: i32) void {
+                o.append(al, .{ .text = t, .hang = hang }) catch {};
+            }
+        };
+        switch (e.kind) {
+            .user => {
+                const body = util.replaceAll(a, util.trimSpace(text), "\n", "\n  ") catch text;
+                P.add(&out, a, std.fmt.allocPrint(a, accent ++ bold ++ "› " ++ reset ++ bold ++ "{s}" ++ reset, .{body}) catch "", 2);
+            },
+            .assistant => P.add(&out, a, Md.renderAll(a, std.mem.trimStart(u8, text, "\n "), 0) catch text, 0),
+            .thinking => {
+                var lines: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.splitScalar(u8, util.trimSpace(text), '\n');
+                while (it.next()) |l| lines.append(a, l) catch {};
+                const n = if (ui.detail) lines.items.len else @min(lines.items.len, 3);
+                const body = std.mem.join(a, "\n  ", lines.items[0..n]) catch "";
+                const more = if (n < lines.items.len) std.fmt.allocPrint(a, "\n  … {d} more lines · ctrl+o", .{lines.items.len - n}) catch "" else "";
+                P.add(&out, a, std.fmt.allocPrint(a, "\x1b[2;3m∴ {s}{s}" ++ reset, .{ body, more }) catch "", 2);
+            },
+            .tool => {
+                const dot = switch (e.state) {
+                    .running => "\x1b[33m●",
+                    .ok => "\x1b[32m●",
+                    .failed => "\x1b[31m●",
+                };
+                P.add(&out, a, std.fmt.allocPrint(a, "{s}" ++ reset ++ " " ++ bold ++ "{s}" ++ reset ++ " " ++ dim ++ "{s}" ++ reset, .{ dot, e.tool_name, util.firstLine(text, 300) }) catch "", 2);
+                if (e.state == .running) {
+                    P.add(&out, a, dim ++ "  ⎿ running…" ++ reset, 4);
+                    return out.items;
+                }
+                const body = util.trimSpace(oi.gate.stripTaint(e.result));
+                if (body.len == 0) return out.items;
+                var lines: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.splitScalar(u8, body, '\n');
+                while (it.next()) |l| lines.append(a, l) catch {};
+                const n = @min(lines.items.len, @as(usize, if (ui.detail) 200 else 3));
+                const color = if (e.state == .failed) "\x1b[31m" else dim;
+                for (lines.items[0..n], 0..) |l, i| {
+                    P.add(&out, a, std.fmt.allocPrint(a, "{s}  {s} {s}" ++ reset, .{ color, if (i == 0) "⎿" else " ", l }) catch "", 4);
+                }
+                if (n < lines.items.len) P.add(&out, a, std.fmt.allocPrint(a, dim ++ "    … {d} more lines · ctrl+o" ++ reset, .{lines.items.len - n}) catch "", 4);
+            },
+            .text => P.add(&out, a, text, 0),
+        }
+        return out.items;
+    }
+
+    fn entryRows(ui: *Ui, e: *Entry, width: i32) []const []Cell {
+        const key = [3]i64{ width, e.version, @intFromBool(ui.detail) };
+        if (std.mem.eql(i64, &e.cache_key, &key) and e.cache.items.len > 0) return e.cache.items;
+        _ = e.cache_arena.reset(.retain_capacity);
+        e.cache = .empty;
+        const a = e.cache_arena.allocator();
+        for (ui.entryPieces(ui.scratch(), e)) |p| scr.layoutAnsi(a, &e.cache, p.text, width, p.hang, .{}) catch {};
+        const blank = struct {
+            fn blank(r: []const Cell) bool {
+                for (r) |c| if (c.r != ' ' and c.r != 0) return false;
+                return true;
+            }
+        }.blank;
+        while (e.cache.items.len > 1 and blank(e.cache.items[e.cache.items.len - 1])) _ = e.cache.pop();
+        e.cache_key = key;
+        return e.cache.items;
+    }
+
+    fn setTitle(ui: *Ui, t: []const u8) void {
+        ui.title.clearRetainingCapacity();
+        ui.title.appendSlice(ui.gpa, t) catch {};
+    }
+
+    /// Rebuilds the conversation from the session's event path (resume, rewind).
+    fn loadTranscript(ui: *Ui) void {
+        ui.clearEntries();
+        if (ui.s.sid.len == 0) return;
+        const k = ui.k;
+        const a = ui.scratch();
+        const info = (k.store.getSession(a, ui.s.sid) catch null) orelse return;
+        ui.setTitle(util.firstLine(info.title, 60));
+        const path = k.store.path(a, info.head) catch return;
+        const eql = std.mem.eql;
+        for (path) |ev| {
+            const v = json.parseOrNull(a, ev.payload) orelse continue;
+            if (eql(u8, ev.kind, "user") or eql(u8, ev.kind, "steer")) {
+                ui.entryAdd(ui.entryNew(.user, true), json.str(v, "text"));
+            } else if (eql(u8, ev.kind, "assistant")) {
+                for (json.arr(v, "content")) |blk| {
+                    const t = json.str(blk, "type");
+                    if (eql(u8, t, "text")) {
+                        const txt = util.trimSpace(json.str(blk, "text"));
+                        if (txt.len > 0) ui.entryAdd(ui.entryNew(.assistant, true), txt);
+                    } else if (eql(u8, t, "tool_use")) {
+                        const name = json.str(blk, "name");
+                        ui.addTool(json.str(blk, "id"), name, oi.dispatch.preview(a, name, json.get(blk, "input") orelse .null));
+                    }
+                }
+            } else if (eql(u8, ev.kind, "tool_result")) {
+                if (ui.findTool(json.str(v, "tool_use_id"))) |e| ui.setResult(e, json.str(v, "content"), json.boolean(v, "is_error"));
+            } else if (eql(u8, ev.kind, "compaction")) {
+                ui.addText(ui.fmt(dim ++ "· earlier context compacted ({s})" ++ reset, .{oi.checkpoint.eventSummary(a, ev, 80)}), true);
+            }
+        }
+        ui.open = null;
+    }
+
+    // ---- kernel callbacks -------------------------------------------------------------
+
+    fn sink(ui: *Ui, u: Kernel.Update) void {
+        switch (u.kind) {
+            .text, .thinking => {
+                const kind: EntryKind = if (u.kind == .text) .assistant else .thinking;
+                var text = u.text;
+                if (ui.open == null or ui.open.?.kind != kind) {
+                    text = std.mem.trimStart(u8, text, "\n");
+                    if (text.len == 0) return;
+                    ui.open = ui.entryNew(kind, true);
+                }
+                ui.entryAdd(ui.open.?, text);
+            },
+            .tool_call => ui.addTool(u.tool_id, u.tool_name, u.text),
+            .tool_result => if (ui.findTool(u.tool_id)) |e| ui.setResult(e, u.text, u.is_error),
+            .notice => ui.addText(ui.fmt("\x1b[33m· {s}" ++ reset, .{u.text}), true),
+            .@"error" => {
+                ui.addText(ui.fmt("\x1b[31m✗ {s}" ++ reset, .{u.text}), true);
+                ui.turn_error = true;
+            },
+            .turn_end => ui.open = null,
+        }
+        ui.tick(ui.k);
+    }
+
+    /// Called by the kernel while a turn waits; reads keys and redraws.
+    fn tick(ui: *Ui, k: *Kernel) void {
+        _ = k;
+        if (ui.in_tick) return;
+        ui.in_tick = true;
+        defer {
+            ui.in_tick = false;
+            _ = ui.tick_arena.reset(.retain_capacity);
+        }
+        var got = false;
+        while (true) {
+            const key = ui.keys.next(0);
+            if (key == .none and !ui.keys.pending()) break;
+            ui.onKey(key);
+            got = true;
+        }
+        if (got or ui.now() - ui.last_draw >= 33) ui.frame();
+    }
+
+    fn ask(ui: *Ui, sid: []const u8, tool: []const u8, summary: []const u8) Kernel.AskAnswer {
+        _ = sid;
+        ui.open = null;
+        _ = ui.owned.reset(.retain_capacity);
+        const oa = ui.owned.allocator();
+        ui.ask_tool = oa.dupe(u8, tool) catch "";
+        const prefix = std.fmt.allocPrint(oa, "{s}: ", .{tool}) catch "";
+        ui.ask_text = oa.dupe(u8, if (std.mem.startsWith(u8, summary, prefix)) summary[prefix.len..] else summary) catch "";
+        ui.ask_sel = 0;
+        ui.ask_answer = .no;
+        ui.asking = true;
+        while (ui.asking) {
+            _ = ui.tick_arena.reset(.retain_capacity);
+            ui.frame();
+            ui.onKey(ui.keys.next(250));
+        }
+        _ = ui.tick_arena.reset(.retain_capacity);
+        ui.ask_tool = "";
+        ui.ask_text = "";
+        return ui.ask_answer;
+    }
+
+    /// Moves what the redirected stdout/stderr received into the conversation.
+    fn drainOutput(ui: *Ui) void {
+        const c = ui.captured orelse return;
+        c.mu.lockUncancelable(ui.io);
+        if (c.buf.items.len == 0) {
+            c.mu.unlock(ui.io);
+            return;
+        }
+        ui.out_part.appendSlice(ui.gpa, c.buf.items) catch {};
+        c.buf.clearRetainingCapacity();
+        c.mu.unlock(ui.io);
+        while (std.mem.findScalar(u8, ui.out_part.items, '\n')) |i| {
+            const line = ui.out_part.items[0..i];
+            const n = ui.entries.items.len;
+            var e = ui.out_entry;
+            if (e == null or n == 0 or ui.entries.items[n - 1] != e.?) {
+                const after_text = n > 0 and ui.entries.items[n - 1].kind == .text;
+                e = ui.entryNew(.text, !after_text);
+                ui.out_entry = e;
+                ui.open = null;
+            } else ui.entryAdd(e.?, "\n");
+            ui.entryAdd(e.?, line);
+            ui.out_part.replaceRangeAssumeCapacity(0, i + 1, &.{});
+        }
+    }
+
+    // ---- input ------------------------------------------------------------------------
+
+    fn inputWidth(ui: *const Ui) i32 {
+        return @max(ui.cur.w - 6, 10);
+    }
+
+    fn setHint(ui: *Ui, s: []const u8) void {
+        ui.hint.clearRetainingCapacity();
+        ui.hint.appendSlice(ui.gpa, s) catch {};
+        ui.hint_at = ui.now();
+    }
+
+    fn cancelTurn(ui: *Ui) void {
+        ui.k.requestCancel();
+        ui.setHint("cancelling…");
+    }
+
+    fn onKey(ui: *Ui, key: Key) void {
+        if (key == .none) return;
+        if (ui.asking) return ui.approvalKey(key);
+        if (ui.key_for.len > 0) return ui.secretKey(key);
+        switch (key) {
+            .mouse_down, .mouse_drag, .mouse_up => return ui.mouse(key),
+            .wheel_up, .wheel_down, .page_up, .page_down => {},
+            else => ui.sel_on = false,
+        }
+        const page: i32 = @max(ui.cur.h - 8, 3);
+        switch (key) {
+            .page_up => return ui.scrollBy(page),
+            .page_down => return ui.scrollBy(-page),
+            .wheel_up => return ui.scrollBy(3),
+            .wheel_down => return ui.scrollBy(-3),
+            .ctrl_o => {
+                ui.detail = !ui.detail;
+                return;
+            },
+            .ctrl_l => {
+                ui.redraw = true;
+                return;
+            },
+            .ctrl_z => return ui.suspendUi(),
+            else => {},
+        }
+        const a = ui.scratch();
+        var menu = Menu.build(&ui.ed, ui.s, a, ui.in_kernel);
+        if (ui.busy and ui.ed.draft.items.len == 0 and !menu.visible) {
+            switch (key) {
+                .ctrl_c => return ui.cancelTurn(),
+                .esc => {
+                    if (armed(ui.io, ui.ed.esc_at, 1000)) {
+                        ui.ed.esc_at = 0;
+                        ui.cancelTurn();
+                    } else ui.ed.esc_at = ui.now();
+                    return;
+                },
+                else => {},
+            }
+        }
+        switch (ui.ed.handleKey(ui.k, a, &menu, key, ui.inputWidth())) {
+            .none => {},
+            .submit => ui.submit(),
+            .exit => {
+                if (ui.in_kernel) ui.cancelTurn();
+                ui.quit = true;
+            },
+        }
+        if (ui.foot_pick and (ui.ed.draft.items.len == 0 or ui.ed.dismissed)) { // the picker was used or closed
+            ui.ed.setDraft(ui.held);
+            ui.ed.dismissed = true;
+            ui.gpa.free(ui.held);
+            ui.held = "";
+            ui.foot_pick = false;
+        }
+    }
+
+    fn scrollBy(ui: *Ui, n: i32) void {
+        ui.scroll = @max(ui.scroll + n, 0);
+    }
+
+    /// Opens a command's picker in the input box, as if "/cmd " had been
+    /// typed. A prompt being typed is held and comes back when the picker closes.
+    fn openPicker(ui: *Ui, cmd: []const u8) void {
+        if (ui.in_kernel) {
+            ui.setHint(ui.fmt("/{s} opens when the turn ends", .{cmd}));
+            return;
+        }
+        const draft = ui.ed.text(ui.scratch());
+        if (!ui.foot_pick) {
+            ui.held = ui.gpa.dupe(u8, if (std.mem.startsWith(u8, draft, "/")) "" else draft) catch "";
+            ui.foot_pick = true;
+        }
+        ui.ed.setDraft(ui.fmt("/{s} ", .{cmd}));
+    }
+
+    fn approvalKey(ui: *Ui, key: Key) void {
+        var pick: ?usize = null;
+        switch (key) {
+            .rune => |r| switch (r) {
+                '1', 'y', 'Y' => pick = 0,
+                '2', 'a', 'A' => pick = 1,
+                '3', 'n', 'N' => pick = 2,
+                else => {},
+            },
+            .left, .up, .shift_tab => ui.ask_sel = (ui.ask_sel + 2) % 3,
+            .right, .down, .tab => ui.ask_sel = (ui.ask_sel + 1) % 3,
+            .enter => pick = ui.ask_sel,
+            .esc, .eof => pick = 2,
+            .ctrl_c => {
+                pick = 2;
+                ui.cancelTurn();
+            },
+            else => {},
+        }
+        const p = pick orelse return;
+        const answers = [3]Kernel.AskAnswer{ .yes, .always, .no };
+        ui.ask_answer = answers[p];
+        const t = ui.ask_tool;
+        ui.addText(switch (p) {
+            0 => ui.fmt("\x1b[32m✓" ++ reset ++ " allowed " ++ bold ++ "{s}" ++ reset, .{t}),
+            1 => ui.fmt("\x1b[32m✓" ++ reset ++ " always allowing " ++ bold ++ "{s}" ++ reset ++ " this session", .{t}),
+            else => ui.fmt("\x1b[31m✗" ++ reset ++ " denied " ++ bold ++ "{s}" ++ reset, .{t}),
+        }, true);
+        ui.asking = false;
+    }
+
+    fn closeKeyEntry(ui: *Ui) void {
+        @memset(ui.key_buf.items, 0);
+        ui.key_buf.clearRetainingCapacity();
+        ui.key_for = "";
+        ui.key_label = "";
+        ui.key_hint = "";
+    }
+
+    fn secretKey(ui: *Ui, key: Key) void {
+        switch (key) {
+            .rune => |r| ui.key_buf.append(ui.gpa, r) catch {},
+            .paste => |t| {
+                var it: scr.Runes = .{ .s = util.trimSpace(t) };
+                while (it.next()) |r| if (r >= 0x20) ui.key_buf.append(ui.gpa, r) catch {};
+            },
+            .backspace => _ = ui.key_buf.pop(),
+            .ctrl_u, .word_backspace => ui.key_buf.clearRetainingCapacity(),
+            .enter => {
+                if (ui.key_buf.items.len == 0) return;
+                const value = runesToString(ui.gpa, ui.key_buf.items);
+                defer {
+                    @memset(@constCast(value), 0);
+                    ui.gpa.free(value);
+                }
+                var aw: Io.Writer.Allocating = .init(ui.scratch());
+                ui.s.saveKey(ui.scratch(), &aw.writer, ui.key_for, value);
+                ui.addOutput(aw.written(), true);
+                ui.closeKeyEntry();
+                ui.takeNextDraft();
+            },
+            .esc, .ctrl_c, .ctrl_d, .eof => {
+                ui.addText(dim ++ "key entry cancelled" ++ reset, false);
+                if (std.mem.eql(u8, ui.key_for, "opencode")) ui.ed.setDraft("/model opencode/");
+                ui.closeKeyEntry();
+            },
+            else => {},
+        }
+    }
+
+    fn takeNextDraft(ui: *Ui) void {
+        const d = ui.s.takeNextDraft();
+        if (d.len > 0) ui.ed.setDraft(d);
+    }
+
+    /// Command output as a conversation entry.
+    fn addOutput(ui: *Ui, out: []const u8, gap: bool) void {
+        const t = std.mem.trimEnd(u8, out, "\n");
+        if (t.len > 0) ui.addText(t, gap);
+    }
+
+    fn submit(ui: *Ui) void {
+        const a = ui.scratch();
+        const text = util.trimSpace(ui.ed.text(a));
+        ui.ed.setDraft("");
+        if (text.len == 0) return;
+        ui.ed.historyAdd(text);
+        ui.ed.hist_idx = ui.ed.history.items.len;
+        ui.scroll = 0;
+        if (text[0] == '/') return ui.runCommand(text);
+        if (ui.in_kernel) {
+            ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
+            ui.setHint("queued · runs when this turn ends");
+            return;
+        }
+        ui.runTurn(text);
+    }
+
+    fn runCommand(ui: *Ui, line: []const u8) void {
+        const a = ui.scratch();
+        var words = std.mem.tokenizeAny(u8, line, " \t\n");
+        const first: []const u8 = words.next() orelse "/";
+        const cmd = repl.find(first[1..]);
+        if (ui.in_kernel and repl.is(cmd, "exit")) {
+            ui.cancelTurn();
+            ui.quit = true;
+            return;
+        }
+        if (ui.in_kernel and !repl.is(cmd, "help")) {
+            ui.setHint("commands wait for the turn: ctrl+c cancels it");
+            return;
+        }
+        if (repl.is(cmd, "new")) {
+            ui.clearEntries();
+            ui.title.clearRetainingCapacity();
+            ui.s.sid = "";
+            return;
+        }
+        const echo = ui.fmt(dim ++ "› {s}" ++ reset, .{line});
+        ui.addText(echo, true);
+        const was = ui.in_kernel;
+        ui.in_kernel = true;
+        var aw: Io.Writer.Allocating = .init(a);
+        const quit = ui.s.run(a, &aw.writer, line);
+        ui.in_kernel = was;
+        if (quit) {
+            ui.quit = true;
+            return;
+        }
+        if (repl.is(cmd, "resume") or repl.is(cmd, "rewind")) {
+            ui.loadTranscript();
+            ui.addText(echo, true);
+        }
+        ui.addOutput(aw.written(), false);
+        ui.takeNextDraft();
+        const need = ui.s.takeNeedKey();
+        if (need.len > 0) {
+            _ = ui.owned.reset(.retain_capacity);
+            const oa = ui.owned.allocator();
+            ui.key_for = need;
+            ui.key_label = std.fmt.allocPrint(oa, "{s} API key", .{ui.s.providerName(need)}) catch "";
+            ui.key_hint = ui.s.keyHint(oa, need);
+        }
+    }
+
+    fn runTurn(ui: *Ui, text: []const u8) void {
+        const k = ui.k;
+        if (ui.s.sid.len == 0) {
+            const sid = k.newSession(ui.scratch()) catch {
+                ui.addText(ui.fmt("\x1b[31m✗ {s}" ++ reset, .{k.store.errmsg()}), true);
+                return;
+            };
+            ui.s.setSid(sid);
+        }
+        if (ui.title.items.len == 0) ui.setTitle(util.firstLine(text, 60));
+        ui.entryAdd(ui.entryNew(.user, true), text);
+        ui.open = null;
+        ui.busy = true;
+        ui.in_kernel = true;
+        ui.turn_error = false;
+        repl.busy.store(true, .seq_cst);
+        ui.started = ui.now();
+        ui.frame();
+        var turn: std.heap.ArenaAllocator = .init(ui.gpa);
+        defer turn.deinit();
+        const res = oi.agent.prompt(k, turn.allocator(), ui.s.sid, text);
+        repl.busy.store(false, .seq_cst);
+        ui.busy = false;
+        ui.in_kernel = false;
+        ui.open = null;
+        if (res.err.len > 0 and !ui.turn_error) ui.addText(ui.fmt("\x1b[31m✗ {s}" ++ reset, .{res.err}), true);
+        const cancelled = std.mem.eql(u8, res.stop_reason, "cancelled");
+        if (cancelled) ui.addText("\x1b[33m· cancelled" ++ reset, true);
+        const secs = @as(f64, @floatFromInt(ui.now() - ui.started)) / 1000;
+        var ub: [160]u8 = undefined;
+        ui.addText(ui.fmt(dim ++ "{s} · {d} step{s} · {d:.1}s{s}" ++ reset, .{ k.cfg.model, res.steps, if (res.steps == 1) "" else "s", secs, usageSuffix(&ub, res) }), !cancelled);
+    }
+
+    fn suspendUi(ui: *Ui) void {
+        ui.screenLeave();
+        term.restore(ui.tty, &ui.saved);
+        term.suspendSelf();
+        if (term.raw(ui.tty)) |s| ui.saved = s;
+        ui.screenEnter();
+    }
+
+    // ---- drawing ----------------------------------------------------------------------
+
+    fn spinner(ui: *Ui) []const u8 {
+        const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+        const i: usize = @intCast(@mod(@divTrunc(ui.now() - ui.started, 80), 10));
+        return frames[i * 3 ..][0..3];
+    }
+
+    fn frame(ui: *Ui) void {
+        ui.drainOutput();
+        const k = ui.k;
+        const a = ui.scratch();
+        if (k.cfg.mode != ui.mode_seen) { // shift+tab or /mode: keep it for later runs
+            ui.mode_seen = k.cfg.mode;
+            if (oi.config.set(a, ui.io, k.env, k.cfg.cwd, "permission_mode", k.cfg.mode.name())) |path| {
+                ui.setHint(ui.fmt("mode saved to {s}", .{repl.homePath(a, k.env, path)}));
+            } else |e| ui.setHint(ui.fmt("mode not saved: {s}", .{@errorName(e)}));
+        }
+        const sz = term.size();
+        const cols: i32 = @intCast(sz.cols);
+        const rows: i32 = @intCast(sz.rows);
+        if (cols != ui.cur.w or rows != ui.cur.h or ui.redraw) {
+            ui.cur.resize(ui.gpa, cols, rows, scr.blank);
+            ui.prev.resize(ui.gpa, cols, rows, Cell.invalid);
+            term.write(ui.tty, "\x1b[0m\x1b[2J");
+            ui.redraw = false;
+        } else ui.cur.clear();
+        defer {
+            var aw: Io.Writer.Allocating = .init(ui.scratch());
+            scr.flush(&ui.cur, &ui.prev, ui.cursor, &aw.writer);
+            term.write(ui.tty, aw.written());
+            ui.last_draw = ui.now();
+        }
+        const b = &ui.cur;
+        const W = b.w;
+        const H = b.h;
+        ui.cursor = null;
+        if (W < 24 or H < 8) {
+            _ = b.text(0, 0, "terminal too small", .{ .fg = scr.yellow });
+            return;
+        }
+
+        // input box
+        const iw = ui.inputWidth();
+        const lay = layoutDraft(a, ui.ed.draft.items, ui.ed.cur, iw);
+        const nlines: i32 = @intCast(lay.rows.len);
+        const crow: i32 = @intCast(lay.crow);
+        const max_in = @max(1, @min(8, @divTrunc(H, 3)));
+        const vs = std.math.clamp(crow - max_in + 1, 0, @max(0, nlines - max_in));
+        const ve = @min(nlines, vs + max_in);
+        const box_h = ve - vs + 2;
+        const status_y = H - 1;
+        const box_y = status_y - box_h;
+
+        ui.drawHeader(W);
+        ui.drawTranscript(2, 1, W - 4, box_y - 1);
+        if (ui.toast.items.len > 0 and armed(ui.io, ui.toast_at, 2000)) {
+            const msg = ui.fmt("✓ {s}", .{ui.toast.items});
+            const tw = scr.strWidth(msg) + 4;
+            if (tw < W - 4 and box_y > 4) {
+                b.box(W - 3 - tw, 1, tw, 3, .{ .fg = scr.green }, .{});
+                _ = b.text(W - 1 - tw, 2, msg, .{ .fg = scr.green, .attrs = .{ .bold = true } });
+            }
+        }
+
+        const border: Style = if (ui.busy) .{ .fg = scr.border } else .{ .fg = scr.cyan };
+        var opts: Buf.BoxOptions = .{};
+        if (ui.busy) {
+            const secs = @as(f64, @floatFromInt(ui.now() - ui.started)) / 1000;
+            opts.title = ui.fmt("{s} working {d:.0}s", .{ ui.spinner(), secs });
+            opts.title_st = .{ .fg = scr.yellow };
+        }
+        if (ui.queue.items.len > 0) opts.foot = ui.fmt("{d} queued", .{ui.queue.items.len});
+        b.box(0, box_y, W, box_h, border, opts);
+        var ri = vs;
+        while (ri < ve) : (ri += 1) {
+            const y = box_y + 1 + ri - vs;
+            if (ri == 0) _ = b.text(2, y, "›", .{ .fg = scr.cyan, .attrs = .{ .bold = true } });
+            const row = lay.rows[@intCast(ri)];
+            var x: i32 = 4;
+            for (ui.ed.draft.items[row.start..row.end]) |r| {
+                var rb: [4]u8 = undefined;
+                x = b.textW(x, y, if (r == '\t') "    " else runeBytes(r, &rb), .{}, W - 2 - x);
+            }
+        }
+        if (ui.ed.draft.items.len == 0) {
+            const ph = if (ui.in_kernel) "Type to queue a follow-up · ctrl+c cancels the turn" else "Ask anything, or type / for commands";
+            _ = b.textW(4, box_y + 1, ph, .{ .fg = scr.gray }, W - 6);
+        }
+        ui.cursor = .{ .x = 4 + lay.ccol, .y = box_y + 1 + crow - vs };
+
+        // pop-ups above the input box
+        var menu = Menu.build(&ui.ed, ui.s, a, ui.in_kernel);
+        var right: []const u8 = "";
+        if (ui.asking) {
+            ui.drawApproval(box_y);
+            ui.cursor = null;
+            right = "1/y yes · 2/a always · 3/n no";
+        } else if (ui.key_for.len > 0) {
+            ui.drawKeyEntry(box_y);
+            right = "enter save · esc cancel";
+        } else if (menu.visible) {
+            ui.drawMenu(&menu, box_y);
+            right = "↑↓ move · tab complete · enter select · esc close";
+        }
+        ui.drawStatus(status_y, right);
+    }
+
+    fn drawHeader(ui: *Ui, W: i32) void {
+        const b = &ui.cur;
+        const bar: Style = .{ .bg = scr.bar_bg };
+        b.fill(0, 0, W, 1, bar);
+        var x = b.text(1, 0, "●", .{ .fg = scr.cyan, .bg = scr.bar_bg });
+        x = b.text(x + 1, 0, "oi", .{ .bg = scr.bar_bg, .attrs = .{ .bold = true } });
+        x = b.text(x + 1, 0, oi.version, .{ .fg = scr.gray, .bg = scr.bar_bg });
+        x = b.textW(x + 2, 0, repl.homePath(ui.scratch(), ui.k.env, ui.k.cfg.cwd), .{ .fg = scr.gray, .bg = scr.bar_bg }, @divTrunc(W, 2) - x);
+        if (ui.title.items.len > 0) {
+            const t = ui.title.items;
+            const tw = @min(scr.strWidth(t), W - x - 4);
+            if (tw > 8) _ = b.textW(W - 1 - tw, 0, t, .{ .bg = scr.bar_bg }, tw);
+        }
+    }
+
+    fn transcriptRows(ui: *Ui, w: i32) []const []Cell {
+        var rows: std.ArrayList([]Cell) = .empty;
+        const a = ui.scratch();
+        for (ui.entries.items, 0..) |e, i| {
+            if (e.gap and i > 0) rows.append(a, &.{}) catch {};
+            rows.appendSlice(a, ui.entryRows(e, w)) catch {};
+        }
+        return rows.items;
+    }
+
+    /// The selection as ordered (first, last) points, inclusive.
+    fn selRange(ui: *const Ui) [2][2]i32 {
+        const a = ui.sel_a;
+        const b = ui.sel_b;
+        if (b[0] < a[0] or (b[0] == a[0] and b[1] < a[1])) return .{ b, a };
+        return .{ a, b };
+    }
+
+    /// The conversation area plus a 1-column scrollbar at its right edge.
+    fn drawTranscript(ui: *Ui, x: i32, y: i32, w: i32, hh: i32) void {
+        ui.tr = .{ .x = x, .y = y, .w = w, .hh = hh };
+        if (hh <= 0) return;
+        const b = &ui.cur;
+        if (ui.entries.items.len == 0) return ui.drawWelcome(x, y, w, hh);
+        const rows = ui.transcriptRows(w);
+        const total: i32 = @intCast(rows.len);
+        if (ui.scroll > 0 and total > ui.last_total) ui.scroll += total - ui.last_total;
+        ui.last_total = total;
+        const max_scroll = @max(0, total - hh);
+        ui.scroll = std.math.clamp(ui.scroll, 0, max_scroll);
+        const start = @max(0, total - hh - ui.scroll);
+        const shown = @min(hh, total - start);
+        var i: i32 = 0;
+        while (i < shown) : (i += 1) b.row(x, y + i, rows[@intCast(start + i)], w);
+        if (ui.sel_on) {
+            const r = ui.selRange();
+            const sa = r[0];
+            const sb = r[1];
+            i = 0;
+            while (i < shown) : (i += 1) {
+                const ri = start + i;
+                if (ri < sa[0] or ri > sb[0]) continue;
+                const c0 = if (ri == sa[0]) sa[1] else 0;
+                const c1 = if (ri == sb[0]) sb[1] + 1 else @max(@as(i32, @intCast(rows[@intCast(ri)].len)), 1);
+                var cx = @max(c0, 0);
+                while (cx < @min(c1, w)) : (cx += 1) {
+                    const cl = b.cell(x + cx, y + i);
+                    cl.st.attrs.reverse = !cl.st.attrs.reverse;
+                }
+            }
+        }
+        var thumb: i32 = 0;
+        var pos: i32 = 0;
+        if (total > hh) {
+            thumb = @max(1, @divTrunc(hh * hh, total));
+            pos = @divTrunc(start * (hh - thumb), @max(max_scroll, 1));
+            i = 0;
+            while (i < hh) : (i += 1) {
+                const on = i >= pos and i < pos + thumb;
+                const bg: u32 = if (on) (if (ui.drag_bar) scr.pal(250) else scr.pal(244)) else scr.bar_bg;
+                b.fill(x + w + 1, y + i, 1, 1, .{ .bg = bg });
+            }
+        }
+        ui.tr = .{ .x = x, .y = y, .w = w, .hh = hh, .total = total, .start = start, .max_scroll = max_scroll, .thumb = thumb, .pos = pos };
+    }
+
+    /// Left-button drags select conversation text (copied on release) or
+    /// move the scrollbar thumb; a click on the scrollbar track jumps there.
+    fn mouse(ui: *Ui, key: Key) void {
+        const t = &ui.tr;
+        switch (key) {
+            .mouse_down => |p| {
+                ui.sel_on = false;
+                const in_rows = p.y >= t.y and p.y < t.y + t.hh;
+                if (p.y == ui.foot_y) {
+                    for (ui.foot) |sp| {
+                        if (sp.cmd.len > 0 and p.x >= sp.x0 and p.x < sp.x1) ui.openPicker(sp.cmd);
+                    }
+                    return;
+                }
+                if (t.total > t.hh and in_rows and p.x > t.x + t.w) {
+                    const off = p.y - t.y;
+                    ui.drag_bar = true;
+                    ui.drag_grab = if (off >= t.pos and off < t.pos + t.thumb) off - t.pos else @divTrunc(t.thumb, 2);
+                    ui.scrollToThumb(off);
+                    return;
+                }
+                if (in_rows and p.x >= t.x - 1 and p.x < t.x + t.w and ui.entries.items.len > 0) {
+                    ui.selecting = true;
+                    const pt = [2]i32{ t.start + p.y - t.y, @max(p.x - t.x, 0) };
+                    ui.sel_a = pt;
+                    ui.sel_b = pt;
+                }
+            },
+            .mouse_drag => |p| {
+                if (ui.drag_bar) return ui.scrollToThumb(p.y - t.y);
+                if (!ui.selecting) return;
+                var y = p.y;
+                if (y < t.y) { // past the top or bottom edge: scroll along
+                    ui.scroll += 1;
+                    y = t.y;
+                } else if (y >= t.y + t.hh) {
+                    ui.scroll = @max(ui.scroll - 1, 0);
+                    y = t.y + t.hh - 1;
+                }
+                ui.sel_b = .{ t.start + y - t.y, std.math.clamp(p.x - t.x, 0, @max(t.w - 1, 0)) };
+                ui.sel_on = !std.mem.eql(i32, &ui.sel_a, &ui.sel_b);
+            },
+            .mouse_up => {
+                ui.drag_bar = false;
+                if (ui.selecting) {
+                    ui.selecting = false;
+                    if (ui.sel_on) ui.copySelection();
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn scrollToThumb(ui: *Ui, off: i32) void {
+        const t = &ui.tr;
+        const span = @max(t.hh - t.thumb, 1);
+        const pos = std.math.clamp(off - ui.drag_grab, 0, span);
+        ui.scroll = t.max_scroll - @divTrunc(pos * t.max_scroll, span);
+    }
+
+    fn selectionText(ui: *Ui) []const u8 {
+        const a = ui.scratch();
+        const rows = ui.transcriptRows(ui.tr.w);
+        if (rows.len == 0) return "";
+        const r = ui.selRange();
+        const sa = r[0];
+        const sb = r[1];
+        var out: std.ArrayList(u8) = .empty;
+        var ri: i32 = @max(sa[0], 0);
+        const last: i32 = @min(sb[0], @as(i32, @intCast(rows.len)) - 1);
+        while (ri <= last) : (ri += 1) {
+            const row = rows[@intCast(ri)];
+            const len: i32 = @intCast(row.len);
+            const c0 = if (ri == sa[0]) sa[1] else 0;
+            const c1 = @min(if (ri == sb[0]) sb[1] + 1 else len, len);
+            var line: std.ArrayList(u8) = .empty;
+            var cx = @max(c0, 0);
+            while (cx < c1) : (cx += 1) {
+                const cl = row[@intCast(cx)];
+                if (cl.r == 0) continue;
+                var rb: [4]u8 = undefined;
+                line.appendSlice(a, runeBytes(cl.r, &rb)) catch {};
+            }
+            if (ri > sa[0]) out.append(a, '\n') catch {};
+            out.appendSlice(a, std.mem.trimEnd(u8, line.items, " ")) catch {};
+        }
+        return out.items;
+    }
+
+    /// Copies with OSC 52 (the terminal's clipboard, which also works over
+    /// SSH) and with the desktop's clipboard tool when there is one.
+    fn copySelection(ui: *Ui) void {
+        const a = ui.scratch();
+        const text = ui.selectionText();
+        if (text.len == 0) return;
+        const enc = std.base64.standard.Encoder;
+        const b64 = a.alloc(u8, enc.calcSize(text.len)) catch return;
+        _ = enc.encode(b64, text);
+        term.write(ui.tty, ui.fmt("\x1b]52;c;{s}\x07", .{b64}));
+        const env = ui.k.env;
+        const tools: []const []const []const u8 = if (builtin.os.tag.isDarwin())
+            &.{&.{"pbcopy"}}
+        else if (builtin.os.tag == .windows)
+            &.{}
+        else if (util.getenv(env, "WAYLAND_DISPLAY").len > 0)
+            &.{&.{"wl-copy"}}
+        else if (util.getenv(env, "DISPLAY").len > 0)
+            &.{ &.{ "xclip", "-selection", "clipboard" }, &.{ "xsel", "--clipboard", "--input" } }
+        else
+            &.{};
+        for (tools) |argv| {
+            var child = std.process.spawn(ui.io, .{ .argv = argv, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }) catch continue;
+            if (child.stdin) |f| {
+                f.writeStreamingAll(ui.io, text) catch {};
+                f.close(ui.io);
+                child.stdin = null;
+            }
+            _ = child.wait(ui.io) catch {};
+            break;
+        }
+        const n = scr.runeCount(text);
+        ui.toast.clearRetainingCapacity();
+        ui.toast.print(ui.gpa, "Copied {d} character{s} to the clipboard", .{ n, if (n == 1) "" else "s" }) catch {};
+        ui.toast_at = ui.now();
+    }
+
+    fn drawWelcome(ui: *Ui, x: i32, y: i32, w: i32, hh: i32) void {
+        const b = &ui.cur;
+        const k = ui.k;
+        const a = ui.scratch();
+        const eff = k.model.effort(k.cfg.effort);
+        const model = if (eff.len == 0) k.cfg.model else ui.fmt("{s} · {s}", .{ k.cfg.model, eff });
+        var sb: [128]u8 = undefined;
+        const Line = struct { []const u8, []const u8 };
+        const info = [_]Line{
+            .{ "model", model },
+            .{ "mode", k.cfg.mode.name() },
+            .{ "sandbox", if (k.cfg.sandbox == .off) "off" else oi.sandbox.describe(&sb) },
+            .{ "cwd", repl.homePath(a, k.env, k.cfg.cwd) },
+        };
+        const keys = [_]Line{
+            .{ "/", "browse commands" },
+            .{ "/provider", "connect a model provider" },
+            .{ "/resume", "pick up an earlier session" },
+            .{ "shift+tab", "change the permission mode" },
+        };
+        const n: i32 = 3 + info.len + 1 + keys.len;
+        const bw = @min(w, 60);
+        const bx = x + @divTrunc(w - bw, 2);
+        const by = y + @max(0, @divTrunc(hh - n, 2));
+        var cx = b.text(bx, by, "●", .{ .fg = scr.cyan });
+        cx = b.text(cx + 1, by, "oi", .{ .attrs = .{ .bold = true } });
+        _ = b.text(cx + 1, by, oi.version, .{ .fg = scr.gray });
+        _ = b.textW(bx, by + 1, "a coding agent in one native binary", .{ .fg = scr.gray }, bw);
+        var row = by + 3;
+        for (info) |l| {
+            _ = b.text(bx, row, l[0], .{ .fg = scr.gray });
+            _ = b.textW(bx + 11, row, l[1], .{}, bw - 11);
+            row += 1;
+        }
+        row += 1;
+        for (keys) |l| {
+            _ = b.text(bx, row, l[0], .{ .fg = scr.cyan });
+            _ = b.textW(bx + 11, row, l[1], .{ .fg = scr.gray }, bw - 11);
+            row += 1;
+        }
+    }
+
+    fn drawMenu(ui: *Ui, menu: *const Menu, box_y: i32) void {
+        const b = &ui.cur;
+        const e = &ui.ed;
+        const n: i32 = @intCast(menu.items.len);
+        const mrows: i32 = @min(@min(menu_rows, n), @max(box_y - 3, 1));
+        if (e.sel == null) e.sel = menu.defaultSel();
+        const sel: i32 = std.math.clamp(@as(i32, @intCast(e.sel.?)), 0, n - 1);
+        e.sel = @intCast(sel);
+        var scroll: i32 = @intCast(e.scroll);
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + mrows) scroll = sel - mrows + 1;
+        scroll = std.math.clamp(scroll, 0, n - mrows);
+        e.scroll = @intCast(scroll);
+        const hh = mrows + 2;
+        const y = box_y - hh;
+        var title = ui.fmt("{s} {d}", .{ menu.noun, n });
+        if (menu.cmd_phase and e.draft.items.len == 1) title = ui.fmt("{s} · type to filter", .{title});
+        const foot = if (n > mrows) ui.fmt("{d}–{d} of {d}", .{ scroll + 1, scroll + mrows, n }) else "";
+        b.box(0, y, b.w, hh, .{ .fg = scr.border }, .{ .title = title, .title_st = .{ .fg = scr.cyan, .attrs = .{ .bold = true } }, .foot = foot });
+        var lw: i32 = 0;
+        var i = scroll;
+        while (i < scroll + mrows) : (i += 1) lw = @max(lw, scr.strWidth(menu.items[@intCast(i)].label));
+        lw = @min(lw, @max(@divTrunc(b.w, 2), 12));
+        i = scroll;
+        while (i < scroll + mrows) : (i += 1) {
+            const it = menu.items[@intCast(i)];
+            const ry = y + 1 + i - scroll;
+            const is_sel = i == sel;
+            const bg: u32 = if (is_sel) scr.sel_bg else 0;
+            if (is_sel) b.fill(1, ry, b.w - 2, 1, .{ .bg = bg });
+            _ = b.text(2, ry, if (is_sel) "›" else " ", .{ .fg = scr.cyan, .bg = bg, .attrs = .{ .bold = true } });
+            _ = b.textW(4, ry, it.label, .{ .fg = if (is_sel) scr.cyan else 0, .bg = bg, .attrs = .{ .bold = is_sel } }, lw);
+            var x = 4 + lw + 3;
+            if (!menu.cmd_phase) {
+                if (it.current) _ = b.text(x, ry, "✓", .{ .fg = scr.green, .bg = bg });
+                x += 2;
+            }
+            _ = b.textW(x, ry, it.desc, .{ .fg = if (is_sel) 0 else scr.gray, .bg = bg }, b.w - 2 - x);
+        }
+    }
+
+    fn drawApproval(ui: *Ui, box_y: i32) void {
+        const b = &ui.cur;
+        const w = b.w;
+        var rows: std.ArrayList([]Cell) = .empty;
+        scr.layoutAnsi(ui.scratch(), &rows, ui.ask_text, w - 6, 2, .{}) catch {};
+        const cut = rows.items.len > 8;
+        if (cut) rows.shrinkRetainingCapacity(8);
+        const hh: i32 = @as(i32, @intCast(rows.items.len)) + 4;
+        const y = @max(1, box_y - hh);
+        b.box(0, y, w, hh, .{ .fg = scr.yellow }, .{
+            .title = ui.fmt("Allow {s}?", .{ui.ask_tool}),
+            .title_st = .{ .fg = scr.yellow, .attrs = .{ .bold = true } },
+            .foot = "enter confirm · esc deny",
+        });
+        for (rows.items, 0..) |r, ii| {
+            const i: i32 = @intCast(ii);
+            if (cut and ii == 7) {
+                _ = b.text(3, y + 1 + i, "…", .{ .fg = scr.gray });
+                continue;
+            }
+            b.row(3, y + 1 + i, r, w - 6);
+        }
+        const labels = [3][]const u8{ "Yes", ui.fmt("Always allow {s}", .{ui.ask_tool}), "No" };
+        var x: i32 = 3;
+        const oy = y + hh - 2;
+        for (labels, 0..) |l, i| {
+            const is_sel = i == ui.ask_sel;
+            const st: Style = .{ .fg = if (is_sel) 0 else scr.gray, .bg = if (is_sel) scr.sel_bg else 0, .attrs = .{ .bold = is_sel } };
+            x = b.textW(x, oy, ui.fmt(" {d} {s} ", .{ i + 1, l }), st, w - 4 - x) + 2;
+        }
+    }
+
+    fn drawKeyEntry(ui: *Ui, box_y: i32) void {
+        const b = &ui.cur;
+        const w = b.w;
+        const hh = 5;
+        const y = @max(1, box_y - hh);
+        b.box(0, y, w, hh, .{ .fg = scr.cyan }, .{ .title = ui.key_label, .title_st = .{ .fg = scr.cyan, .attrs = .{ .bold = true } }, .foot = "hidden · enter save · esc cancel" });
+        _ = b.textW(3, y + 1, ui.key_hint, .{ .fg = scr.gray }, w - 6);
+        _ = b.text(3, y + 3, "›", .{ .fg = scr.cyan, .attrs = .{ .bold = true } });
+        const n = @min(@as(i32, @intCast(ui.key_buf.items.len)), w - 8);
+        var x: i32 = 5;
+        var i: i32 = 0;
+        while (i < n) : (i += 1) x = b.text(x, y + 3, "•", .{});
+        ui.cursor = .{ .x = x, .y = y + 3 };
+    }
+
+    fn drawStatus(ui: *Ui, y: i32, right_in: []const u8) void {
+        const b = &ui.cur;
+        const k = ui.k;
+        const W = b.w;
+        const badge: Style = switch (k.cfg.mode) {
+            .ask => .{ .fg = scr.pal(255), .bg = scr.pal(240) },
+            .auto => .{ .fg = scr.pal(16), .bg = scr.yellow },
+            .read_only => .{ .fg = scr.pal(16), .bg = scr.blue },
+        };
+        var x = b.text(0, y, ui.fmt(" {s} ", .{k.cfg.mode.name()}), badge);
+        var left = k.cfg.model;
+        const eff = k.model.effort(k.cfg.effort);
+        if (eff.len > 0) left = ui.fmt("{s} · {s}", .{ left, eff });
+        ui.foot_y = y;
+        ui.foot[0] = .{ .x0 = 0, .x1 = x, .cmd = "mode" };
+        const mx = x + 1 + scr.strWidth(k.cfg.model);
+        ui.foot[1] = .{ .x0 = x + 1, .x1 = mx, .cmd = "model" };
+        ui.foot[2] = if (eff.len > 0) .{ .x0 = mx + 3, .x1 = mx + 3 + scr.strWidth(eff), .cmd = "effort" } else .{};
+        left = ui.fmt("{s} · {s}", .{ left, if (ui.s.sid.len > 0) oi.checkpoint.shortId(ui.s.sid) else "new session" });
+        var right = right_in;
+        if (armed(ui.io, ui.ed.ctrl_c_at, 2000)) {
+            right = "press ctrl+c again to exit";
+        } else if (armed(ui.io, ui.ed.esc_at, 1000)) {
+            right = if (ui.busy and ui.ed.draft.items.len == 0) "press esc again to cancel" else "press esc again to clear";
+        } else if (ui.hint.items.len > 0 and armed(ui.io, ui.hint_at, 3000)) {
+            right = ui.hint.items;
+        } else if (right.len == 0 and ui.scroll > 0) {
+            right = ui.fmt("↓ {d} more lines · pgdn", .{ui.scroll});
+        } else if (right.len == 0 and ui.busy) {
+            right = "ctrl+c cancel · ctrl+o detail";
+        } else if (right.len == 0) {
+            right = "/ commands · shift+tab mode · ctrl+o detail";
+        }
+        const rw = scr.strWidth(right);
+        x = b.textW(x + 1, y, left, .{ .fg = scr.gray }, W - x - 1 - (if (rw + 2 < @divTrunc(W * 2, 3)) rw + 2 else 0));
+        if (x + 2 + rw <= W - 1) _ = b.text(W - 1 - rw, y, right, .{ .fg = scr.gray });
+    }
+
+    // ---- lifecycle --------------------------------------------------------------------
+
+    fn screenEnter(ui: *Ui) void {
+        term.write(ui.tty, "\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[?1002h\x1b[?1006h");
+        ui.redraw = true;
+    }
+
+    fn screenLeave(ui: *Ui) void {
+        term.write(ui.tty, "\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
+    }
+
+    fn deinit(ui: *Ui) void {
+        ui.clearEntries();
+        ui.entries.deinit(ui.gpa);
+        for (ui.queue.items) |q| ui.gpa.free(q);
+        ui.queue.deinit(ui.gpa);
+        ui.gpa.free(ui.held);
+        ui.title.deinit(ui.gpa);
+        ui.hint.deinit(ui.gpa);
+        ui.toast.deinit(ui.gpa);
+        ui.key_buf.deinit(ui.gpa);
+        ui.out_part.deinit(ui.gpa);
+        ui.cur.deinit(ui.gpa);
+        ui.prev.deinit(ui.gpa);
+        ui.keys.deinit();
+        ui.ed.deinit();
+        ui.loop_arena.deinit();
+        ui.tick_arena.deinit();
+        ui.owned.deinit();
+    }
+};
+
+/// " · 4.0k in / 49 out · 40% cached · $0.0087"
+pub fn usageSuffix(buf: []u8, r: oi.agent.TurnResult) []const u8 {
+    if (r.tokens_in == 0 and r.tokens_out == 0) return "";
+    var w: Io.Writer = .fixed(buf);
+    var b1: [16]u8 = undefined;
+    var b2: [16]u8 = undefined;
+    w.print(" · {s} in / {s} out", .{ util.humanTokens(&b1, r.tokens_in), util.humanTokens(&b2, r.tokens_out) }) catch {};
+    if (r.cache_read > 0 and r.tokens_in > 0) w.print(" · {d}% cached", .{@divTrunc(r.cache_read * 100, r.tokens_in)}) catch {};
+    if (r.cost_usd > 0) w.print(" · ${d:.4}", .{r.cost_usd}) catch {};
+    return w.buffered();
+}
+
+/// Runs the interactive session; null when there is no terminal to use.
+/// `line_sink` is the line-mode client, replaced while the UI runs.
+pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32) ?u8 {
+    const tty = term.open() orelse return null;
+    const saved = term.raw(tty) orelse {
+        term.close(tty);
+        return null;
+    };
+    const gpa = k.gpa;
+    const ui = gpa.create(Ui) catch return null;
+    defer gpa.destroy(ui);
+    ui.* = .{
+        .k = k,
+        .gpa = gpa,
+        .io = k.io,
+        .s = s,
+        .tty = tty,
+        .saved = saved,
+        .keys = .{ .tty = tty, .gpa = gpa },
+        .ed = .{ .gpa = gpa, .io = k.io },
+        .loop_arena = .init(gpa),
+        .tick_arena = .init(gpa),
+        .owned = .init(gpa),
+        .mode_seen = k.cfg.mode,
+    };
+    defer ui.deinit();
+    ui.ed.init(k);
+    term.current = tty;
+    defer term.current = null;
+
+    // stdout and stderr feed the conversation while the screen is up
+    if (std.heap.page_allocator.create(Captured)) |c| {
+        c.* = .{ .io = k.io };
+        if (c.cap.start()) {
+            if (std.Thread.spawn(.{}, Captured.reader, .{c})) |t| {
+                t.detach();
+                ui.captured = c;
+            } else |_| c.cap.stop();
+        }
+    } else |_| {}
+    k.unsubscribe(line_sink);
+    const sink_id = k.subscribe(.init(ui, Ui.sink));
+    const old_asker = k.asker;
+    k.asker = .init(ui, Ui.ask);
+    k.tick_hook = .init(ui, Ui.tick);
+    ui.screenEnter();
+    if (s.sid.len > 0) ui.loadTranscript();
+
+    while (!ui.quit) {
+        _ = ui.loop_arena.reset(.retain_capacity);
+        if (ui.queue.items.len > 0 and !ui.in_kernel) {
+            const text = ui.queue.orderedRemove(0);
+            defer gpa.free(text);
+            ui.runTurn(text);
+            continue;
+        }
+        ui.frame();
+        var timeout: i32 = 250;
+        if (armed(ui.io, ui.ed.ctrl_c_at, 2000) or armed(ui.io, ui.ed.esc_at, 1000) or armed(ui.io, ui.hint_at, 3000) or armed(ui.io, ui.toast_at, 2000)) timeout = 100;
+        ui.onKey(ui.keys.next(timeout));
+    }
+
+    k.tick_hook = null;
+    k.asker = old_asker;
+    k.unsubscribe(sink_id);
+    ui.screenLeave();
+    term.restore(tty, &ui.saved);
+    if (ui.captured) |c| c.cap.stop();
+    term.close(tty);
+    if (s.sid.len > 0) std.debug.print("\x1b[2msession {s} · resume with: oi -s {s}\x1b[0m\n", .{ s.sid, oi.checkpoint.shortId(s.sid) });
+    return 0;
+}
+
+// ---- line-mode approval -----------------------------------------------------------------
+
+/// One-key approval on the controlling terminal: 1/y yes, 2/a always,
+/// 3/n/esc no; arrows move, enter confirms. Ctrl-C answers no and cancels
+/// the turn. Null when the terminal cannot go raw.
+pub fn askRaw(gpa: Allocator, k: *Kernel, tty: term.Tty, tool: []const u8, summary: []const u8) ?Kernel.AskAnswer {
+    var saved = term.raw(tty) orelse return null;
+    defer term.restore(tty, &saved);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cols: i32 = @intCast(term.size().cols);
+    var head: Io.Writer.Allocating = .init(a);
+    const w = &head.writer;
+    w.writeAll("\x1b[1;33m?\x1b[0m allow " ++ bold) catch {};
+    w.writeAll(tool) catch {};
+    w.writeAll(reset ++ "  ") catch {};
+    const prefix = std.fmt.allocPrint(a, "{s}: ", .{tool}) catch "";
+    const sum = if (std.mem.startsWith(u8, summary, prefix)) summary[prefix.len..] else summary;
+    _ = scr.writeFit(w, util.firstLine(sum, 400), cols - 10 - scr.strWidth(tool));
+    w.writeAll("\r\n") catch {};
+    term.write(tty, head.written());
+
+    const labels = [3][]const u8{ "yes", std.fmt.allocPrint(a, "always allow {s}", .{tool}) catch "always", "no" };
+    const answers = [3]Kernel.AskAnswer{ .yes, .always, .no };
+    var sel: usize = 0;
+    var kr: term.KeyReader = .{ .tty = tty, .gpa = gpa };
+    defer kr.deinit();
+    while (true) {
+        var line: Io.Writer.Allocating = .init(a);
+        const lw = &line.writer;
+        lw.writeAll("\r\x1b[K  ") catch {};
+        for (labels, 0..) |l, i| {
+            if (i == sel) {
+                lw.print(accent ++ bold ++ "› {d} {s}" ++ reset ++ "   ", .{ i + 1, l }) catch {};
+            } else lw.print(dim ++ "  {d} {s}" ++ reset ++ "   ", .{ i + 1, l }) catch {};
+        }
+        lw.writeAll(dim ++ "enter confirm · esc deny" ++ reset) catch {};
+        term.write(tty, line.written());
+        var pick: ?usize = null;
+        switch (kr.next(-1)) {
+            .rune => |r| switch (r) {
+                '1', 'y', 'Y' => pick = 0,
+                '2', 'a', 'A' => pick = 1,
+                '3', 'n', 'N' => pick = 2,
+                else => {},
+            },
+            .left, .up, .shift_tab => sel = (sel + 2) % 3,
+            .right, .down, .tab => sel = (sel + 1) % 3,
+            .enter => pick = sel,
+            .esc, .eof => pick = 2,
+            .ctrl_c => {
+                pick = 2;
+                k.requestCancel();
+            },
+            else => {},
+        }
+        if (pick) |p| {
+            const done = [3][]const u8{ "\x1b[32m✓ allowed", std.fmt.allocPrint(a, "\x1b[32m✓ always allowed {s}", .{tool}) catch "", "\x1b[31m✗ denied" };
+            term.write(tty, std.fmt.allocPrint(a, "\r\x1b[K  {s}" ++ reset ++ "\r\n", .{done[p]}) catch "");
+            return answers[p];
+        }
+    }
+}
+
+test "draft layout" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const d = [_]u21{ 'a', 'b', 'c', '\n', 'd', 'e' };
+    const lay = layoutDraft(arena.allocator(), &d, 5, 10);
+    try std.testing.expectEqual(@as(usize, 2), lay.rows.len);
+    try std.testing.expectEqual(@as(usize, 1), lay.crow);
+    try std.testing.expectEqual(@as(i32, 1), lay.ccol);
+    // "ab" | "c" | "de" | "" : a full last row puts the cursor on the next one
+    const wrapped = layoutDraft(arena.allocator(), &d, 6, 2);
+    try std.testing.expectEqual(@as(usize, 4), wrapped.rows.len);
+    try std.testing.expectEqual(@as(usize, 3), wrapped.crow);
+}

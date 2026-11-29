@@ -4,7 +4,8 @@
 # outside $T (the sandbox tests verify that, too).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OI="$ROOT/oi"
+OI="${1:-${OI:-$ROOT/zig-out/bin/oi}}"
+[ -x "$OI" ] && OI="$(cd "$(dirname "$OI")" && pwd)/$(basename "$OI")" # tests cd around
 T=$(mktemp -d "${TMPDIR:-/tmp}/oi-e2e.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 export XDG_DATA_HOME="$T/data" XDG_CONFIG_HOME="$T/config" XDG_CACHE_HOME="$T/cache" OI_DB="$T/oi.db" OI_OFFLINE=1
@@ -17,7 +18,7 @@ section() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 mock() { cat > "$T/$1.jsonl"; }
 run() { (cd "$1" && shift && OI_MOCK_SCRIPT="$T/$SCRIPT.jsonl" OI_MOCK_RECORD="$T/$SCRIPT.rec" timeout 60 "$OI" "$@"); }
 
-[ -x "$OI" ] || { echo "build ./oi first (make)"; exit 1; }
+[ -x "$OI" ] || { echo "build oi first (zig build)"; exit 1; }
 
 # ---------------------------------------------------------------------------
 section "M1 · native loop, gate, taint, redaction"
@@ -315,8 +316,9 @@ check "serve.json is 0600" '[ "$(stat -c %a "$XDG_DATA_HOME/oi/serve.json")" = 6
 kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null
 
 section "M3 · libharness C ABI"
-if [ -f "$ROOT/build/libharness.so" ]; then
-  cc -o "$T/c_abi_test" "$ROOT/tests/c_abi_test.c" -L"$ROOT/build" -lharness -Wl,-rpath,"$ROOT/build"
+LIBDIR="$ROOT/zig-out/lib"
+if [ -f "$LIBDIR/libharness.so" ] || [ -f "$LIBDIR/libharness.dylib" ]; then
+  cc -o "$T/c_abi_test" "$ROOT/tests/c_abi_test.c" -L"$LIBDIR" -lharness -Wl,-rpath,"$LIBDIR"
   mock s7 <<'EOF'
 {"text":"Hi from C.","tool":"bash","input":{"command":"echo c-abi"}}
 {"text":"Done."}
@@ -324,7 +326,7 @@ EOF
   mkdir -p "$T/w6"; out=$(OI_SANDBOX_HELPER="$OI" OI_MOCK_SCRIPT="$T/s7.jsonl" "$T/c_abi_test" "$T/w6" "$T/c.db" 2>&1)
   check "embedded turn from C" 'grep -q "C ABI OK" <<<"$out"' "$out"
 else
-  echo "  (skipped: run make lib)"
+  echo "  (skipped: run zig build lib)"
 fi
 
 # ---------------------------------------------------------------------------

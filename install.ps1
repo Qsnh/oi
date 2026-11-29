@@ -10,10 +10,13 @@ $ProgressPreference = "SilentlyContinue"
 
 $repo = "egoist/oi"
 $dir = if ($env:OI_INSTALL_DIR) { $env:OI_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\oi" }
-$arch = $env:PROCESSOR_ARCHITECTURE
-if ($arch -ne "AMD64" -and $arch -ne "ARM64") { throw "oi install: unsupported CPU: $arch" }
-# ARM64 Windows runs the x64 build under emulation.
-$asset = "oi-windows-x64.exe"
+# PROCESSOR_ARCHITEW6432 is the native CPU when this PowerShell runs emulated.
+$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$asset = switch ($arch) {
+  "AMD64" { "oi-windows-x64.exe" }
+  "ARM64" { "oi-windows-arm64.exe" }
+  default { throw "oi install: unsupported CPU: $arch" }
+}
 
 $base = if ($env:OI_VERSION) { "https://github.com/$repo/releases/download/v$($env:OI_VERSION.TrimStart('v'))" } else { "https://github.com/$repo/releases/latest/download" }
 

@@ -65,9 +65,6 @@ chmod 755 "$tmp/$asset"
 mv -f "$tmp/$asset" "$DIR/oi"
 printf 'Installed %s to %s\n' "$("$DIR/oi" --version 2>/dev/null || echo oi)" "$DIR/oi"
 
-if [ "$os" = linux ] && command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q 'libcurl\.so\.4'; then
-  echo "note: oi needs libcurl (Debian/Ubuntu: sudo apt install libcurl4; Fedora: sudo dnf install libcurl)"
-fi
 case ":$PATH:" in
   *":$DIR:"*) ;;
   *) printf '\n%s is not on your PATH. Add this to your shell profile:\n  export PATH="%s:$PATH"\n' "$DIR" "$DIR" ;;

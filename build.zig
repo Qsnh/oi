@@ -1,0 +1,103 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const version = b.option([]const u8, "version", "Release version stamped into the binary (default: dev)") orelse "dev";
+    const strip = b.option(bool, "strip", "Strip debug info (default: on for release builds)") orelse (optimize != .debug);
+
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", version);
+
+    // quickjs-ng and SQLite, compiled from third_party/ and linked statically.
+    const cdeps = b.addLibrary(.{
+        .name = "oi_c",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .strip = strip }),
+    });
+    addCSources(b, cdeps.root_module);
+
+    const c = b.addTranslateC(.{
+        .root_source_file = b.path("src/c/oi_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    c.addIncludePath(b.path("third_party/sqlite"));
+    c.addIncludePath(b.path("third_party/quickjs-ng"));
+    const c_mod = c.createModule();
+
+    // The kernel as a module, shared by the CLI, the C ABI library and tests.
+    const oi = b.createModule(.{
+        .root_source_file = b.path("src/oi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = strip,
+    });
+    oi.addImport("c", c_mod);
+    oi.addOptions("build_options", options);
+    oi.linkLibrary(cdeps);
+
+    // ./zig-out/bin/oi
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = strip,
+    });
+    exe_mod.addImport("oi", oi);
+    const exe = b.addExecutable(.{ .name = "oi", .root_module = exe_mod });
+    b.installArtifact(exe);
+
+    const run = b.addRunArtifact(exe);
+    b.step("run", "Run oi").dependOn(&run.step);
+
+    // zig build lib -> ./zig-out/lib/libharness.{so,dylib,dll} + ./zig-out/include/oi.h
+    const lib_mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = true,
+        .strip = strip,
+    });
+    lib_mod.addImport("oi", oi);
+    const lib = b.addLibrary(.{ .name = "harness", .linkage = .dynamic, .root_module = lib_mod });
+    const lib_step = b.step("lib", "Build libharness, the C ABI shared library (include/oi.h)");
+    lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+    lib_step.dependOn(&b.addInstallHeaderFile(b.path("include/oi.h"), "oi.h").step);
+
+    // zig build test: the kernel module and the CLI's own tests
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = oi })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe_mod })).step);
+
+    // zig build e2e: the offline end-to-end suite against this build (needs
+    // python3, curl, sqlite3 and a C compiler for the C ABI check)
+    const e2e = b.addSystemCommand(&.{"bash"});
+    e2e.addFileArg(b.path("tests/e2e.sh"));
+    e2e.addArtifactArg(exe);
+    e2e.step.dependOn(lib_step);
+    e2e.has_side_effects = true;
+    b.step("e2e", "Run the end-to-end suite (tests/e2e.sh)").dependOn(&e2e.step);
+}
+
+fn addCSources(b: *std.Build, m: *std.Build.Module) void {
+    m.addCSourceFiles(.{
+        .root = b.path("third_party/quickjs-ng"),
+        .files = &.{ "quickjs.c", "libregexp.c", "libunicode.c", "dtoa.c" },
+        .flags = &.{ "-D_GNU_SOURCE", "-w", "-fno-sanitize=undefined" },
+    });
+    m.addCSourceFiles(.{
+        .root = b.path("third_party/sqlite"),
+        .files = &.{"sqlite3.c"},
+        .flags = &.{
+            "-DSQLITE_THREADSAFE=2",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+            "-DSQLITE_DQS=0",
+            "-w",
+            "-fno-sanitize=undefined",
+        },
+    });
+}
