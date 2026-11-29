@@ -15,7 +15,7 @@ Requires the Odin compiler (pinned in `mise.toml`: `mise install`), a C compiler
 ## Using it
 
 ```
-export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY, GEMINI_API_KEY, OPENCODE_API_KEY, ...
+export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY, OPENCODE_API_KEY, ...
                                     # or: oi secret set <provider>   (OS keychain)
 oi                                  # interactive, scrollback-native REPL
 oi -p "fix the failing test"        # one-shot; answer on stdout, activity on stderr
@@ -47,7 +47,7 @@ oi speaks four wire APIs natively over libcurl and SSE, with no SDKs. Every mode
 
 **Catalog.** Models are addressed as `provider/model`; a bare id resolves to its first-party provider. The catalog has three layers, and later ones override earlier ones:
 
-1. A built-in snapshot, which works offline: Anthropic, OpenAI, Google, OpenCode Zen, OpenRouter, Ollama and LM Studio.
+1. A built-in snapshot, which works offline: Anthropic, OpenAI, Google, DeepSeek, OpenCode Zen, OpenRouter, Ollama and LM Studio.
 2. The [models.dev](https://models.dev) registry (327 providers), cached at `~/.cache/oi/models.json`. Refresh it with `oi models --refresh`; it is also fetched once when you ask for an unknown model. `OI_OFFLINE=1` disables fetching and `OI_MODELS_URL` points at a mirror.
 3. Your `providers` in config.
 
@@ -204,7 +204,7 @@ The plugin layer is not trusted to enforce anything. Enforcement lives in the ke
 
 ## Testing
 
-`make test` runs 24 Odin unit tests and 72 end-to-end checks. The end-to-end suite uses a scripted mock provider (`OI_MOCK_SCRIPT`, with every request recorded to `OI_MOCK_RECORD`), a fake MCP server, an ACP client, the HTTP daemon, the C ABI, Landlock, replay, and a local stand-in for all four LLM wire APIs. The stand-in covers each API's round trip and same-model reasoning replay, cross-provider conversion, retries, usage and cost normalization, and the OpenCode Zen free tier.
+`make test` runs 24 Odin unit tests and 73 end-to-end checks. The end-to-end suite uses a scripted mock provider (`OI_MOCK_SCRIPT`, with every request recorded to `OI_MOCK_RECORD`), a fake MCP server, an ACP client, the HTTP daemon, the C ABI, Landlock, replay, and a local stand-in for all four LLM wire APIs. The stand-in covers each API's round trip and same-model reasoning replay, cross-provider conversion, retries, usage and cost normalization, and the OpenCode Zen free tier.
 
 ## Deviations from the design draft
 

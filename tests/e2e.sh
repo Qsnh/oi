@@ -159,6 +159,8 @@ check "paid Zen model without a key explains how to fix it" 'grep -q "no credent
 kill $FAKE 2>/dev/null; unset FAKE_KEY
 out=$(OI_OFFLINE=1 "$OI" models opus-5-5 2>&1)
 check "oi models lists the built-in snapshot offline" 'grep -q "^anthropic/claude-opus-5-5 *anthropic-messages" <<<"$out" && grep -q "^opencode/claude-opus-5-5" <<<"$out"' "$out"
+out=$(OI_OFFLINE=1 "$OI" models deepseek 2>&1)
+check "DeepSeek models are built in (chat completions)" 'grep -q "^deepseek/deepseek-flash *openai-completions" <<<"$out" && grep -q "^deepseek/deepseek-v4-pro" <<<"$out"' "$out"
 mkdir -p "$T/cache/oi"; echo '{"acme":{"npm":"@ai-sdk/openai-compatible","api":"https://acme.example/v1","env":["ACME_KEY"],"models":{"acme-1":{"name":"Acme One","limit":{"context":64000,"output":4096}}}}}' > "$T/cache/oi/models.json"
 out=$(OI_OFFLINE=1 "$OI" -m acme/acme-1 doctor 2>&1)
 check "models.dev cache merged (provider, URL, API)" 'grep -q "acme/acme-1 · openai-completions" <<<"$out" && grep -q "https://acme.example/v1" <<<"$out"' "$out"

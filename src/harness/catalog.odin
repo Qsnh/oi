@@ -105,7 +105,7 @@ default_base_url :: proc(provider: string, api: Wire_Api) -> string {
 	case "xai":       return "https://api.x.ai/v1"
 	case "groq":      return "https://api.groq.com/openai/v1"
 	case "mistral":   return "https://api.mistral.ai/v1"
-	case "deepseek":  return "https://api.deepseek.com/v1"
+	case "deepseek":  return "https://api.deepseek.com"
 	case "cerebras":  return "https://api.cerebras.ai/v1"
 	}
 	return ""
@@ -128,6 +128,9 @@ BUILTIN :: `{
    "gemini-flash-latest": {"name":"Gemini Flash (latest)","limit":{"context":1048576,"output":65536},"reasoning":true,"reasoning_options":[{"type":"effort","values":["minimal","low","medium","high"]}],"modalities":{"input":["text","image"]}}}},
  "opencode": {"name":"OpenCode Zen","npm":"@ai-sdk/openai-compatible","api":"https://opencode.ai/inference/openai/v1","env":["OPENCODE_API_KEY"],"models":{
    "claude-opus-5-5": {"name":"Claude Opus 5.5","limit":{"context":1000000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"provider":{"npm":"@ai-sdk/anthropic","api":"https://opencode.ai/inference/anthropic/v1"},"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5}}}},
+ "deepseek": {"name":"DeepSeek","npm":"@ai-sdk/deepseek","api":"https://api.deepseek.com","env":["DEEPSEEK_API_KEY"],"models":{
+   "deepseek-flash":  {"name":"DeepSeek V4.1 Flash","limit":{"context":1000000,"output":384000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high","max"]}],"temperature":false,"modalities":{"input":["text","image"]},"cost":{"input":0.3,"output":1.2,"cache_read":0.006}},
+   "deepseek-v4-pro": {"name":"DeepSeek V4 Pro","limit":{"context":1000000,"output":384000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high","max"]}],"temperature":false,"modalities":{"input":["text"]},"cost":{"input":1.32,"output":3.96,"cache_read":0.044}}}},
  "openrouter": {"name":"OpenRouter","npm":"@openrouter/ai-sdk-provider","api":"https://openrouter.ai/api/v1","env":["OPENROUTER_API_KEY"],"models":{}},
  "ollama": {"name":"Ollama (local)","npm":"@ai-sdk/openai-compatible","api":"http://127.0.0.1:11434/v1","env":["OLLAMA_API_KEY"],"models":{}},
  "lmstudio": {"name":"LM Studio (local)","npm":"@ai-sdk/openai-compatible","api":"http://127.0.0.1:1234/v1","env":["LMSTUDIO_API_KEY"],"models":{}}
