@@ -4,11 +4,10 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:time"
 import h "../../harness"
 
-VERSION :: "0.1.0"
+VERSION :: h.VERSION
 
 USAGE :: `oi — a single-binary coding agent harness (Odin kernel + quickjs-ng plane)
 
@@ -27,6 +26,7 @@ usage:
   oi secret set <name>            store a secret in the OS keychain (reads stdin)
   oi models [query] [--refresh]   list models (built-in + models.dev); --refresh re-downloads
   oi doctor                       report sandbox, runtime and config status
+  oi update [--check]             install the latest release (also automatic, daily)
 
 flags:
   -s, --session <id>   resume a session          -c, --continue   resume the latest session
@@ -57,9 +57,13 @@ Cli :: struct {
 }
 
 main :: proc() {
+	console_init()
 	args := os.args[1:]
 	if len(args) > 0 && args[0] == "__sandbox" {
 		os.exit(h.sandbox_main(args[1:]))
+	}
+	if len(args) > 0 && args[0] == "__update" {
+		os.exit(update_main(args[1:]))
 	}
 	os.exit(run(args))
 }
@@ -131,7 +135,7 @@ run :: proc(args: []string) -> int {
 	for p in plugins do append(&cfg.plugin_dirs, p)
 
 	switch cmd {
-	case "", "sessions", "log", "rewind", "checkpoint", "doctor", "secret", "rpc", "serve", "replay", "models":
+	case "", "sessions", "log", "rewind", "checkpoint", "doctor", "secret", "rpc", "serve", "replay", "models", "update":
 	case:
 		// `oi fix the tests` is a one-shot prompt
 		prompt = strings.join(([]string{cmd} if len(rest) == 0 else append_all(cmd, rest[:])), " ")
@@ -140,6 +144,10 @@ run :: proc(args: []string) -> int {
 
 	if cmd == "secret" {
 		return cmd_secret(rest[:])
+	}
+	update_cleanup()
+	if cmd == "update" {
+		return cmd_update(rest[:])
 	}
 
 	k, err := h.kernel_open(cfg)
@@ -163,7 +171,7 @@ run :: proc(args: []string) -> int {
 	}
 
 	cli := new(Cli)
-	cli.tty = bool(posix.isatty(posix.STDOUT_FILENO))
+	cli.tty = os.is_tty(os.stdout)
 	cli.at_bol = true
 	md_init(&cli.md)
 	cli.sink_id = h.kernel_subscribe(k, cli_sink, cli)
@@ -171,10 +179,10 @@ run :: proc(args: []string) -> int {
 		fmt.eprintln("oi:", e)
 		return 1
 	}
-	if bool(posix.isatty(posix.STDIN_FILENO)) || os.exists("/dev/tty") {
+	if os.is_tty(os.stdin) || tty_exists() {
 		k.asker = h.Asker{cli_ask, cli}
 	}
-	posix.signal(.SIGINT, on_sigint)
+	install_sigint()
 
 	sid := ""
 	if session != "" {
@@ -220,7 +228,10 @@ run :: proc(args: []string) -> int {
 		fmt.eprintfln("\x1b[2m[%s · session %s · %s · %d step%s%s]\x1b[0m", k.cfg.model, sid, res.stop_reason, res.steps, res.steps == 1 ? "" : "s", usage_suffix(res))
 		return 0 if res.stop_reason != "cancelled" else 130
 	}
-	return repl(k, cli, sid)
+	update_in_background(&k.cfg)
+	code := repl(k, cli, sid)
+	update_report(&k.cfg)
+	return code
 }
 
 usage_suffix :: proc(r: h.Turn_Result) -> string {
@@ -246,18 +257,25 @@ append_all :: proc(first: string, rest: []string) -> []string {
 	return out[:]
 }
 
-on_sigint :: proc "c" (sig: posix.Signal) {
+// Ctrl+C during a turn cancels it; false means the process should exit.
+sigint_cancels :: proc "contextless" () -> bool {
 	if g_kernel != nil && sync.atomic_load(&g_busy) {
 		sync.atomic_store(&g_kernel.cancel, true)
-		return
+		return true
 	}
-	posix._exit(130)
+	return false
+}
+
+tty_exists :: proc() -> bool {
+	t, ok := tty_open()
+	if ok do tty_close(t)
+	return ok
 }
 
 // ---- REPL ---------------------------------------------------------------------------
 
 repl :: proc(k: ^h.Kernel, cli: ^Cli, sid_in: string) -> int {
-	if bool(posix.isatty(posix.STDIN_FILENO)) && bool(posix.isatty(posix.STDERR_FILENO)) {
+	if os.is_tty(os.stdin) && os.is_tty(os.stderr) {
 		if code, ok := tui_run(k, cli, sid_in); ok do return code
 	}
 	// stdin is not a terminal: a plain line loop
@@ -648,17 +666,17 @@ cli_ask :: proc(user: rawptr, sid, tool, summary: string) -> h.Ask_Answer {
 		fmt.eprint("\x1b[0m\n")
 		cli.in_think = false
 	}
-	tty, err := os.open("/dev/tty", {.Read, .Write})
-	if err != nil do return .No
-	defer os.close(tty)
+	tty, tty_ok := tty_open()
+	if !tty_ok do return .No
+	defer tty_close(tty)
 	if !cli.at_bol {
 		fmt.println()
 		cli.at_bol = true
 	}
 	if ans, ok := ask_raw(tty, tool, summary); ok do return ans
-	fmt.fprintf(tty, "\x1b[1;33m? allow\x1b[0m %s  \x1b[2m[y]es / [n]o / [a]lways %s\x1b[0m ", summary, tool)
+	tty_write(tty, fmt.tprintf("\x1b[1;33m? allow\x1b[0m %s  \x1b[2m[y]es / [n]o / [a]lways %s\x1b[0m ", summary, tool))
 	buf: [64]u8
-	n, _ := os.read(tty, buf[:])
+	n := tty_read(tty, buf[:])
 	ans := strings.to_lower(strings.trim_space(string(buf[:max(n, 0)])), context.temp_allocator)
 	switch ans {
 	case "y", "yes": return .Yes

@@ -4,13 +4,33 @@
 
 A coding-agent harness in one native binary. The Odin kernel owns all I/O, state and enforcement, and runs the agent loop natively. Plugins and model-written Codemode scripts run in quickjs-ng isolates, with no syscalls of their own. Shell commands and MCP servers run under an OS sandbox (Landlock on Linux).
 
+## Install
+
+```sh
+curl -fsSL https://github.com/egoist/oi/releases/latest/download/install.sh | sh     # Linux, macOS
+```
+
+```powershell
+irm https://github.com/egoist/oi/releases/latest/download/install.ps1 | iex           # Windows
+```
+
+The script downloads the binary for your platform (Linux x64/arm64, macOS arm64, Windows x64), checks its SHA-256 against the release's `checksums.txt`, and installs it to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\oi`, added to your PATH). Set `OI_VERSION` for a specific release and `OI_INSTALL_DIR` for another directory. On Linux, oi needs libcurl (`libcurl4` on Debian/Ubuntu).
+
+**Updates.** Interactive sessions check for a new release once a day in the background and install it, checksum-verified, for the next start. `oi update` updates now, and `oi update --check` only reports. Turn automatic updates off with `"auto_update": false` in config or `OI_NO_UPDATE=1`. Local builds report version `dev` and never update themselves.
+
+**Releases.** Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds and tests every platform, then publishes the binaries, `checksums.txt`, `latest.json` (what the updater reads) and both install scripts as a GitHub release. Tags with a `-` suffix become prereleases, which the updater ignores. Pushes and pull requests run the same builds and tests without publishing.
+
+## Build
+
 ```
 make            # ./oi  (3.6 MiB stripped; quickjs-ng + SQLite statically linked)
 make lib        # build/libharness.so + include/oi.h
 make test       # Odin unit tests + end-to-end suite (offline, no API key)
 ```
 
-Requires the Odin compiler (pinned in `mise.toml`: `mise install`), a C compiler, and libcurl. The tests also use `python3`, `curl` and `sqlite3`.
+Requires the Odin compiler (pinned in `mise.toml`: `mise install`), a C compiler, and libcurl. The tests also use `python3`, `curl` and `sqlite3`. `make ODIN_FLAGS="-o:speed -define:OI_VERSION=1.2.3"` stamps a version.
+
+On Windows, run `scripts/build-windows.ps1` from a Visual Studio developer shell that has clang-cl. It builds `oi.exe` with Odin's bundled static libcurl.
 
 ## Using it
 
@@ -28,6 +48,7 @@ oi replay <session> --vs strict.js  # re-run a recorded session against other pl
 oi models [query] [--refresh]       # model catalog (built-in snapshot + models.dev)
 oi -m openai/gpt-6.2-sol            # any provider/model; -c resumes on the session's last model
 oi doctor                           # sandbox / runtime / model / credential status
+oi update [--check]                 # install the latest release (also automatic, daily)
 ```
 
 **The terminal UI.** `oi` opens a full-screen UI on the terminal's alternate screen. It has a header, the conversation, an input box and a status bar showing the permission mode, model, effort and session. Like ratatui, it draws each frame into a cell buffer and writes only the cells that changed. Replies render as Markdown while they stream: headings, bold, italic, code spans, lists, quotes, fenced code and rules. Tool calls show their command and the first lines of output.
@@ -78,6 +99,7 @@ Then `OI_MODEL` and command-line flags override both, for that run only. Neither
 | `max_steps` | steps per turn | `200` |
 | `compact_threshold` | input tokens that trigger compaction | `400000` |
 | `bash_timeout_ms` | shell command timeout | `120000` |
+| `auto_update` | install new releases in the background | `true` |
 | `codemode_mem_mb`, `codemode_timeout_ms` | code-mode memory and time limits | `64`, `60000` |
 
 **Saved choices.** Picking a model (`/model`), an effort (`/effort`) or a permission mode (`/mode`, Shift+Tab) in the full-screen UI writes it back, so the next run starts the same way. It goes to the project's `.oi/config.json` when that file already sets the key, otherwise to the user file. Other keys are kept, and the file is rewritten pretty-printed with sorted keys. `/model` and `/effort` also save from the line-by-line mode. Flags, `OI_MODEL` and resuming a session that used another model never write config.
@@ -262,7 +284,12 @@ The full design, updated to match the build, is in [DESIGN.md](DESIGN.md).
 - **Not fully static.** quickjs-ng and SQLite are statically linked, but TLS uses the system libcurl, which is dynamically linked.
 - **Network control is on/off only.** Landlock filters TCP by port, not by host, so there is no hostname allowlist.
 - **MCP is stdio only.** Streamable-HTTP transport is not built yet.
-- **Platform support.** The macOS Seatbelt profile is written but not yet exercised. Windows has no sandbox backend (`sandbox=require` refuses to run shell or MCP there).
+- **Platform support.** The macOS Seatbelt profile is written but not yet exercised. On Windows:
+  - **Terminal.** The full-screen UI runs in the console's virtual-terminal mode (Windows Terminal, or conhost on Windows 10 and later).
+  - **Keychain.** Keys are stored in Credential Manager as `oi:<name>`.
+  - **Shell.** The `bash` tool runs Git for Windows' bash when it is installed (or `OI_SHELL`), otherwise PowerShell.
+  - **No sandbox.** There is no sandbox backend, so `sandbox=require` refuses to run shell or MCP children. Ctrl+Z does not suspend.
+  - **Config.** Config and data live under `%USERPROFILE%\.config\oi` and `%USERPROFILE%\.local\share\oi`.
 - **Untrusted plugins.** These run in-process. The `Plugin_Runtime` vtable is the seam for a Wasm or out-of-process backend, which is not built yet.
 - **HTTP prompts.** `POST /prompt` blocks until the turn ends, and turns are serialised across sessions.
 - **Not yet verified live.** No provider has been exercised against its live API from here, because no keys are available. All four wire adapters are tested end to end against `tests/fixtures/fake_llm.py`, which speaks each API's SSE format: Anthropic events, Responses items, chat-completion chunks, and Gemini candidates with thought signatures.

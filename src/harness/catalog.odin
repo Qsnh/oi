@@ -296,7 +296,7 @@ catalog_apply_config :: proc(cat: ^Catalog, providers: json.Value) -> string {
 
 catalog_cache_path :: proc(allocator := context.allocator) -> string {
 	xdg := os.get_env("XDG_CACHE_HOME", context.temp_allocator)
-	base := xdg != "" ? xdg : pjoin({os.get_env("HOME", context.temp_allocator), ".cache"}, context.temp_allocator)
+	base := xdg != "" ? xdg : pjoin({home_dir(context.temp_allocator), ".cache"}, context.temp_allocator)
 	return pjoin({base, "oi", "models.json"}, allocator)
 }
 

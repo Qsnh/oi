@@ -9,7 +9,6 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:time"
 
 Tool_Output :: struct {
@@ -140,7 +139,7 @@ Bash_Params :: struct {
 tool_bash :: proc(bp: Bash_Params) -> Tool_Output {
 	r, w, perr := os.pipe()
 	if perr != nil do return {"pipe failed", true}
-	null, _ := os.open("/dev/null", {.Read})
+	null, _ := os.open(NULL_DEVICE, {.Read})
 	proc_, err := os.process_start(os.Process_Desc{
 		working_dir = bp.cwd,
 		command     = bp.argv,
@@ -161,11 +160,8 @@ tool_bash :: proc(bp: Bash_Params) -> Tool_Output {
 	deadline := time.tick_now()._nsec + i64(bp.timeout_ms) * 1_000_000
 	timed_out, cancelled := false, false
 	buf: [16384]u8
-	fd := posix.FD(os.fd(r))
 	for {
-		pfd := posix.pollfd{fd = fd, events = {.IN}}
-		rc := posix.poll(&pfd, 1, 100)
-		if rc > 0 {
+		if pipe_ready(r, 100) {
 			n, rerr := os.read(r, buf[:])
 			if n > 0 {
 				if strings.builder_len(out) < MAX_TOOL_OUTPUT * 4 {
@@ -184,9 +180,7 @@ tool_bash :: proc(bp: Bash_Params) -> Tool_Output {
 		}
 	}
 	if timed_out || cancelled {
-		// The sandbox helper made the shell a session leader: kill the group.
-		posix.kill(posix.pid_t(-proc_.pid), .SIGKILL)
-		_ = os.process_kill(proc_)
+		kill_tree(proc_, true)
 	}
 	state, _ := os.process_wait(proc_)
 

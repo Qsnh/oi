@@ -41,7 +41,12 @@ Config :: struct {
 	plugin_mem_mb:     int,
 	plugin_dirs:       [dynamic]string,
 	no_plugins:        bool,
+	auto_update:       bool, // install new releases in the background
 }
+
+// Set by release builds: -define:OI_VERSION=1.2.3. Local builds report "dev"
+// and never update themselves.
+VERSION :: #config(OI_VERSION, "dev")
 
 DEFAULT_MODEL :: "anthropic/claude-opus-5-5"
 
@@ -54,6 +59,7 @@ config_default :: proc() -> Config {
 		mode              = .Ask,
 		sandbox           = .Auto,
 		network           = true,
+		auto_update       = true,
 		max_steps         = 200,
 		compact_threshold = 400_000,
 		bash_timeout_ms   = 120_000,
@@ -63,7 +69,7 @@ config_default :: proc() -> Config {
 	}
 	cwd, _ := os.get_working_directory(context.allocator)
 	cfg.cwd = cwd
-	home := os.get_env("HOME", context.allocator)
+	home := home_dir()
 	xdg := os.get_env("XDG_DATA_HOME", context.allocator)
 	cfg.data_dir = xdg != "" ? pjoin({xdg, "oi"}) : pjoin({home, ".local", "share", "oi"})
 	cfg.db_path = pjoin({cfg.data_dir, "oi.db"})
@@ -75,7 +81,7 @@ config_home_dir :: proc() -> string {
 	if xdg != "" {
 		return pjoin({xdg, "oi"})
 	}
-	return pjoin({os.get_env("HOME", context.temp_allocator), ".config", "oi"})
+	return pjoin({home_dir(context.temp_allocator), ".config", "oi"})
 }
 
 // Loads ~/.config/oi/config.json then <cwd>/.oi/config.json, then env overrides.
@@ -169,6 +175,7 @@ config_apply_json :: proc(cfg: ^Config, v: json.Value) -> string {
 	if n := obj_int(v, "codemode_mem_mb"); n > 0 do cfg.codemode_mem_mb = int(n)
 	if n := obj_int(v, "codemode_timeout_ms"); n > 0 do cfg.codemode_ms = int(n)
 	if _, ok := obj_get(v, "network"); ok do cfg.network = obj_bool(v, "network")
+	if _, ok := obj_get(v, "auto_update"); ok do cfg.auto_update = obj_bool(v, "auto_update")
 	if s := obj_str(v, "permission_mode"); s != "" {
 		m, ok := parse_mode(s)
 		if !ok do return fmt.aprintf("unknown permission_mode %q", s)

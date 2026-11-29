@@ -1,5 +1,6 @@
 /oi
 /oi-*
+/oi.exe
 /build/
 *.db
 *.db-wal

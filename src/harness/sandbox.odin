@@ -23,7 +23,7 @@ sandbox_policy_for :: proc(k: ^Kernel, allocator := context.allocator) -> Sandbo
 	for r in k.cfg.write_roots {
 		append(&p.write_roots, canonical_path(k.cfg.cwd, r))
 	}
-	tmp := os.get_env("TMPDIR", context.temp_allocator)
+	tmp, _ := os.temp_directory(context.temp_allocator)
 	append(&p.write_roots, canonical_path("/", tmp != "" ? tmp : "/tmp"))
 	return p
 }

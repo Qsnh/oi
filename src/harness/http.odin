@@ -22,7 +22,6 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:thread"
 import "core:time"
 
@@ -88,7 +87,7 @@ http_serve :: proc(k: ^Kernel, port: int) -> int {
 	if port == 0 {
 		if ep, e := net.bound_endpoint(sock); e == nil do srv.port = ep.port
 	}
-	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
+	ignore_sigpipe()
 	info := fmt.tprintf(`{{"url":"http://127.0.0.1:%d","token":%q,"pid":%d}}`, srv.port, srv.token, os.get_pid())
 	info_path := pjoin({k.cfg.data_dir, "serve.json"}, context.temp_allocator)
 	os.make_directory_all(k.cfg.data_dir)
@@ -222,7 +221,7 @@ http_conn :: proc(srv: ^Http_Server, client: net.TCP_Socket) {
 		return
 	}
 	if req.path == "/health" {
-		http_send(client, 200, "application/json", `{"ok":true,"name":"oi","version":"0.1.0"}`)
+		http_send(client, 200, "application/json", fmt.tprintf(`{{"ok":true,"name":"oi","version":%q}}`, VERSION))
 		return
 	}
 	auth := req.headers["authorization"]

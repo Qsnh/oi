@@ -8,7 +8,6 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
-import "core:sys/posix"
 
 Decision :: enum {
 	Allow,
@@ -104,14 +103,19 @@ path_in_roots :: proc(k: ^Kernel, abs: string) -> bool {
 }
 
 path_has_prefix :: proc(p, root: string) -> bool {
-	if p == root do return true
+	// Windows paths are case-insensitive and take either separator.
+	same :: proc(a, b: string) -> bool {
+		when ODIN_OS == .Windows do return strings.equal_fold(a, b)
+		else do return a == b
+	}
+	if same(p, root) do return true
 	r := root
-	if strings.has_suffix(r, "/") do r = r[:len(r) - 1]
-	return strings.has_prefix(p, r) && len(p) > len(r) && p[len(r)] == '/'
+	if len(r) > 0 && filepath.is_separator(r[len(r) - 1]) do r = r[:len(r) - 1]
+	return len(p) > len(r) && same(p[:len(r)], r) && filepath.is_separator(p[len(r)])
 }
 
 is_sensitive :: proc(abs: string) -> bool {
-	home := os.get_env("HOME", context.temp_allocator)
+	home := home_dir(context.temp_allocator)
 	if home == "" do return false
 	for d in SENSITIVE_DIRS {
 		if path_has_prefix(abs, pjoin({home, d}, context.temp_allocator)) {
@@ -128,7 +132,7 @@ canonical_path :: proc(cwd, p: string, allocator := context.allocator) -> string
 	path := p
 	if path == "" do path = "."
 	if strings.has_prefix(path, "~/") {
-		path = pjoin({os.get_env("HOME", context.temp_allocator), path[2:]}, context.temp_allocator)
+		path = pjoin({home_dir(context.temp_allocator), path[2:]}, context.temp_allocator)
 	}
 	if !filepath.is_abs(path) {
 		path = pjoin({cwd, path}, context.temp_allocator)
@@ -138,10 +142,7 @@ canonical_path :: proc(cwd, p: string, allocator := context.allocator) -> string
 	head := clean
 	tail := ""
 	for {
-		cs := strings.clone_to_cstring(head, context.temp_allocator)
-		if rp := posix.realpath(cs); rp != nil {
-			resolved := strings.clone_from_cstring(rp, context.temp_allocator)
-			posix.free(rawptr(rp))
+		if resolved, ok := real_path(head, context.temp_allocator); ok {
 			if tail == "" do return strings.clone(resolved, allocator)
 			return pjoin({resolved, tail}, allocator)
 		}

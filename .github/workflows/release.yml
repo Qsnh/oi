@@ -1,0 +1,109 @@
+name: release
+
+# Every push and pull request builds and tests all platforms. Pushing a tag
+# such as v0.2.0 also publishes a GitHub release with one binary per platform,
+# checksums.txt, latest.json (read by `oi update`) and the install scripts.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ODIN_RELEASE: dev-2026-11a # keep in step with mise.toml
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, os: ubuntu-22.04 }
+          - { target: linux-arm64, os: ubuntu-22.04-arm }
+          - { target: darwin-arm64, os: macos-14 }
+          - { target: windows-x64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v=dev; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - uses: laytan/setup-odin@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: ${{ env.ODIN_RELEASE }}
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev sqlite3
+
+      - name: Build (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          make -j4 oi ODIN_FLAGS="-o:speed -define:OI_VERSION=${{ steps.version.outputs.version }}"
+          strip oi
+          cp oi oi-${{ matrix.target }}
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/build-windows.ps1 -Version ${{ steps.version.outputs.version }}
+          Copy-Item oi.exe oi-${{ matrix.target }}.exe
+
+      - name: Test (full suite)
+        if: matrix.target == 'linux-x64'
+        run: make test ODIN_FLAGS="-o:speed -define:OI_VERSION=${{ steps.version.outputs.version }}"
+
+      - name: Smoke test
+        shell: bash
+        run: tests/smoke.sh ./oi-${{ matrix.target }}${{ runner.os == 'Windows' && '.exe' || '' }} ${{ steps.version.outputs.version }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oi-${{ matrix.target }}
+          path: oi-${{ matrix.target }}${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums and update manifest
+        run: |
+          cp install.sh install.ps1 dist/
+          cd dist
+          sha256sum oi-* > checksums.txt
+          printf '{"version":"%s"}\n' "${GITHUB_REF_NAME#v}" > latest.json
+          cat checksums.txt latest.json
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            $([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease)

@@ -26,7 +26,7 @@ cstr :: proc(s: string) -> cstring {
 
 @(export, link_name = "oi_version")
 oi_version :: proc "c" () -> cstring {
-	return "0.1.0"
+	return h.VERSION
 }
 
 // options_json: same keys as .oi/config.json (permission_mode, model, effort,

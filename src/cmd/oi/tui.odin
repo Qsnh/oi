@@ -14,7 +14,6 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:time"
 import "core:unicode/utf8"
 import h "../../harness"
@@ -295,41 +294,6 @@ build_menu :: proc(e: ^Editor, k: ^h.Kernel, sid: string, busy: bool) -> (m: Men
 
 // ---- terminal -----------------------------------------------------------------------
 
-foreign import libc "system:c"
-@(default_calling_convention = "c")
-foreign libc {
-	ioctl :: proc(fd: c.int, request: c.ulong, #c_vararg args: ..any) -> c.int ---
-}
-
-Winsize :: struct {
-	rows, cols, xpix, ypix: u16,
-}
-
-// The terminal the UI draws on; the full-screen UI points it at /dev/tty
-// because stdout and stderr are redirected while it runs.
-g_tty_fd: posix.FD = posix.STDERR_FILENO
-
-term_size :: proc() -> (cols, rows: int) {
-	TIOCGWINSZ :: 0x40087468 when ODIN_OS == .Darwin else 0x5413
-	ws: Winsize
-	if ioctl(c.int(g_tty_fd), TIOCGWINSZ, &ws) == 0 && ws.cols > 0 do return int(ws.cols), int(ws.rows)
-	return 80, 24
-}
-
-term_raw :: proc(fd: posix.FD, saved: ^posix.termios) -> bool {
-	if posix.tcgetattr(fd, saved) != .OK do return false
-	r := saved^
-	r.c_iflag -= {.BRKINT, .ICRNL, .INPCK, .ISTRIP, .IXON}
-	r.c_lflag -= {.ECHO, .ICANON, .IEXTEN, .ISIG}
-	r.c_cc[.VMIN] = 1
-	r.c_cc[.VTIME] = 0
-	return posix.tcsetattr(fd, .TCSADRAIN, &r) == .OK
-}
-
-term_restore :: proc(fd: posix.FD, saved: ^posix.termios) {
-	posix.tcsetattr(fd, .TCSADRAIN, saved)
-}
-
 // Terminal columns a rune occupies (East Asian wide and emoji count 2).
 rune_width :: proc(r: rune) -> int {
 	switch r {
@@ -386,26 +350,18 @@ Key :: struct {
 }
 
 Key_Reader :: struct {
-	fd:  posix.FD,
+	fd:  Tty,
 	buf: [dynamic]u8,
 }
 
 // Reads more input; timeout_ms < 0 blocks. False on timeout or EOF.
 key_fill :: proc(kr: ^Key_Reader, timeout_ms: int) -> (got: bool, eof: bool) {
-	if timeout_ms >= 0 {
-		pfd := posix.pollfd{fd = kr.fd, events = {.IN}}
-		if posix.poll(&pfd, 1, c.int(timeout_ms)) <= 0 do return false, false
-	}
+	if timeout_ms >= 0 && !tty_wait(kr.fd, timeout_ms) do return false, false
 	chunk: [4096]u8
-	for {
-		n := posix.read(kr.fd, &chunk[0], len(chunk))
-		if n > 0 {
-			append(&kr.buf, ..chunk[:n])
-			return true, false
-		}
-		if n < 0 && posix.errno() == .EINTR do continue
-		return false, true
-	}
+	n := tty_read(kr.fd, chunk[:])
+	if n <= 0 do return false, true
+	append(&kr.buf, ..chunk[:n])
+	return true, false
 }
 
 key_take :: proc(kr: ^Key_Reader, n: int) {
@@ -909,9 +865,8 @@ default_sel :: proc(m: ^Menu) -> int {
 
 // One-key approval on the controlling terminal: 1/y yes, 2/a always, 3/n/esc no;
 // arrows move, enter confirms. Ctrl-C answers no and cancels the turn.
-ask_raw :: proc(tty: ^os.File, tool, summary: string) -> (h.Ask_Answer, bool) {
-	fd := posix.FD(os.fd(tty))
-	saved: posix.termios
+ask_raw :: proc(fd: Tty, tool, summary: string) -> (h.Ask_Answer, bool) {
+	saved: Term_Saved
 	if !term_raw(fd, &saved) do return .No, false
 	defer term_restore(fd, &saved)
 	cols, _ := term_size()
@@ -922,7 +877,7 @@ ask_raw :: proc(tty: ^os.File, tool, summary: string) -> (h.Ask_Answer, bool) {
 	sum := strings.trim_prefix(summary, fmt.tprintf("%s: ", tool))
 	write_fit(&head, h.first_line(sum, 400), cols - 10 - str_width(tool))
 	strings.write_string(&head, "\r\n")
-	os.write_string(tty, strings.to_string(head))
+	tty_write(fd, strings.to_string(head))
 
 	labels := [3]string{"yes", fmt.tprintf("always allow %s", tool), "no"}
 	answers := [3]h.Ask_Answer{.Yes, .Always, .No}
@@ -940,7 +895,7 @@ ask_raw :: proc(tty: ^os.File, tool, summary: string) -> (h.Ask_Answer, bool) {
 			}
 		}
 		strings.write_string(&b, DIM + "enter confirm · esc deny" + RESET)
-		os.write_string(tty, strings.to_string(b))
+		tty_write(fd, strings.to_string(b))
 		key := next_key(&kr)
 		pick := -1
 		#partial switch key.kind {
@@ -964,7 +919,7 @@ ask_raw :: proc(tty: ^os.File, tool, summary: string) -> (h.Ask_Answer, bool) {
 		}
 		if pick >= 0 {
 			done := [3]string{"\x1b[32m✓ allowed", fmt.tprintf("\x1b[32m✓ always allowed %s", tool), "\x1b[31m✗ denied"}
-			os.write_string(tty, fmt.tprintf("\r\x1b[K  %s%s\r\n", done[pick], RESET))
+			tty_write(fd, fmt.tprintf("\r\x1b[K  %s%s\r\n", done[pick], RESET))
 			return answers[pick], true
 		}
 	}

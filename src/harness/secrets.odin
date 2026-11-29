@@ -152,9 +152,11 @@ scrubbed_env :: proc(allocator := context.allocator) -> []string {
 
 // ---- OS keychain ----------------------------------------------------------------
 // Linux: libsecret's `secret-tool`; macOS: `security`. Items live under
-// service "oi" with the given account name.
+// service "oi" with the given account name. Windows: Credential Manager
+// (secrets_windows.odin).
 
 keychain_get :: proc(name: string, allocator := context.allocator) -> (string, bool) {
+	when ODIN_OS == .Windows do return win_keychain_get(name, allocator)
 	cmd: []string
 	when ODIN_OS == .Darwin {
 		cmd = {"security", "find-generic-password", "-s", "oi", "-a", name, "-w"}
@@ -173,6 +175,7 @@ keychain_get :: proc(name: string, allocator := context.allocator) -> (string, b
 }
 
 keychain_set :: proc(name, value: string) -> bool {
+	when ODIN_OS == .Windows do return win_keychain_set(name, value)
 	when ODIN_OS == .Darwin {
 		state, _, _, err := os.process_exec(os.Process_Desc{command = {"security", "add-generic-password", "-U", "-s", "oi", "-a", name, "-w", value}}, context.temp_allocator)
 		return err == nil && state.success
@@ -193,6 +196,7 @@ keychain_set :: proc(name, value: string) -> bool {
 }
 
 keychain_delete :: proc(name: string) -> bool {
+	when ODIN_OS == .Windows do return win_keychain_delete(name)
 	cmd: []string
 	when ODIN_OS == .Darwin {
 		cmd = {"security", "delete-generic-password", "-s", "oi", "-a", name}
@@ -204,8 +208,9 @@ keychain_delete :: proc(name: string) -> bool {
 }
 
 // Account names stored under service "oi", from one keychain query. Linux
-// only: macOS has no cheap listing, so callers there check names one by one.
+// and Windows only: macOS has no cheap listing, so callers there check names one by one.
 keychain_accounts :: proc(allocator := context.allocator) -> [dynamic]string {
+	when ODIN_OS == .Windows do return win_keychain_accounts(allocator)
 	out := make([dynamic]string, allocator)
 	when ODIN_OS != .Darwin {
 		state, stdout, stderr, err := os.process_exec(os.Process_Desc{command = {"secret-tool", "search", "--all", "service", "oi"}}, context.temp_allocator)

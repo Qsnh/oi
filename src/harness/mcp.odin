@@ -17,7 +17,6 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:time"
 
 MCP_PROTOCOL :: "2025-06-18"
@@ -160,8 +159,7 @@ mcp_stop :: proc(s: ^Mcp_Server) {
 	s.started = false
 	os.close(s.stdin_w)
 	os.close(s.stdout_r)
-	posix.kill(posix.pid_t(-s.process.pid), .SIGTERM)
-	_ = os.process_kill(s.process)
+	kill_tree(s.process, false)
 	_, _ = os.process_wait(s.process, 2 * time.Second)
 	clear(&s.buf)
 }
@@ -368,7 +366,7 @@ mcp_ensure_started :: proc(s: ^Mcp_Server, k: ^Kernel) -> string {
 	in_r, in_w, e1 := os.pipe()
 	out_r, out_w, e2 := os.pipe()
 	if e1 != nil || e2 != nil do return "pipe failed"
-	null, _ := os.open("/dev/null", {.Write})
+	null, _ := os.open(NULL_DEVICE, {.Write})
 	p, err := os.process_start(os.Process_Desc{
 		working_dir = k.cfg.cwd,
 		command     = sandbox_wrap(k, argv[:]),
@@ -390,7 +388,7 @@ mcp_ensure_started :: proc(s: ^Mcp_Server, k: ^Kernel) -> string {
 	s.stdout_r = out_r
 	s.started = true
 
-	init := fmt.tprintf(`{{"protocolVersion":%q,"capabilities":{{}},"clientInfo":{{"name":"oi","version":"0.1.0"}}}}`, MCP_PROTOCOL)
+	init := fmt.tprintf(`{{"protocolVersion":%q,"capabilities":{{}},"clientInfo":{{"name":"oi","version":%q}}}}`, MCP_PROTOCOL, VERSION)
 	if _, e := mcp_request(s, "initialize", init, 30 * time.Second); e != "" {
 		mcp_stop(s)
 		return fmt.aprintf("MCP server %s failed to initialize: %s", s.name, e)
@@ -445,7 +443,6 @@ mcp_request :: proc(s: ^Mcp_Server, method, params: string, timeout: time.Durati
 
 @(private)
 mcp_read_line :: proc(s: ^Mcp_Server, deadline: i64) -> (string, bool) {
-	fd := posix.FD(os.fd(s.stdout_r))
 	for {
 		for c, i in s.buf {
 			if c == '\n' {
@@ -456,8 +453,7 @@ mcp_read_line :: proc(s: ^Mcp_Server, deadline: i64) -> (string, bool) {
 		}
 		left := (deadline - time.tick_now()._nsec) / 1_000_000
 		if left <= 0 do return "", false
-		pfd := posix.pollfd{fd = fd, events = {.IN}}
-		if posix.poll(&pfd, 1, i32(min(left, 1000))) <= 0 do continue
+		if !pipe_ready(s.stdout_r, int(min(left, 1000))) do continue
 		chunk: [8192]u8
 		n, err := os.read(s.stdout_r, chunk[:])
 		if n <= 0 || err != nil do return "", false

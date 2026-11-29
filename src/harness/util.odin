@@ -4,6 +4,7 @@ import "core:crypto"
 import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:path/filepath"
 import "core:time"
@@ -154,6 +155,12 @@ Json_Array :: json.Array
 Json_Object :: json.Object
 
 // filepath.join without the allocator-error return value.
+// $HOME, or the user profile directory on Windows.
+home_dir :: proc(allocator := context.allocator) -> string {
+	d, _ := os.user_home_dir(allocator)
+	return d
+}
+
 pjoin :: proc(parts: []string, allocator := context.allocator) -> string {
 	s, _ := filepath.join(parts, allocator)
 	return s

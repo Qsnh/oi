@@ -496,7 +496,10 @@ system_prompt :: proc(k: ^Kernel) -> string {
 		t = time.unix(0, info.created_ns)
 	}
 	y, mon, d := time.date(t)
-	fmt.sbprintf(&b, "\n\n<env>\ncwd: %s\nplatform: %v\ndate: %04d-%02d-%02d\nsandbox: %s, network %s\n</env>", k.cfg.cwd, ODIN_OS, y, int(mon), d, k.cfg.sandbox == .Off ? "off" : sandbox_describe(), k.cfg.network ? "on" : "off")
+	fmt.sbprintf(&b, "\n\n<env>\ncwd: %s\nplatform: %v\ndate: %04d-%02d-%02d\nsandbox: %s, network %s\n", k.cfg.cwd, ODIN_OS, y, int(mon), d, k.cfg.sandbox == .Off ? "off" : sandbox_describe(), k.cfg.network ? "on" : "off")
+	// the bash tool runs PowerShell on Windows without Git for Windows
+	when ODIN_OS == .Windows do fmt.sbprintf(&b, "shell: %s\n", shell_name())
+	strings.write_string(&b, "</env>")
 
 	for p in ([]string{pjoin({config_home_dir(), "AGENTS.md"}, context.temp_allocator), pjoin({k.cfg.cwd, "AGENTS.md"}, context.temp_allocator)}) {
 		if data, err := os.read_entire_file(p, context.temp_allocator); err == nil {

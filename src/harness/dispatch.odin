@@ -177,11 +177,9 @@ start_tool_gated :: proc(k: ^Kernel, dc: Dispatch_Ctx, name: string, input: json
 			cmd := obj_str(input, "command")
 			timeout := int(obj_int(input, "timeout_ms", i64(k.cfg.bash_timeout_ms)))
 			timeout = clamp(timeout, 1000, 30 * 60 * 1000)
-			shell := "/bin/bash"
-			when ODIN_OS != .Linux && ODIN_OS != .Darwin do shell = "sh"
 			cj.bash = Bash_Params{
 				cwd        = k.cfg.cwd,
-				argv       = sandbox_wrap(k, []string{shell, "-c", cmd}),
+				argv       = sandbox_wrap(k, shell_argv(cmd)),
 				env        = k.child_env,
 				timeout_ms = timeout,
 				cancel     = &k.cancel,

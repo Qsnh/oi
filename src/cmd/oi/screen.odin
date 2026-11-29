@@ -21,7 +21,6 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:thread"
 import "core:time"
 import "core:unicode/utf8"
@@ -252,18 +251,6 @@ write_sgr :: proc(sb: ^strings.Builder, st: Style) {
 	strings.write_byte(sb, 'm')
 }
 
-tty_write :: proc(fd: posix.FD, s: string) {
-	b := transmute([]u8)s
-	for len(b) > 0 {
-		n := posix.write(fd, raw_data(b), c.size_t(len(b)))
-		if n < 0 {
-			if posix.errno() == .EINTR do continue
-			return
-		}
-		b = b[n:]
-	}
-}
-
 // Writes the cells that differ from the previous frame, one span per row.
 flush :: proc(ui: ^Ui) {
 	cur, prev := &ui.cur, &ui.prev
@@ -320,8 +307,8 @@ Entry :: struct {
 
 Ui :: struct {
 	k:          ^h.Kernel,
-	tty:        posix.FD,
-	saved:      posix.termios,
+	tty:        Tty,
+	saved:      Term_Saved,
 	keys:       Key_Reader,
 	ed:         Editor,
 	sid:        string,
@@ -373,8 +360,7 @@ Ui :: struct {
 	mode_seen:  h.Permission_Mode, // last mode written to config
 	// captured stdout and stderr
 	mu:         sync.Mutex,
-	out_r:      posix.FD,
-	saved_fds:  [2]posix.FD,
+	capture:    Out_Capture,
 	out_buf:    [dynamic]u8, // filled by the reader thread
 	out_part:   [dynamic]u8,
 	tick_arena: virtual.Arena,
@@ -657,8 +643,7 @@ out_reader :: proc(data: rawptr) {
 	ui := (^Ui)(data)
 	buf: [4096]u8
 	for {
-		n := posix.read(ui.out_r, &buf[0], len(buf))
-		if n < 0 && posix.errno() == .EINTR do continue
+		n := capture_read(&ui.capture, buf[:])
 		if n <= 0 do return
 		sync.mutex_lock(&ui.mu)
 		append(&ui.out_buf, ..buf[:n])
@@ -936,7 +921,7 @@ run_turn :: proc(ui: ^Ui, text: string) {
 suspend :: proc(ui: ^Ui) {
 	screen_leave(ui)
 	term_restore(ui.tty, &ui.saved)
-	posix.kill(posix.getpid(), .SIGTSTP)
+	term_suspend()
 	term_raw(ui.tty, &ui.saved)
 	screen_enter(ui)
 }
@@ -952,7 +937,7 @@ spinner :: proc(t: time.Tick) -> string {
 }
 
 home_path :: proc(p: string) -> string {
-	home := os.get_env("HOME", context.temp_allocator)
+	home := h.home_dir(context.temp_allocator)
 	if home != "" && strings.has_prefix(p, home) do return fmt.tprintf("~%s", p[len(home):])
 	return p
 }
@@ -1411,14 +1396,14 @@ screen_leave :: proc(ui: ^Ui) {
 
 // Runs the interactive session; ok is false when there is no terminal to use.
 tui_run :: proc(k: ^h.Kernel, cli: ^Cli, sid: string) -> (code: int, ok: bool) {
-	tty, err := os.open("/dev/tty", {.Read, .Write})
-	if err != nil do return 0, false
+	tty, tty_ok := tty_open()
+	if !tty_ok do return 0, false
 	ui := new(Ui)
 	ui.k = k
-	ui.tty = posix.FD(os.fd(tty))
+	ui.tty = tty
 	if !term_raw(ui.tty, &ui.saved) do return 0, false
 	g_ui = ui
-	g_tty_fd = ui.tty
+	g_tty = ui.tty
 	ui.keys.fd = ui.tty
 	ui.entries = make([dynamic]^Entry, heap())
 	ui.queue = make([dynamic]string, heap())
@@ -1430,13 +1415,7 @@ tui_run :: proc(k: ^h.Kernel, cli: ^Cli, sid: string) -> (code: int, ok: bool) {
 	ui.sid = strings.clone(sid, heap())
 
 	// stdout and stderr feed the conversation while the screen is up
-	fds: [2]posix.FD
-	if posix.pipe(&fds) == .OK {
-		ui.saved_fds = {posix.dup(1), posix.dup(2)}
-		posix.dup2(fds[1], 1)
-		posix.dup2(fds[1], 2)
-		posix.close(fds[1])
-		ui.out_r = fds[0]
+	if capture_start(&ui.capture) {
 		thread.create_and_start_with_data(ui, out_reader, self_cleanup = true)
 	}
 	ui.mode_seen = k.cfg.mode
@@ -1468,10 +1447,7 @@ tui_run :: proc(k: ^h.Kernel, cli: ^Cli, sid: string) -> (code: int, ok: bool) {
 	k.tick_hook = nil
 	screen_leave(ui)
 	term_restore(ui.tty, &ui.saved)
-	if ui.saved_fds != {} {
-		posix.dup2(ui.saved_fds[0], 1)
-		posix.dup2(ui.saved_fds[1], 2)
-	}
+	capture_stop(&ui.capture)
 	if ui.sid != "" do fmt.eprintfln("\x1b[2msession %s · resume with: oi -s %s\x1b[0m", ui.sid, h.short_id(ui.sid))
 	return 0, true
 }

@@ -151,7 +151,7 @@ rpc_handle :: proc(r: ^Rpc, line: string) {
 
 	switch method {
 	case "initialize":
-		reply(r, has_id, id, fmt.tprintf(`{{"protocolVersion":%d,"agentCapabilities":{{"loadSession":true,"promptCapabilities":{{"image":false,"audio":false,"embeddedContext":true}},"mcpCapabilities":{{"http":false,"sse":false}}}},"authMethods":[],"agentInfo":{{"name":"oi","version":"0.1.0"}}}}`, ACP_PROTOCOL_VERSION))
+		reply(r, has_id, id, fmt.tprintf(`{{"protocolVersion":%d,"agentCapabilities":{{"loadSession":true,"promptCapabilities":{{"image":false,"audio":false,"embeddedContext":true}},"mcpCapabilities":{{"http":false,"sse":false}}}},"authMethods":[],"agentInfo":{{"name":"oi","version":%q}}}}`, ACP_PROTOCOL_VERSION, VERSION))
 	case "session/new":
 		sid, err := session_create(&k.store, obj_str(params, "cwd", k.cfg.cwd))
 		if err != "" {

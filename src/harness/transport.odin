@@ -184,6 +184,7 @@ http_get :: proc(k: ^Kernel, url: string, timeout_s: int) -> (string, string) {
 	curl.easy_setopt(h, .NOSIGNAL, c.long(1))
 	curl.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 	curl.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+	curl.easy_setopt(h, .USERAGENT, strings.clone_to_cstring(fmt.tprintf("oi/%s", VERSION), context.temp_allocator))
 	rc := curl.easy_perform(h)
 	if rc != .E_OK do return "", fmt.tprintf("GET %s: %s", url, curl.easy_strerror(rc))
 	code: c.long
