@@ -83,8 +83,8 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     try messages(a, &msgs, req.messages, m, c);
     if (c.cache_markers) try cacheMarkers(a, &msgs, k.cfg.prompt_cache);
     try body.object.put(a, "messages", msgs);
-    if (c.cache_key and k.current_sid.len > 0) {
-        try body.object.put(a, "prompt_cache_key", .{ .string = util.firstLine(k.current_sid, 64) });
+    if (c.cache_key and req.cache_key.len > 0) {
+        try body.object.put(a, "prompt_cache_key", .{ .string = util.firstLine(req.cache_key, 64) });
         if (k.cfg.prompt_cache == .@"1h") try body.object.put(a, "prompt_cache_retention", .{ .string = "24h" });
     }
 
@@ -100,7 +100,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         }));
         try body.object.put(a, "tools", tools);
     }
-    const effort = m.effort(k.cfg.effort);
+    const effort = m.effort(req.effortOf(k));
     if (effort.len > 0) switch (c.reasoning) {
         .effort => try body.object.put(a, "reasoning_effort", .{ .string = effort }),
         .openrouter => try body.object.put(a, "reasoning", try json.object(a, .{ .effort = effort })),
@@ -113,8 +113,8 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     try w.header(a, "content-type", "application/json");
     try w.header(a, "accept", "text/event-stream");
     try w.header(a, "authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{cred.value}));
-    if (k.current_sid.len > 0 and contains(m.base_url, "openrouter.ai")) {
-        try w.header(a, "x-session-id", k.current_sid);
+    if (req.cache_key.len > 0 and contains(m.base_url, "openrouter.ai")) {
+        try w.header(a, "x-session-id", req.cache_key);
     }
     return w;
 }

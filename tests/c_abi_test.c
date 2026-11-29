@@ -3,11 +3,12 @@
 #include <string.h>
 #include "../include/oi.h"
 
-static int n_text, n_tool;
-static void on_event(void *user, int kind, const char *sid, const char *text, const char *tool, int is_error) {
-    (void)user; (void)sid; (void)is_error;
-    if (kind == OI_TEXT) n_text++;
-    if (kind == OI_TOOL_CALL) { n_tool++; printf("  tool_call %s\n", tool); }
+static int n_text, n_tool, n_child;
+static void on_event(void *user, const struct oi_update *u) {
+    (void)user;
+    if (u->depth > 0) { n_child++; return; }
+    if (u->kind == OI_TEXT) n_text++;
+    if (u->kind == OI_TOOL_CALL) { n_tool++; printf("  tool_call %s\n", u->tool_name); }
 }
 
 int main(int argc, char **argv) {

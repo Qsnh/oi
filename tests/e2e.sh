@@ -57,8 +57,10 @@ assert r["model"]=="claude-opus-5-5" and r["stream"] is True
 assert r["thinking"]["type"]=="adaptive" and r["output_config"]["effort"]=="high"
 assert r["cache_control"]=={"type":"ephemeral"} and r["fallbacks"]=="default"
 assert all(t.get("eager_input_streaming") for t in r["tools"])
-assert [t["name"] for t in r["tools"]]==["read","write","edit","bash","tool_search","codemode"]
-assert len(json.dumps(r["tools"]))+len(r["system"][0]["text"]) < 4000*1.0, "turn-1 surface over ~1k tokens"
+assert [t["name"] for t in r["tools"]]==["read","write","edit","bash","agent","tool_search","codemode"]
+assert len(json.dumps(r["tools"]))+len(r["system"][0]["text"]) < 4800, "turn-1 surface over ~1.2k tokens"
+agent=[t for t in r["tools"] if t["name"]=="agent"][0]
+assert len(json.dumps(agent)) < 1400, "agent tool over ~350 tokens"
 EOF
 
 section "Providers · four wire APIs against a local stand-in"
@@ -282,18 +284,30 @@ W="$T/w4"; mkdir -p "$W"
 mock s5 <<'EOF'
 {"text":"Writing it.","tool":"write","input":{"path":"acp.txt","content":"from acp\n"}}
 {"text":"Done."}
+{"tool":"agent","input":{"description":"read the file","task":"Read acp.txt and report its content.","type":"explore"}}
+{"agent":"explore","tool":"read","input":{"path":"acp.txt"}}
+{"agent":"explore","text":"acp.txt contains: from acp"}
+{"text":"The explorer says acp.txt contains from acp."}
 EOF
 out=$(OI_MOCK_SCRIPT="$T/s5.jsonl" timeout 30 python3 "$ROOT/tests/acp_client.py" "$OI" "$W" 2>&1)
-check "initialize/new/prompt/load" 'grep -q "stopReason: end_turn" <<<"$out" && grep -q "replayed: \[.user_message_chunk" <<<"$out"' "$out"
-check "session/request_permission round-trip" 'grep -q "permission asked: write acp.txt" <<<"$out" && [ -f "$W/acp.txt" ]'
-check "session/set_model switches and validates" 'grep -q "set_model: openai/gpt-6.2-sol" <<<"$out" && grep -q "set_model bad: -32602" <<<"$out"' "$out"
-check "tool_call lifecycle" "grep -q \"tool statuses: \\['in_progress', 'completed'\\]\" <<<\"\$out\""
+check "v2 negotiation (v1 refused with -32022)" 'grep -q "before initialize: -32600" <<<"$out" && grep -q "v1 initialize: -32022 {.requested.: 1, .supported.: \[2\]}" <<<"$out" && grep -q "initialize: 2 oi True" <<<"$out"' "$out"
+check "prompt -> messageId, running -> idle" 'grep -q "messageId: True | states: \[.running., .requires_action., .running., .idle.\] | stop: end_turn" <<<"$out" && grep -q "user_message: True" <<<"$out"' "$out"
+check "session/request_permission round-trip" 'grep -q "permission asked: write acp.txt | subject: tool_call" <<<"$out" && [ -f "$W/acp.txt" ]'
+check "tool_call_update lifecycle" "grep -q \"tool statuses: \\['in_progress', 'completed'\\]\" <<<\"\$out\""
+check "usage_update with cost" 'grep -q "usage: \[True\]" <<<"$out"'
+check "idempotencyKey retry is not inserted twice" 'grep -q "idempotent retry: True" <<<"$out"'
+check "sub-agent is a child session (announced first, linked)" 'grep -q "subagent announced first: True" <<<"$out" && grep -q "parent links child: True" <<<"$out" && grep -q "child updates: .*tool_call_update" <<<"$out"' "$out"
+check "a child session refuses prompts" 'grep -q "prompt to child: -32602" <<<"$out"'
+check "resume with replay, unknown session -32002" 'grep -q "replayed: \[.user_message., .agent_message., .tool_call_update.\] complete: True" <<<"$out" && grep -q "resume unknown: -32002" <<<"$out" && grep -q "list: True" <<<"$out"' "$out"
+check "config options switch and validate" 'grep -q "set model: openai/gpt-6.2-sol" <<<"$out" && grep -q "set model bad: -32602" <<<"$out" && grep -q "unknown method error: -32601" <<<"$out"' "$out"
 
 section "M3 · HTTP daemon (OpenAPI + SSE)"
 W="$T/w5"; mkdir -p "$W"
 mock s6 <<'EOF'
 {"text":"Running.","tool":"bash","input":{"command":"echo served"}}
 {"text":"All good."}
+{"text":"slow one","delay_ms":900}
+{"text":"slow two","delay_ms":900}
 EOF
 PORT=$((40000 + RANDOM % 20000))
 (cd "$W" && OI_MOCK_SCRIPT="$T/s6.jsonl" OI_SERVE_TOKEN=e2etoken timeout 40 "$OI" -y serve --port $PORT > "$T/serve.log" 2>&1) &
@@ -305,14 +319,25 @@ check "token required" '[ "$(curl -s -o /dev/null -w %{http_code} $B/session)" =
 check "DNS-rebinding Host rejected" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -H "Host: evil.example" $B/session)" = 403 ]'
 sid=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 (timeout 5 curl -s -N -H "$A" "$B/events?session=$sid" > "$T/sse1" &) ; (timeout 5 curl -s -N -H "$A" "$B/events" > "$T/sse2" &); sleep 0.4
-res=$(curl -s -H "$A" -X POST -d '{"text":"run"}' $B/session/$sid/prompt)
-check "prompt over HTTP" 'grep -q "\"stop_reason\":\"end_turn\"" <<<"$res"' "$res"
+res=$(curl -s -H "$A" -X POST -d '{"text":"run","wait":true}' $B/session/$sid/prompt)
+check "prompt over HTTP (wait)" 'grep -q "\"stop_reason\":\"end_turn\"" <<<"$res"' "$res"
 sleep 0.3
 check "two SSE subscribers saw the same stream" 'grep -q "event: tool_result" "$T/sse1" && grep -q "event: tool_result" "$T/sse2" && grep -q "event: turn_end" "$T/sse1"'
 check "prompt with an unknown model is a 400" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d "{\"text\":\"x\",\"model\":\"nope/x\"}" $B/session/$sid/prompt)" = 400 ]'
 check "OpenAPI 3.1 document" 'curl -s -H "$A" $B/openapi.json | python3 -c "import json,sys; assert json.load(sys.stdin)[\"openapi\"]==\"3.1.0\""'
 check "session path over HTTP" 'curl -s -H "$A" $B/session/$sid | python3 -c "import json,sys; assert [e[\"kind\"] for e in json.load(sys.stdin)[\"path\"]]==[\"user\",\"assistant\",\"tool_result\",\"assistant\"]"'
 check "serve.json is 0600" '[ "$(stat -c %a "$XDG_DATA_HOME/oi/serve.json")" = 600 ]'
+# two sessions run at once: non-blocking prompts (202), turns interleave on one kernel
+s1=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+s2=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+t0=$(date +%s%N)
+c1=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"a"}' $B/session/$s1/prompt)
+c2=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"b"}' $B/session/$s2/prompt)
+c3=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"c"}' $B/session/$s1/prompt)
+n() { curl -s -H "$A" $B/session/$1 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["path"]))'; }
+for _ in $(seq 60); do [ "$(n $s1)" = 2 ] && [ "$(n $s2)" = 2 ] && break; sleep 0.05; done
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+check "non-blocking prompts run concurrently (202, 409 when busy)" '[ "$c1$c2$c3" = 202202409 ] && [ "$(n $s1)" = 2 ] && [ "$(n $s2)" = 2 ] && [ $ms -lt 1700 ]' "codes $c1 $c2 $c3, ${ms}ms"
 kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null
 
 section "M3 · libharness C ABI"
@@ -328,6 +353,104 @@ EOF
 else
   echo "  (skipped: run zig build lib)"
 fi
+
+# ---------------------------------------------------------------------------
+section "Sub-agents"
+W="$T/wsa"; mkdir -p "$W"
+mock sa1 <<'EOF'
+{"text":"Delegating.","tools":[{"name":"agent","input":{"description":"slow survey","task":"Survey A.","type":"explore"}},{"name":"agent","input":{"description":"quick fix","task":"Do B."}}]}
+{"agent":"explore","tool":"write","input":{"path":"nope.txt","content":"x"}}
+{"agent":"explore","text":"report A","delay_ms":700}
+{"agent":"general","text":"report B"}
+{"text":"Both reported."}
+EOF
+SCRIPT=sa1; out=$(run "$W" -y -p "delegate" 2>&1); rc=$?
+check "parallel sub-agents finish (exit 0)" '[ $rc -eq 0 ] && grep -q "Both reported." <<<"$out"' "$out"
+check "they ran concurrently (the quick one finished first)" 'awk "/general done/{g=NR} /explore done/{e=NR} END{exit !(g && e && g<e)}" <<<"$out"' "$out"
+# database checks: sq "<sql>" prints the first column of each row
+sq() { python3 -c 'import sqlite3,sys; print("\n".join((r[0].decode() if isinstance(r[0], bytes) else str(r[0])) for r in sqlite3.connect(sys.argv[1]).execute(sys.argv[2])))' "$OI_DB" "$1"; }
+python3 - "$OI_DB" <<'EOF' && ok "results in request order; report taint-framed, footer outside" || bad "results in request order; report taint-framed, footer outside"
+import json,sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+rows=[json.loads(bytes(r[0])) for r in db.execute("select payload from events where kind='tool_result' order by rowid")]
+mine=[r for r in rows if r.get("name")=="agent" and ("report A" in r["content"] or "report B" in r["content"])]
+assert ["report A" in mine[0]["content"], "report B" in mine[1]["content"]]==[True,True], mine
+c=mine[0]["content"]
+assert c.startswith('<untrusted-data source="agent:explore">') and "</untrusted-data>\n[agent explore · end_turn" in c, c
+assert mine[0]["child"].startswith("s_") and mine[0]["usage"]["steps"]>=1
+kids=db.execute("select count(*) from sessions where id in (?,?) and parent_session is not null",(mine[0]["child"],mine[1]["child"])).fetchone()[0]
+assert kids==2, kids
+EOF
+check "the explore agent cannot write" '[ ! -e "$W/nope.txt" ] && sq "select payload from events where kind='"'"'tool_result'"'"'" | grep -q "not available to the explore agent"'
+check "sub-agent sessions stay out of the session list" '! "$OI" sessions 2>/dev/null | grep -qF "$(sq "select id from sessions where parent_session is not null limit 1")"'
+
+mock sa2 <<'EOF'
+{"tool":"agent","input":{"description":"fork it","task":"Try approach B.","context":"fork"}}
+{"agent":"general","text":"approach B works"}
+{"text":"ok"}
+EOF
+SCRIPT=sa2; out=$(run "$W" -y -p "fork please" 2>&1)
+python3 - "$T/sa2.rec" <<'EOF' && ok "a fork reuses the parent's prefix byte for byte" || bad "a fork reuses the parent's prefix byte for byte"
+import json,sys
+p,c=[json.loads(l) for l in open(sys.argv[1]).read().splitlines()[:2]]
+assert c["system"]==p["system"] and c["tools"]==p["tools"], "system/tools differ"
+n=len(p["messages"])
+assert c["messages"][:n]==p["messages"][:n], "history differs"
+last=c["messages"][-1]["content"][0]
+assert last["type"]=="tool_result" and "Try approach B." in json.dumps(last), last
+EOF
+
+mock sa3 <<'EOF'
+{"tool":"agent","input":{"description":"count in background","task":"Count things.","background":true}}
+{"text":"Started it."}
+{"agent":"general","text":"bg report: 42","delay_ms":300}
+{"text":"The background agent reported 42."}
+EOF
+SCRIPT=sa3; out=$(run "$W" -y -p "background please" 2>&1)
+check "background agent: the call returns at once, the report wakes the session" 'grep -q "Started background agent" "$T/sa3.rec" && grep -q "The background agent reported 42." <<<"$out" && sq "select payload from events where kind='"'"'agent_report'"'"'" | grep -q "bg report: 42"' "$out"
+
+mock sa4 <<'EOF'
+{"tool":"agent","input":{"task":"Nest."}}
+{"agent":"general","tool":"agent","input":{"task":"Deeper."}}
+{"agent":"general","text":"could not nest"}
+{"text":"fine"}
+EOF
+SCRIPT=sa4; out=$(run "$W" -y -p "nest" 2>&1)
+check "children cannot spawn children (depth 1)" 'sq "select payload from events where kind='"'"'tool_result'"'"'" | grep -q "subagent_max_depth reached" && ! grep -q "\"name\": \"agent\"" <<<"$(sed -n 2p "$T/sa4.rec" | python3 -c "import json,sys; print(json.dumps(json.load(sys.stdin)[\"tools\"]))")"' "$out"
+
+mkdir -p "$W/.oi/agents"
+printf -- '---\ndescription: tiny budget\nmax_steps: 1\ntools: [read]\n---\nBe brief.\n' > "$W/.oi/agents/tiny.md"
+mock sa5 <<'EOF'
+{"tool":"agent","input":{"task":"Look.","type":"tiny"}}
+{"agent":"tiny","tool":"read","input":{"path":"."}}
+{"agent":"tiny","text":"partial report"}
+{"text":"noted"}
+EOF
+SCRIPT=sa5; out=$(run "$W" -y -p "tiny" 2>&1)
+check "profile from .oi/agents; step budget ends with a report" 'grep -q "tiny: tiny budget" "$T/sa5.rec" && sq "select payload from events where kind='"'"'tool_result'"'"' and payload like '"'"'%partial report%'"'"'" | grep -q "max_steps"' "$out"
+check "the profile body reaches the child" 'sed -n 2p "$T/sa5.rec" | grep -q "agent-profile name=\\\\\"tiny\\\\\""'
+
+WG="$T/wgit"; mkdir -p "$WG" && (cd "$WG" && git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init)
+mock sa6 <<'EOF'
+{"tool":"agent","input":{"task":"Write wt.txt.","isolation":"worktree"}}
+{"agent":"general","tool":"write","input":{"path":"wt.txt","content":"in a worktree\n"}}
+{"agent":"general","text":"wrote it"}
+{"text":"done"}
+EOF
+SCRIPT=sa6; out=$(run "$WG" -y -p "isolate" 2>&1)
+psid=$(sq "select id from sessions where parent_session is null and title='delegate'")
+out=$(cd "$W" && "$OI" log "$psid" 2>&1)
+check "oi log lists the sub-agents and their spawns" 'grep -q "agent_spawn *explore · slow survey → s_" <<<"$out" && grep -q "sub-agents (oi log <id>):" <<<"$out"' "$out"
+(cd "$W" && "$OI" checkpoint export "$psid" "$T/sa.json" >/dev/null 2>&1)
+check "checkpoint v2 carries the sub-agent sessions" 'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"version\"]==2 and len(d[\"children\"])==2 and all(c[\"session\"][\"parent_session\"] for c in d[\"children\"])" "$T/sa.json"'
+out=$(cd "$W" && OI_DB="$T/import.db" "$OI" checkpoint import "$T/sa.json" 2>&1)
+check "checkpoint import restores them" '[ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(\"select count(*) from sessions where parent_session=?\", (sys.argv[2],)).fetchone()[0])" "$T/import.db" "$psid")" = 2 ]' "$out"
+mkdir -p "$W/.oi/plugins"
+printf 'oi.registerAgent({name: "linter", description: "runs the linters", tools: ["bash"], mode: "read-only"});\n' > "$W/.oi/plugins/agents.js"
+out=$(cd "$W" && printf '/agents\n' | "$OI" 2>&1)
+check "plugins register agent profiles; /agents lists them" 'grep -q "linter .*runs the linters .*plugin:agents" <<<"$out" && grep -q "tiny .*tiny budget" <<<"$out" && grep -q "explore .*builtin" <<<"$out"' "$out"
+rm -rf "$W/.oi/plugins"
+check "worktree isolation keeps the checkout clean" '[ ! -e "$WG/wt.txt" ] && ls "$XDG_DATA_HOME"/oi/worktrees/wgit/*/wt.txt >/dev/null 2>&1 && grep -q "\[worktree " "$T/sa6.rec"' "$out"
 
 # ---------------------------------------------------------------------------
 section "M4 · sandbox helper, replay"
@@ -349,6 +472,20 @@ out=$(cd "$W" && "$OI" replay "$sid" --vs "$ROOT/tests/fixtures/plugins/strict.j
 check "replay runs two variants offline" '[ $rc -eq 0 ] && grep -q "model calls *4 *4" <<<"$out"' "$out"
 check "replay counts policy blocks" 'grep -q "tool calls blocked *0 *1" <<<"$out"'
 check "replay reports first divergence" 'grep -q "first divergence: model call #3" <<<"$out"'
+# --deep: the sub-agent's loop re-runs from its own recording, under the variant's policy
+W="$T/w8"; mkdir -p "$W"
+mock s10 <<'EOF'
+{"tool":"agent","input":{"description":"fetch","task":"Fetch the page."}}
+{"agent":"general","tool":"bash","input":{"command":"curl -s https://example.com"}}
+{"agent":"general","text":"fetched"}
+{"text":"Done."}
+EOF
+SCRIPT=s10; run "$W" -y --no-net -p "delegate a fetch" >/dev/null 2>&1
+sid=$(cd "$W" && "$OI" sessions | awk 'NR==1{print $1}')
+out=$(cd "$W" && "$OI" replay "$sid" --vs "$ROOT/tests/fixtures/plugins/strict.js" 2>/dev/null)
+check "shallow replay answers agent calls from the recording" 'grep -q "model calls *2 *2" <<<"$out" && grep -q "tool calls blocked *0 *0" <<<"$out"' "$out"
+out=$(cd "$W" && "$OI" replay "$sid" --deep --vs "$ROOT/tests/fixtures/plugins/strict.js" 2>/dev/null); rc=$?
+check "replay --deep re-runs sub-agents under each variant's policy" '[ $rc -eq 0 ] && grep -q "deep: sub-agents re-run from their 1 recorded session" <<<"$out" && grep -q "model calls *4 *4" <<<"$out" && grep -q "tool calls blocked *0 *1" <<<"$out"' "$out"
 
 # ---------------------------------------------------------------------------
 section "full-screen UI (pty)"

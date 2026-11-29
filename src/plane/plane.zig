@@ -262,6 +262,7 @@ pub const Plane = struct {
         sweep(ToolEntry, &p.tools, h);
         sweep(HookEntry, &p.hooks, h);
         sweep(PromptEntry, &p.prompts, h);
+        p.k.agents.removeOwned(p.k, h);
         p.last_leak = p.runtime.unload(h);
         for (p.infos.items, 0..) |i, idx| if (i.handle == h) {
             const removed = p.infos.orderedRemove(idx);
@@ -284,6 +285,7 @@ pub const Plane = struct {
         const k = p.k;
         const before = p.infos.items.len;
         while (p.infos.items.len > 0) p.unload(p.infos.items[p.infos.items.len - 1].handle);
+        k.agents.loadProfiles(k);
         const errs = p.loadAll();
         var buf: [64]u8 = undefined;
         const failed = if (errs > 0) std.fmt.bufPrint(&buf, ", {d} failed", .{errs}) catch "" else "";
@@ -352,6 +354,12 @@ pub const Plane = struct {
             }
         }
         try p.prompts.append(p.k.gpa, .{ .owner = h, .id = try pa.dupe(u8, id), .text = try pa.dupe(u8, text) });
+    }
+
+    /// `oi.registerAgent(spec)`: a sub-agent profile owned by the plugin.
+    pub fn registerAgent(p: *Plane, h: Handle, spec: json.Value) ?[]const u8 {
+        const owner = p.info(h) orelse return "plugin is not loaded";
+        return p.k.agents.addPluginProfile(p.k, h, owner.name, spec);
     }
 
     fn hasHooks(p: *const Plane, kind: HookKind) bool {
@@ -501,7 +509,7 @@ fn extStart(ptr: *anyopaque, dc: dispatch.Ctx, tool: dispatch.Resolved, input: j
             if (std.mem.eql(u8, tool.name, "tool_search")) return Search.start(p, dc, input, cont);
             k.complete(cont, .failure("unknown meta tool"));
         },
-        .core, .unknown => k.complete(cont, .failure("not an extension tool")),
+        .core, .agent, .unknown => k.complete(cont, .failure("not an extension tool")),
     }
 }
 
@@ -542,63 +550,52 @@ fn extBeforeTool(ptr: *anyopaque, dc: dispatch.Ctx, name: []const u8, input: jso
         return true;
     };
     const a = ch.arena.allocator();
+    const s = dc.scope;
     ch.payload = json.object(a, .{
         .name = name,
         .input = json.clone(a, input) catch json.emptyObject(),
         .origin = dc.origin.name(),
+        .session_id = s.sid,
+        // sub-agent calls: the profile and depth, so policies can differ
+        .agent = s.agent,
+        .depth = @as(i64, s.depth),
+        .parent_session_id = if (s.parent) |par| par.sid else "",
     }) catch json.emptyObject();
     ch.step();
     return true;
 }
 
-/// before_model: synchronous from the loop's point of view (the loop is not
-/// inside JS here, so pumping is safe).
-fn extTransformMessages(ptr: *anyopaque, a: Allocator, sid: []const u8, msgs: json.Value) json.Value {
+/// before_model: runs the hook chain asynchronously. Returns false when no
+/// hook is registered; otherwise `cont` later receives "" (no change), the
+/// chain's payload with the replaced `messages`, or the failure.
+fn extTransformMessages(ptr: *anyopaque, sid: []const u8, msgs: json.Value, cont: Cont) bool {
     const p = self(ptr);
     const k = p.k;
-    if (!p.hasHooks(.before_model)) return msgs;
-    const Sync = struct {
-        done: bool = false,
-        ok: bool = false,
+    if (!p.hasHooks(.before_model)) return false;
+    const Relay = struct {
+        cont: Cont,
         touched: bool = false,
-        text: []const u8 = "",
-        a: Allocator,
 
-        fn got(s: *@This(), _: *Kernel, r: Result) void {
-            s.ok = r.ok;
-            s.text = s.a.dupe(u8, r.text) catch "";
-            s.done = true;
+        fn got(rl: *@This(), kk: *Kernel, r: Result) void {
+            const c = rl.cont;
+            const touched = rl.touched;
+            kk.gpa.destroy(rl);
+            // untouched: keep the caller's messages byte for byte
+            if (r.ok and !touched) return c.run(kk, .success(""));
+            c.run(kk, r);
         }
     };
-    // heap-allocated: if the chain stalls it may still settle after we return
-    const sync = k.gpa.create(Sync) catch return msgs;
-    sync.* = .{ .a = k.gpa };
-    const ch = Chain.create(p, .before_model, .init(sync, Sync.got)) catch {
-        k.gpa.destroy(sync);
-        return msgs;
+    const rl = k.gpa.create(Relay) catch return false;
+    rl.* = .{ .cont = cont };
+    const ch = Chain.create(p, .before_model, .init(rl, Relay.got)) catch {
+        k.gpa.destroy(rl);
+        return false;
     };
-    ch.payload = json.object(ch.arena.allocator(), .{ .session_id = sid, .messages = msgs }) catch json.emptyObject();
-    ch.touched_out = &sync.touched;
+    const a = ch.arena.allocator();
+    ch.payload = json.object(a, .{ .session_id = sid, .messages = json.clone(a, msgs) catch msgs }) catch json.emptyObject();
+    ch.touched_out = &rl.touched;
     ch.step();
-    if (!k.pumpUntil(&sync.done)) {
-        // leaked on purpose: a late settlement still writes into it
-        k.notice(sid, "before_model hooks stalled; using the unmodified context", .{});
-        return msgs;
-    }
-    defer {
-        k.gpa.free(sync.text);
-        k.gpa.destroy(sync);
-    }
-    if (!sync.ok) {
-        k.notice(sid, "before_model hook failed ({s}); using the unmodified context", .{util.firstLine(sync.text, 200)});
-        return msgs;
-    }
-    if (!sync.touched) return msgs;
-    const v = json.parseOrNull(a, sync.text) orelse return msgs;
-    if (json.get(v, "messages")) |m| {
-        if (m == .array and m.array.items.len > 0) return m;
-    }
-    return msgs;
+    return true;
 }
 
 fn extExtraPrompt(ptr: *anyopaque, w: *Io.Writer) Io.Writer.Error!void {
@@ -721,7 +718,7 @@ const Search = struct {
         const st = k.gpa.create(Search) catch return k.complete(cont, .failure("out of memory"));
         st.* = .{ .p = p, .arena = .init(k.gpa), .sid = "", .query = "", .limit = 8, .cont = cont };
         const a = st.arena.allocator();
-        st.sid = a.dupe(u8, dc.sid) catch "";
+        st.sid = a.dupe(u8, dc.scope.sid) catch "";
         st.query = std.ascii.allocLowerString(a, json.str(input, "query")) catch "";
         st.limit = @intCast(std.math.clamp(json.intOr(input, "limit", 8), 1, 25));
         p.mcp.ensureCatalogs(k, .init(st, run));
@@ -992,7 +989,7 @@ test "hooks: before_tool denies, before_model transforms" {
 
     const Got = struct {
         done: bool = false,
-        text: [256]u8 = undefined,
+        text: [4096]u8 = undefined,
         len: usize = 0,
         fn f(g: *@This(), _: *Kernel, r: Result) void {
             g.len = @min(r.text.len, g.text.len);
@@ -1005,13 +1002,16 @@ test "hooks: before_tool denies, before_model transforms" {
     const a = arena.allocator();
     var got: Got = .{};
     const input = try json.parse(a, "{\"command\":\"rm -rf /\"}");
-    try testing.expect(k.ext.?.vtable.before_tool(k.ext.?.ptr, .{}, "bash", input, .init(&got, Got.f)));
+    try testing.expect(k.ext.?.vtable.before_tool(k.ext.?.ptr, .{ .scope = k.base }, "bash", input, .init(&got, Got.f)));
     try testing.expect(k.pumpUntil(&got.done));
     const v = try json.parse(a, got.text[0..got.len]);
     try testing.expectEqualStrings("no", json.str(v, "deny"));
 
     const msgs = try json.parse(a, "[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"b\"}]");
-    const out = k.ext.?.vtable.transform_messages(k.ext.?.ptr, a, "", msgs);
+    got = .{};
+    try testing.expect(k.ext.?.vtable.transform_messages(k.ext.?.ptr, "", msgs, .init(&got, Got.f)));
+    try testing.expect(k.pumpUntil(&got.done));
+    const out = json.get(try json.parse(a, got.text[0..got.len]), "messages").?;
     try testing.expectEqual(@as(usize, 1), json.items(out).len);
     try testing.expectEqualStrings("b", json.str(json.items(out)[0], "content"));
 }
@@ -1034,7 +1034,7 @@ test "a throwing hook fails closed" {
         }
     };
     var got: Got = .{};
-    try testing.expect(k.ext.?.vtable.before_tool(k.ext.?.ptr, .{}, "read", json.emptyObject(), .init(&got, Got.f)));
+    try testing.expect(k.ext.?.vtable.before_tool(k.ext.?.ptr, .{ .scope = k.base }, "read", json.emptyObject(), .init(&got, Got.f)));
     try testing.expect(k.pumpUntil(&got.done));
     try testing.expect(!got.ok);
 }
@@ -1069,7 +1069,7 @@ test "codemode runs tools through dispatch" {
     const a = arena.allocator();
     var got: TestGot = .{};
     const input = try json.parse(a, "{\"code\":\"const t = await tools.read({path: 'notes.txt'}); console.log('hi'); return t.split('\\\\n').length\"}");
-    dispatch.start(k, .{}, "codemode", input, .init(&got, TestGot.f));
+    dispatch.start(k, .{ .scope = k.base }, "codemode", input, .init(&got, TestGot.f));
     try testing.expect(k.pumpUntil(&got.done));
     const content = json.str(try json.parse(a, got.text()), "content");
     try testing.expect(std.mem.find(u8, content, "hi\n\n→ 3") != null);
@@ -1094,7 +1094,7 @@ test "codemode deadlines: CPU loop interrupted, wall clock enforced" {
     };
     for (cases) |c| {
         var got: TestGot = .{};
-        dispatch.start(k, .{}, "codemode", try json.parse(a, c.code), .init(&got, TestGot.f));
+        dispatch.start(k, .{ .scope = k.base }, "codemode", try json.parse(a, c.code), .init(&got, TestGot.f));
         try testing.expect(k.pumpUntil(&got.done));
         try testing.expect(std.mem.find(u8, got.text(), c.want) != null);
         try testing.expectEqual(@as(usize, 0), of(k).?.last_leak);
@@ -1131,7 +1131,7 @@ test "unloading a plugin mid-call fails the call instead of hanging" {
     const p = of(k).?;
     try testing.expect(p.loadSource("stuck", "<test>", "globalThis.keep = []; oi.registerTool({name: \"wait\"}, () => new Promise((r) => keep.push(r)))") == null);
     var got: TestGot = .{};
-    dispatch.start(k, .{}, "wait", json.emptyObject(), .init(&got, TestGot.f));
+    dispatch.start(k, .{ .scope = k.base }, "wait", json.emptyObject(), .init(&got, TestGot.f));
     // let the call reach the plugin, then pull the plugin out from under it
     k.pumpOnce();
     try testing.expect(!got.done);
@@ -1159,6 +1159,8 @@ test "tool_search activates deferred tools on the path; tool order is stable" {
     defer arena.deinit();
     const a = arena.allocator();
     const sid = try k.newSession(a);
+    const scope = try @import("../Scope.zig").create(k, .{ .sid = sid });
+    defer scope.release();
 
     var tools0 = json.emptyArray(a);
     k.ext.?.vtable.extra_tools(k.ext.?.ptr, a, try k.store.headPath(a, sid), &tools0);
@@ -1167,7 +1169,7 @@ test "tool_search activates deferred tools on the path; tool order is stable" {
     try testing.expectEqualStrings("tool_search,codemode,alpha,zeta,", names.items);
 
     var got: TestGot = .{};
-    dispatch.start(k, .{ .sid = sid }, "tool_search", try json.parse(a, "{\"query\":\"count words\"}"), .init(&got, TestGot.f));
+    dispatch.start(k, .{ .scope = scope }, "tool_search", try json.parse(a, "{\"query\":\"count words\"}"), .init(&got, TestGot.f));
     try testing.expect(k.pumpUntil(&got.done));
     try testing.expect(std.mem.find(u8, got.text(), "word_count") != null);
 
@@ -1178,7 +1180,7 @@ test "tool_search activates deferred tools on the path; tool order is stable" {
     try testing.expect(json.boolean(last, "_deferred"));
 
     got = .{};
-    dispatch.start(k, .{ .sid = sid }, "word_count", try json.parse(a, "{\"text\":\"a b c\"}"), .init(&got, TestGot.f));
+    dispatch.start(k, .{ .scope = scope }, "word_count", try json.parse(a, "{\"text\":\"a b c\"}"), .init(&got, TestGot.f));
     try testing.expect(k.pumpUntil(&got.done));
     try testing.expect(std.mem.find(u8, got.text(), "3 words") != null);
 }

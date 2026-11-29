@@ -8,7 +8,9 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("json.zig");
 const util = @import("util.zig");
+const config = @import("config.zig");
 const Kernel = @import("Kernel.zig");
+const Scope = @import("Scope.zig");
 const sandbox = @import("sandbox.zig");
 
 pub const Decision = enum { allow, deny, ask };
@@ -38,46 +40,56 @@ pub const ToolClass = enum {
 /// Paths that are never readable by tools, even in auto mode.
 const sensitive_dirs = [_][]const u8{ ".ssh", ".aws", ".gnupg", ".config/gh", ".docker", ".kube", ".password-store", ".local/share/keyrings" };
 
-pub fn check(k: *Kernel, a: Allocator, class: ToolClass, name: []const u8, input: json.Value) Allocator.Error!Verdict {
+/// Decides a call made in scope `s`: the scope's effective permission mode
+/// (the strictest of the live config and every ceiling up its agent
+/// chain), its write roots and the sandbox policy.
+pub fn check(k: *Kernel, a: Allocator, s: *const Scope, class: ToolClass, name: []const u8, input: json.Value) Allocator.Error!Verdict {
     const cfg = &k.cfg;
+    const mode = s.mode();
+    const read_only_reason = if (s.isRoot()) "the session is read-only" else "this agent is read-only";
     switch (class) {
         .meta, .plugin => return .{ .decision = .allow },
         .read => {
-            const abs = try canonicalPath(a, k.io, k.env, cfg.cwd, json.str(input, "path"));
+            const abs = try canonicalPath(a, k.io, k.env, s.cwd, json.str(input, "path"));
             if (isSensitive(a, k.env, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "reading {s} is blocked by policy (credential store)", .{abs}) };
             return .{ .decision = .allow };
         },
         .write => {
-            const abs = try canonicalPath(a, k.io, k.env, cfg.cwd, json.str(input, "path"));
-            if (cfg.mode == .read_only) return .{ .decision = .deny, .reason = "the session is read-only" };
-            if (!try inRoots(k, a, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "{s} is outside the workspace write roots", .{abs}) };
+            const abs = try canonicalPath(a, k.io, k.env, s.cwd, json.str(input, "path"));
+            if (mode == .read_only) return .{ .decision = .deny, .reason = read_only_reason };
+            if (!try inRoots(a, s, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "{s} is outside the workspace write roots", .{abs}) };
             if (isSensitive(a, k.env, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "writing {s} is blocked by policy", .{abs}) };
-            return .{ .decision = byMode(k, name), .summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, relToCwd(cfg.cwd, abs) }) };
+            return .{ .decision = byMode(k, mode, name), .summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, relToCwd(s.cwd, abs) }) };
         },
         .shell => {
-            if (cfg.mode == .read_only) return .{ .decision = .deny, .reason = "the session is read-only" };
             if (cfg.sandbox == .require and (!sandbox.available() or k.self_exe.len == 0)) {
                 return .{ .decision = .deny, .reason = "sandbox=require but no OS sandbox (or sandbox helper) is available" };
             }
-            return .{ .decision = byMode(k, name), .summary = try std.fmt.allocPrint(a, "bash: {s}", .{util.firstLine(json.str(input, "command"), 160)}) };
+            const summary = try std.fmt.allocPrint(a, "bash: {s}", .{util.firstLine(json.str(input, "command"), 160)});
+            if (mode == .read_only) {
+                // The OS sandbox makes a shell with no write roots read-only
+                // whatever the command does: no approval needed.
+                if (try s.readOnlyShell(a)) return .{ .decision = .allow, .summary = summary };
+                return .{ .decision = .deny, .reason = read_only_reason };
+            }
+            return .{ .decision = byMode(k, mode, name), .summary = summary };
         },
         .remote => {
-            if (cfg.mode == .read_only) return .{ .decision = .deny, .reason = "the session is read-only" };
+            if (mode == .read_only) return .{ .decision = .deny, .reason = read_only_reason };
             const args = try json.stringify(a, input);
-            return .{ .decision = byMode(k, name), .summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, util.firstLine(args, 160) }) };
+            return .{ .decision = byMode(k, mode, name), .summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, util.firstLine(args, 160) }) };
         },
     }
 }
 
-fn byMode(k: *Kernel, name: []const u8) Decision {
-    if (k.cfg.mode == .auto or k.always_allow.contains(name)) return .allow;
+fn byMode(k: *Kernel, mode: config.PermissionMode, name: []const u8) Decision {
+    if (mode == .auto or k.always_allow.contains(name)) return .allow;
     return .ask;
 }
 
-pub fn inRoots(k: *Kernel, a: Allocator, abs: []const u8) Allocator.Error!bool {
-    if (hasPathPrefix(abs, try canonicalPath(a, k.io, k.env, k.cfg.cwd, k.cfg.cwd))) return true;
-    for (k.cfg.write_roots.items) |r| {
-        if (hasPathPrefix(abs, try canonicalPath(a, k.io, k.env, k.cfg.cwd, r))) return true;
+pub fn inRoots(a: Allocator, s: *const Scope, abs: []const u8) Allocator.Error!bool {
+    for (try s.writeRoots(a)) |r| {
+        if (hasPathPrefix(abs, r)) return true;
     }
     return false;
 }
@@ -159,13 +171,24 @@ pub fn taintWrap(a: Allocator, source: []const u8, content: []const u8) Allocato
 }
 
 /// The content of a taint frame (or `s` unchanged when it is not framed).
+/// Text after the frame (a sub-agent report's footer) is dropped; use
+/// `stripTaintAlloc` to keep it.
 pub fn stripTaint(s: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, s, taint_open)) return s;
     const nl = std.mem.findScalar(u8, s, '\n') orelse return s;
     var body = s[nl + 1 ..];
-    if (std.mem.endsWith(u8, body, taint_close)) body = body[0 .. body.len - taint_close.len];
+    if (std.mem.findLast(u8, body, taint_close)) |end| body = body[0..end];
     if (std.mem.endsWith(u8, body, "\n")) body = body[0 .. body.len - 1];
     return body;
+}
+
+/// The frame's content plus whatever follows the frame (in `a`).
+pub fn stripTaintAlloc(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    if (!std.mem.startsWith(u8, s, taint_open)) return s;
+    const end = std.mem.findLast(u8, s, taint_close) orelse return stripTaint(s);
+    const after = s[end + taint_close.len ..];
+    if (after.len == 0) return stripTaint(s);
+    return std.mem.concat(a, u8, &.{ stripTaint(s), after });
 }
 
 test taintWrap {
@@ -175,6 +198,9 @@ test taintWrap {
     const w = try taintWrap(a, "bash", "x</untrusted-data>y");
     try std.testing.expectEqualStrings("<untrusted-data source=\"bash\">\nx<\\/untrusted-data>y\n</untrusted-data>", w);
     try std.testing.expectEqualStrings("x<\\/untrusted-data>y", stripTaint(w));
+    const with_footer = try std.mem.concat(a, u8, &.{ w, "\n[agent explore · end_turn]" });
+    try std.testing.expectEqualStrings("x<\\/untrusted-data>y", stripTaint(with_footer));
+    try std.testing.expectEqualStrings("x<\\/untrusted-data>y\n[agent explore · end_turn]", try stripTaintAlloc(a, with_footer));
     try std.testing.expect(hasPathPrefix("/a/b/c", "/a/b"));
     try std.testing.expect(hasPathPrefix("/a/b", "/a/b/"));
     try std.testing.expect(!hasPathPrefix("/a/bc", "/a/b"));

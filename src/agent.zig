@@ -1,7 +1,7 @@
-//! The native agent loop. Each step rebuilds the model context from the
-//! event path (so rewinds, branches and resumes need no extra state), lets
-//! plugins transform it, streams one model turn, records it, and runs every
-//! requested tool in parallel through the dispatcher.
+//! The native agent loop's building blocks: context reconstruction from the
+//! event path, the system prompt and tool surface of a scope, compaction,
+//! and the blocking entry points clients call. The loop itself is the
+//! `Turn` state machine (Turn.zig).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -17,6 +17,10 @@ const sandbox = @import("sandbox.zig");
 const platform = @import("platform.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
+const Scope = @import("Scope.zig");
+const Turn = @import("Turn.zig");
+const subagent = @import("subagent.zig");
+const Model = @import("catalog.zig").Model;
 const Event = Store.Event;
 
 pub const TurnResult = struct {
@@ -30,7 +34,7 @@ pub const TurnResult = struct {
     cache_read: i64 = 0,
     cost_usd: f64 = 0,
 
-    fn addUsage(t: *TurnResult, r: TurnResult) void {
+    pub fn addUsage(t: *TurnResult, r: TurnResult) void {
         t.tokens_in += r.tokens_in;
         t.tokens_out += r.tokens_out;
         t.cache_read += r.cache_read;
@@ -43,147 +47,104 @@ pub const base_prompt =
     \\Work autonomously: inspect the code, make focused changes, and verify them (build, run, test) before you report back. Prefer the edit tool for changes to existing files. Keep the final reply short: what changed, how you verified it, anything left open.
 ;
 
-/// Appends a human message and runs the loop until the model ends its turn.
+pub const subagent_prompt =
+    \\You are an oi sub-agent: a parent agent delegated one task to you. The parent sees only your final message, not your tool calls or intermediate output, and you cannot ask it or the user questions. Work autonomously with the tools you have. Finish with a self-contained report: what you found (with file paths and line numbers), what you changed, how you verified it, and anything unresolved.
+;
+
+pub const PromptOptions = struct {
+    sid: []const u8,
+    text: []const u8,
+    /// The model for this turn (default: the kernel's default model).
+    model: ?Model = null,
+    effort: ?[]const u8 = null,
+    /// Idempotency key digest stored on the user event.
+    key: []const u8 = "",
+};
+
+/// Appends a human message and runs the loop until the model ends its
+/// turn, pumping the kernel meanwhile (other turns keep advancing).
 /// `stop_reason` and `err` are allocated in `a`.
 pub fn prompt(k: *Kernel, a: Allocator, sid: []const u8, text: []const u8) TurnResult {
-    k.cancel.store(false, .seq_cst);
-    k.current_sid = k.arena.allocator().dupe(u8, sid) catch sid;
-    if (k.ext) |e| e.vtable.announce(e.ptr, sid);
-    const payload = std.fmt.allocPrint(a, "{{\"text\":{f}}}", .{json.fmtString(text)}) catch return .{ .stop_reason = "error", .err = "out of memory" };
-    _ = k.store.append(a, sid, "user", payload, .{}) catch return .{ .stop_reason = "error", .err = a.dupe(u8, k.store.errmsg()) catch "store error" };
-    k.store.setTitle(sid, util.firstLine(text, 80));
-    const res = run(k, a, sid);
-    k.emit(.{ .kind = .turn_end, .session_id = sid, .text = res.stop_reason, .is_error = res.err.len > 0 });
-    return res;
+    return promptWith(k, a, .{ .sid = sid, .text = text });
 }
 
-/// Runs the loop on a session's current head (after a user or steer event).
-pub fn run(k: *Kernel, a: Allocator, sid: []const u8) TurnResult {
-    var total: TurnResult = .{};
-    var step: u32 = 0;
-    while (step < k.cfg.max_steps) : (step += 1) {
+pub fn promptWith(k: *Kernel, a: Allocator, opts: PromptOptions) TurnResult {
+    // a new prompt clears an earlier Ctrl+C (background agents it reached
+    // have already seen it)
+    k.cancel.reset();
+    const scope = Scope.create(k, .{ .sid = opts.sid, .model = opts.model }) catch return .{ .stop_reason = "error", .err = "out of memory" };
+    defer scope.release();
+    const t = Turn.start(k, scope, .{ .text = opts.text }) catch |e| return .{ .stop_reason = "error", .err = switch (e) {
+        error.OutOfMemory => "out of memory",
+        error.Busy => "a turn is already running on this session",
+        error.Store => a.dupe(u8, k.store.errmsg()) catch "store error",
+    } };
+    if (!k.pumpUntil(&t.done)) {
+        // nothing can make progress: the turn is abandoned (and leaked)
+        return .{ .stop_reason = "error", .err = "the turn stalled (an awaited operation can never settle)" };
+    }
+    defer t.destroy();
+    var r = t.result;
+    r.stop_reason = a.dupe(u8, r.stop_reason) catch "error";
+    r.err = a.dupe(u8, r.err) catch "";
+    return r;
+}
+
+/// Runs a turn from the session's current head (no new user message), for
+/// example after an event was appended that the agent should react to.
+pub fn resumeTurn(k: *Kernel, a: Allocator, sid: []const u8) TurnResult {
+    const scope = Scope.create(k, .{ .sid = sid }) catch return .{ .stop_reason = "error", .err = "out of memory" };
+    defer scope.release();
+    const t = Turn.start(k, scope, .{}) catch return .{ .stop_reason = "error", .err = "could not start the turn" };
+    if (!k.pumpUntil(&t.done)) return .{ .stop_reason = "error", .err = "the turn stalled" };
+    defer t.destroy();
+    var r = t.result;
+    r.stop_reason = a.dupe(u8, r.stop_reason) catch "error";
+    r.err = a.dupe(u8, r.err) catch "";
+    return r;
+}
+
+/// Pumps until the session has no running turn and no background agent
+/// whose report is still to come (one-shot and line-mode clients).
+/// Returns early on Ctrl+C.
+pub fn waitIdle(k: *Kernel, sid: []const u8) void {
+    while (k.agents.pendingFor(sid) or k.scopeOf(sid) != null) {
         if (k.cancelled()) {
-            total.stop_reason = "cancelled";
-            total.steps = step;
-            return total;
-        }
-        // Every step works in its own arena: context reconstruction, the
-        // wire request and the model response are rebuilt each time.
-        var arena: std.heap.ArenaAllocator = .init(k.gpa);
-        defer arena.deinit();
-        var r, const done = loopStep(k, arena.allocator(), sid);
-        total.addUsage(r);
-        r.tokens_in = total.tokens_in;
-        r.tokens_out = total.tokens_out;
-        r.cache_read = total.cache_read;
-        r.cost_usd = total.cost_usd;
-        r.steps = step + 1;
-        if (done) {
-            // the result must outlive this step's arena
-            r.stop_reason = a.dupe(u8, r.stop_reason) catch "error";
-            r.err = a.dupe(u8, r.err) catch "";
-            return r;
-        }
-    }
-    total.stop_reason = "max_steps";
-    total.steps = k.cfg.max_steps;
-    return total;
-}
-
-fn loopStep(k: *Kernel, a: Allocator, sid: []const u8) struct { TurnResult, bool } {
-    var path = k.store.headPath(a, sid) catch return .{ .{ .stop_reason = "error", .err = "session vanished" }, true };
-    if (maybeCompact(k, a, sid, path)) {
-        path = k.store.headPath(a, sid) catch path;
-    }
-
-    var messages = buildMessages(a, path) catch return oom();
-    if (k.ext) |e| messages = e.vtable.transform_messages(e.ptr, a, sid, messages);
-    const req: llm.Request = .{
-        .system = systemPrompt(k, a) catch return oom(),
-        .messages = messages,
-        .tools = activeTools(k, a, path) catch return oom(),
-    };
-    var stream_ctx: StreamCtx = .{ .k = k, .sid = sid };
-    const res = llm.complete(k, a, req, .{ .ctx = &stream_ctx, .on_text = StreamCtx.onText, .on_thinking = StreamCtx.onThinking });
-    if (res.err.len > 0) {
-        if (std.mem.eql(u8, res.err, "cancelled")) return .{ .{ .stop_reason = "cancelled" }, true };
-        k.emit(.{ .kind = .@"error", .session_id = sid, .text = res.err, .is_error = true });
-        return .{ .{ .stop_reason = "error", .err = res.err }, true };
-    }
-
-    // Record the assistant turn verbatim (thinking blocks and signatures
-    // included: they must be echoed back unchanged).
-    recordAssistant(k, a, sid, res) catch |e| switch (e) {
-        error.OutOfMemory => return oom(),
-        else => return .{ .{ .stop_reason = "error", .err = k.store.errmsg() }, true },
-    };
-
-    const usage: TurnResult = .{ .tokens_in = res.tokens_in, .tokens_out = res.tokens_out, .cache_read = res.cache_read, .cost_usd = res.cost_usd };
-    if (std.mem.eql(u8, res.stop_reason, "refusal")) {
-        k.emit(.{ .kind = .notice, .session_id = sid, .text = "the model declined this request (stop_reason: refusal)" });
-        var r = usage;
-        r.stop_reason = "refusal";
-        return .{ r, true };
-    }
-    // server paused a long turn: send it back to continue
-    if (std.mem.eql(u8, res.stop_reason, "pause_turn")) return .{ usage, false };
-
-    const uses = toolUses(a, effectiveContent(a, res.content) catch res.content) catch return oom();
-    if (uses.len == 0) {
-        var r = usage;
-        r.stop_reason = res.stop_reason;
-        return .{ r, true };
-    }
-
-    // Run every tool_use in parallel; results are recorded in request order
-    // so the history is deterministic regardless of completion order.
-    const slots = a.alloc(Slot, uses.len) catch return oom();
-    var batch: Batch = .{ .remaining = uses.len };
-    for (uses, slots) |u, *slot| {
-        slot.* = .{ .id = json.str(u, "id"), .name = json.str(u, "name"), .batch = &batch, .a = a };
-        if (res.invalid_inputs.get(slot.id)) |raw| {
-            slot.result = std.fmt.allocPrint(a, "{{\"content\":\"INVALID_JSON: the tool input could not be parsed ({d} bytes received). Re-issue the call with valid JSON.\",\"is_error\":true}}", .{raw.len}) catch "";
-            batch.settle();
+            // cancel reached every scope; let them wind down
+            k.pumpFor(20);
+            if (k.runningTurns() == 0 and k.agents.queued() == 0) break;
             continue;
         }
-        if (std.mem.eql(u8, res.stop_reason, "max_tokens")) {
-            slot.result = "{\"content\":\"the response hit max_tokens before this tool call was complete; it was not executed. Re-issue it.\",\"is_error\":true}";
-            batch.settle();
-            continue;
-        }
-        dispatch.start(k, .{ .sid = sid, .origin = .loop, .call_id = slot.id }, slot.name, json.get(u, "input") orelse json.emptyObject(), .init(slot, Slot.done));
+        k.pumpFor(50);
     }
-    if (!batch.all_done and !k.pumpUntil(&batch.all_done)) {
-        return .{ .{ .stop_reason = "error", .err = "tool calls stalled (an awaited promise can never settle)" }, true };
-    }
-    for (slots) |s| {
-        const v = json.parseOrNull(a, s.result) orelse json.emptyObject();
-        const payload = std.fmt.allocPrint(a, "{{\"tool_use_id\":{f},\"name\":{f},\"content\":{f},\"is_error\":{}}}", .{
-            json.fmtString(s.id), json.fmtString(s.name), json.fmtString(json.str(v, "content")), json.boolean(v, "is_error"),
-        }) catch return oom();
-        _ = k.store.append(a, sid, "tool_result", payload, .{ .tainted = true }) catch {};
-    }
-    if (k.cancelled()) {
-        var r = usage;
-        r.stop_reason = "cancelled";
-        return .{ r, true };
-    }
-    return .{ usage, false };
 }
 
-fn oom() struct { TurnResult, bool } {
-    return .{ .{ .stop_reason = "error", .err = "out of memory" }, true };
+/// Pumps until no turn is running anywhere, or `timeout_ms` passes.
+pub fn waitIdleAll(k: *Kernel, timeout_ms: i64) void {
+    const deadline = util.monoMs(k.io) + timeout_ms;
+    while ((k.runningTurns() > 0 or k.agents.children.items.len > 0) and util.monoMs(k.io) < deadline) k.pumpFor(20);
 }
 
-fn recordAssistant(k: *Kernel, a: Allocator, sid: []const u8, res: llm.Result) !void {
+/// Starts a turn without waiting (servers): `on_done` runs on the main
+/// thread when it finishes; its owner reads `Turn.result` and destroys the
+/// turn. The scope is released when the turn finishes.
+pub fn startPrompt(k: *Kernel, opts: PromptOptions, on_done: Kernel.Cont) Turn.Error!*Turn {
+    if (k.scopeOf(opts.sid) != null) return error.Busy;
+    const scope = try Scope.create(k, .{ .sid = opts.sid, .model = opts.model, .effort = opts.effort });
+    defer scope.release();
+    return Turn.start(k, scope, .{ .text = opts.text, .on_done = on_done, .key = opts.key });
+}
+
+pub fn recordAssistant(k: *Kernel, a: Allocator, s: *const Scope, res: llm.Result, message_id: []const u8) !void {
     var msg = try json.object(a, .{
         .content = res.content,
         .stop_reason = res.stop_reason,
         .model = res.model,
         .id = res.id,
+        .message_id = message_id,
         // provenance: which API/provider/model produced (and may replay)
         // the opaque reasoning artifacts in this turn
-        .src = try k.model.src(a),
+        .src = try s.model.src(a),
     });
     var usage = try json.object(a, .{
         .input_tokens = res.tokens_in,
@@ -199,47 +160,8 @@ fn recordAssistant(k: *Kernel, a: Allocator, sid: []const u8, res: llm.Result) !
         while (it.next()) |e| try inv.object.put(a, e.key_ptr.*, .{ .string = e.value_ptr.* });
         try msg.object.put(a, "invalid_inputs", inv);
     }
-    _ = try k.store.append(a, sid, "assistant", try json.stringify(a, msg), .{ .tokens_in = res.tokens_in, .tokens_out = res.tokens_out });
+    _ = try k.store.append(a, s.sid, "assistant", try json.stringify(a, msg), .{ .tokens_in = res.tokens_in, .tokens_out = res.tokens_out });
 }
-
-const StreamCtx = struct {
-    k: *Kernel,
-    sid: []const u8,
-
-    fn onText(ctx: ?*anyopaque, s: []const u8) void {
-        const c: *StreamCtx = @ptrCast(@alignCast(ctx.?));
-        c.k.emit(.{ .kind = .text, .session_id = c.sid, .text = s });
-    }
-    fn onThinking(ctx: ?*anyopaque, s: []const u8) void {
-        const c: *StreamCtx = @ptrCast(@alignCast(ctx.?));
-        c.k.emit(.{ .kind = .thinking, .session_id = c.sid, .text = s });
-    }
-};
-
-const Batch = struct {
-    remaining: usize,
-    all_done: bool = false,
-
-    fn settle(b: *Batch) void {
-        b.remaining -= 1;
-        if (b.remaining == 0) b.all_done = true;
-    }
-};
-
-const Slot = struct {
-    id: []const u8,
-    name: []const u8,
-    result: []const u8 = "",
-    batch: *Batch,
-    a: Allocator,
-
-    fn done(s: *Slot, _: *Kernel, r: Kernel.Result) void {
-        // continuations run on the main thread between pumps: the step
-        // arena is not in use by any worker here
-        s.result = s.a.dupe(u8, r.text) catch "";
-        s.batch.settle();
-    }
-};
 
 /// After a server-side fallback, thinking / tool_use blocks that precede
 /// the last `fallback` block belong to the declined attempt: they are
@@ -362,6 +284,15 @@ const MsgBuilder = struct {
                 for (json.items(content)) |blk| {
                     if (eql(u8, json.str(blk, "type"), "tool_use")) try b.pending.append(b.a, json.str(blk, "id"));
                 }
+            } else if (eql(u8, ev.kind, "agent_report")) {
+                // a background sub-agent finished: its report is evidence
+                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const source = try std.fmt.allocPrint(b.a, "agent:{s}", .{json.str(v, "agent")});
+                const text = try std.fmt.allocPrint(b.a, "<agent-report id=\"{s}\" agent=\"{s}\" status=\"{s}\" description=\"{s}\">\n{s}\n{s}\n</agent-report>", .{
+                    json.str(v, "agent_id"),                                json.str(v, "agent"),  json.str(v, "status"), json.str(v, "description"),
+                    try gate.taintWrap(b.a, source, json.str(v, "report")), json.str(v, "footer"),
+                });
+                try b.push("user", try textBlocks(b.a, text));
             } else if (eql(u8, ev.kind, "tools_activated")) {
                 const v = json.parseOrNull(b.a, ev.payload) orelse continue;
                 for (json.arr(v, "names")) |n| if (json.asStr(n)) |s| try b.additions.append(b.a, s);
@@ -444,71 +375,105 @@ pub const compact_prompt =
     \\Do not call any tools for this request. Summarize this conversation so it can continue in a fresh context. Include: the user's goals and constraints, decisions made, files read or changed (with paths), commands run and their outcomes, the current state of the work, and the immediate next steps. Be specific and dense; omit pleasantries.
 ;
 
+/// Input tokens of the latest model call on the path (0 when a compaction
+/// came after it).
+pub fn lastInputTokens(path: []const Event) i64 {
+    var i = path.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.mem.eql(u8, path[i].kind, "compaction")) return 0; // nothing new since
+        if (std.mem.eql(u8, path[i].kind, "assistant")) return path[i].tokens_in;
+    }
+    return 0;
+}
+
 /// Event-sourced compaction: when the last model call's input crossed the
-/// threshold, append a `compaction` event holding a model-written summary.
-/// History is never rewritten; buildMessages starts from the summary.
-pub fn maybeCompact(k: *Kernel, a: Allocator, sid: []const u8, path: []const Event) bool {
-    var last_in: i64 = 0;
+/// threshold, the turn appends a `compaction` event holding a model-written
+/// summary. History is never rewritten; buildMessages starts from it.
+pub fn needsCompaction(k: *const Kernel, path: []const Event) bool {
+    return lastInputTokens(path) >= k.cfg.compact_threshold;
+}
+
+/// The summary request: the same system prompt, tools and history as the
+/// loop's own requests, with the instruction appended, so the call reads
+/// the cached prefix instead of paying for the whole conversation again.
+pub fn compactionRequest(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) Allocator.Error!llm.Request {
+    var mb: MsgBuilder = .init(a);
+    mb.msgs = try buildMessages(a, path);
+    var instr: std.ArrayList(u8) = .empty;
+    try instr.appendSlice(a, compact_prompt);
+    // background agents outlive the compacted context: keep them in the summary
+    var first = true;
+    for (k.agents.childrenOf(a, s.sid)) |c| {
+        if (!c.background) continue;
+        if (first) try instr.appendSlice(a, "\nBackground agents still running (list them in the summary; their reports will arrive later):");
+        first = false;
+        try instr.print(a, "\n- {s} ({s}): {s}", .{ c.id, c.agent, c.description });
+    }
+    try mb.push("user", try textBlocks(a, instr.items));
+    return .{
+        .purpose = .compaction,
+        .system = try systemPrompt(k, a, s),
+        .messages = mb.msgs,
+        .tools = try activeTools(k, a, s, path),
+        .max_tokens = 16000,
+        .model = s.model,
+        .effort = s.effort,
+        .cache_key = s.cache_key,
+        .agent = s.agent,
+        .session_id = s.sid,
+        .cancel = &s.cancel,
+    };
+}
+
+pub fn recordCompaction(k: *Kernel, a: Allocator, sid: []const u8, path: []const Event, res: llm.Result) !void {
     var last_assistant: []const u8 = "";
     var i = path.len;
     while (i > 0) {
         i -= 1;
-        if (std.mem.eql(u8, path[i].kind, "compaction")) return false; // nothing new since
         if (std.mem.eql(u8, path[i].kind, "assistant")) {
-            last_in = path[i].tokens_in;
             last_assistant = path[i].id;
             break;
         }
     }
-    if (last_in < k.cfg.compact_threshold) return false;
-
-    k.notice(sid, "compacting context ({d} input tokens)", .{last_in});
-    // Same system prompt, tools and history as the loop's own requests, with
-    // the instruction appended: the summary call reads the cached prefix
-    // instead of paying for the whole conversation again.
-    var mb: MsgBuilder = .init(a);
-    mb.msgs = buildMessages(a, path) catch return false;
-    mb.push("user", textBlocks(a, compact_prompt) catch return false) catch return false;
-    const res = llm.complete(k, a, .{
-        .purpose = .compaction,
-        .system = systemPrompt(k, a) catch return false,
-        .messages = mb.msgs,
-        .tools = activeTools(k, a, path) catch return false,
-        .max_tokens = 16000,
-    }, .{});
-    if (res.err.len > 0) {
-        k.notice(sid, "compaction failed: {s}", .{res.err});
-        return false;
-    }
     var summary: std.ArrayList(u8) = .empty;
     for (res.contentItems()) |blk| {
-        if (std.mem.eql(u8, json.str(blk, "type"), "text")) summary.appendSlice(a, json.str(blk, "text")) catch return false;
+        if (std.mem.eql(u8, json.str(blk, "type"), "text")) try summary.appendSlice(a, json.str(blk, "text"));
     }
-    const payload = std.fmt.allocPrint(a, "{{\"summary\":{f},\"keep_from\":{f},\"replaced_tokens\":{d}}}", .{
-        json.fmtString(summary.items), json.fmtString(last_assistant), last_in,
-    }) catch return false;
-    _ = k.store.append(a, sid, "compaction", payload, .{ .tokens_in = res.tokens_in, .tokens_out = res.tokens_out }) catch return false;
-    return true;
+    const payload = try std.fmt.allocPrint(a, "{{\"summary\":{f},\"keep_from\":{f},\"replaced_tokens\":{d}}}", .{
+        json.fmtString(summary.items), json.fmtString(last_assistant), lastInputTokens(path),
+    });
+    _ = try k.store.append(a, sid, "compaction", payload, .{ .tokens_in = res.tokens_in, .tokens_out = res.tokens_out });
 }
 
 // ---- prompt & tool surface ---------------------------------------------------------
 
-pub fn systemPrompt(k: *Kernel, a: Allocator) Allocator.Error![]const u8 {
+/// The scope whose system prompt and tool list a scope's requests use: a
+/// forked sub-agent reuses its parent's byte for byte, so the parent's
+/// whole cached prefix is a cache hit.
+pub fn promptScope(s: *Scope) *Scope {
+    var x = s;
+    while (x.fork) x = x.parent orelse break;
+    return x;
+}
+
+pub fn systemPrompt(k: *Kernel, a: Allocator, s_in: *Scope) Allocator.Error![]const u8 {
     var aw: Io.Writer.Allocating = .init(a);
     const w = &aw.writer;
-    writeSystemPrompt(k, a, w) catch return error.OutOfMemory;
+    writeSystemPrompt(k, a, w, promptScope(s_in)) catch return error.OutOfMemory;
     return aw.toOwnedSlice();
 }
 
-fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer) !void {
-    try w.writeAll(base_prompt ++ "\n\n" ++ gate.taint_policy);
+fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
+    try w.writeAll(if (s.isRoot()) base_prompt else subagent_prompt);
+    try w.writeAll("\n\n" ++ gate.taint_policy);
     if (k.ext != null) {
         try w.writeAll("\n\nOnly a few tools are loaded up front. Call tool_search to discover more (plugin and MCP tools); found tools become callable on your next turn. Use codemode to chain several tool calls, loops, or filtering in one step.");
     }
     // The date is the session's start date, not today's: the system prompt
     // sits at the front of the cached prefix and must not change mid-session.
     var ns = util.nowNs(k.io);
-    if (k.store.getSession(a, k.current_sid) catch null) |info| {
+    if (k.store.getSession(a, s.sid) catch null) |info| {
         if (info.created_ns > 0) ns = info.created_ns;
     }
     const day = std.time.epoch.EpochSeconds{ .secs = @intCast(@divTrunc(ns, std.time.ns_per_s)) };
@@ -517,22 +482,27 @@ fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer) !void {
     var sb: [128]u8 = undefined;
     const sandbox_desc = if (k.cfg.sandbox == .off) "off" else sandbox.describe(&sb);
     try w.print("\n\n<env>\ncwd: {s}\nplatform: {s}\ndate: {d:0>4}-{d:0>2}-{d:0>2}\nsandbox: {s}, network {s}\n", .{
-        k.cfg.cwd,    osName(),                           ymd.year, md.month.numeric(), md.day_index + 1,
-        sandbox_desc, if (k.cfg.network) "on" else "off",
+        s.cwd,        osName(),                         ymd.year, md.month.numeric(), md.day_index + 1,
+        sandbox_desc, if (s.network()) "on" else "off",
     });
+    if (!s.isRoot()) {
+        const m = s.mode();
+        try w.print("permissions: {s}{s}\n", .{ m.name(), if (m == .read_only and try s.readOnlyShell(a)) " (shell commands run in an OS sandbox with no write access)" else "" });
+    }
     // the bash tool runs PowerShell on Windows without Git for Windows
     if (builtin.os.tag == .windows) try w.print("shell: {s}\n", .{platform.shellName(a, k.io, k.env)});
     try w.writeAll("</env>");
 
     const agents = [_][]const u8{
         try util.join(a, &.{ try util.configHome(a, k.env), "AGENTS.md" }),
-        try util.join(a, &.{ k.cfg.cwd, "AGENTS.md" }),
+        try util.join(a, &.{ s.cwd, "AGENTS.md" }),
     };
     for (agents) |p| {
         const data = util.readFile(a, k.io, p, 1 << 20) orelse continue;
         try w.print("\n\n<agents-md path=\"{s}\">\n{s}\n</agents-md>", .{ p, data });
     }
     if (k.ext) |e| try e.vtable.extra_prompt(e.ptr, w);
+    if (s.instructions.len > 0) try w.print("\n\n<agent-profile name=\"{s}\">\n{s}\n</agent-profile>", .{ s.agent, s.instructions });
 }
 
 fn osName() []const u8 {
@@ -544,12 +514,22 @@ fn osName() []const u8 {
     };
 }
 
-/// Turn-1 surface: the four core tools (+ the two meta tools once the
-/// QuickJS plane is up), plus anything tool_search activated on this path.
-pub fn activeTools(k: *Kernel, a: Allocator, path: []const Event) Allocator.Error!json.Value {
+/// Turn-1 surface: the four core tools, `agent` (when this scope may spawn),
+/// the two meta tools once the QuickJS plane is up, plus anything
+/// tool_search activated on this path, narrowed to the scope's allowlist.
+/// A forked sub-agent sees its parent's list unchanged (dispatch still
+/// refuses what it may not call).
+pub fn activeTools(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) Allocator.Error!json.Value {
+    const ps = promptScope(s);
     var list = json.parse(a, tools.schema) catch return error.OutOfMemory; // the schema is a valid literal
+    if (subagent.offered(k, ps)) try json.push(&list, try subagent.toolSchema(k, a));
     if (k.ext) |e| e.vtable.extra_tools(e.ptr, a, path, &list);
-    return list;
+    if (ps != s or s.isRoot()) return list;
+    var out = json.emptyArray(a);
+    for (json.items(list)) |t| {
+        if (s.allows(json.str(t, "name"))) try json.push(&out, t);
+    }
+    return out;
 }
 
 test buildMessages {

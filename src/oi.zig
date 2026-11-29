@@ -9,6 +9,9 @@ pub const sqlite = @import("sqlite.zig");
 pub const config = @import("config.zig");
 pub const Store = @import("Store.zig");
 pub const Kernel = @import("Kernel.zig");
+pub const Scope = @import("Scope.zig");
+pub const Turn = @import("Turn.zig");
+pub const subagent = @import("subagent.zig");
 pub const catalog = @import("catalog.zig");
 pub const llm = @import("llm.zig");
 pub const sse = @import("sse.zig");
@@ -31,4 +34,5 @@ pub const version = @import("build_options").version;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("wire/tests.zig");
+    _ = @import("agent_tests.zig");
 }

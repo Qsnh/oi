@@ -24,10 +24,40 @@ const Handle = struct {
     /// Config strings (they must outlive the kernel).
     arena: std.heap.ArenaAllocator,
     k: *Kernel,
+    approval: ?ApprovalCb = null,
+    approval_user: ?*anyopaque = null,
 };
 
-/// void (*)(void *user, int kind, const char *session_id, const char *text, const char *tool_name, int is_error)
-const EventCb = *const fn (user: ?*anyopaque, kind: c_int, session_id: [*:0]const u8, text: [*:0]const u8, tool_name: [*:0]const u8, is_error: c_int) callconv(.c) void;
+/// struct oi_update (include/oi.h)
+const CUpdate = extern struct {
+    kind: c_int,
+    session_id: [*:0]const u8,
+    text: [*:0]const u8,
+    tool_id: [*:0]const u8,
+    tool_name: [*:0]const u8,
+    is_error: c_int,
+    parent_session_id: [*:0]const u8,
+    parent_tool_id: [*:0]const u8,
+    root_session_id: [*:0]const u8,
+    agent: [*:0]const u8,
+    depth: c_int,
+    tokens_in: c_longlong,
+    tokens_out: c_longlong,
+    cost_usd: f64,
+    message_id: [*:0]const u8,
+};
+
+/// void (*)(void *user, const struct oi_update *u)
+const EventCb = *const fn (user: ?*anyopaque, u: *const CUpdate) callconv(.c) void;
+
+/// struct oi_ask
+const CAsk = extern struct {
+    session_id: [*:0]const u8,
+    agent: [*:0]const u8,
+    tool: [*:0]const u8,
+    summary: [*:0]const u8,
+};
+const ApprovalCb = *const fn (user: ?*anyopaque, ask: *const CAsk) callconv(.c) c_int;
 
 fn handle(p: ?*anyopaque) ?*Handle {
     return @ptrCast(@alignCast(p orelse return null));
@@ -141,15 +171,88 @@ const CbSink = struct {
 
     fn sink(s: *CbSink, u: Kernel.Update) void {
         const cb = s.cb orelse return;
-        const sid = gpa.dupeSentinel(u8, u.session_id, 0) catch return;
-        defer gpa.free(sid);
-        const text = gpa.dupeSentinel(u8, u.text, 0) catch return;
-        defer gpa.free(text);
-        const tool = gpa.dupeSentinel(u8, u.tool_name, 0) catch return;
-        defer gpa.free(tool);
-        cb(s.user, @backingInt(u.kind), sid, text, tool, @intFromBool(u.is_error));
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const z = struct {
+            fn z(al: Allocator, x: []const u8) [*:0]const u8 {
+                return (al.dupeSentinel(u8, x, 0) catch return "").ptr;
+            }
+        }.z;
+        const cu: CUpdate = .{
+            .kind = @backingInt(u.kind),
+            .session_id = z(a, u.session_id),
+            .text = z(a, u.text),
+            .tool_id = z(a, u.tool_id),
+            .tool_name = z(a, u.tool_name),
+            .is_error = @intFromBool(u.is_error),
+            .parent_session_id = z(a, u.parent_session_id),
+            .parent_tool_id = z(a, u.parent_tool_id),
+            .root_session_id = z(a, u.root_session_id),
+            .agent = z(a, u.agent),
+            .depth = u.depth,
+            .tokens_in = u.tokens_in,
+            .tokens_out = u.tokens_out,
+            .cost_usd = u.cost_usd,
+            .message_id = z(a, u.message_id),
+        };
+        cb(s.user, &cu);
     }
 };
+
+/// The embedder's approval callback as the kernel's Asker (answers at once).
+fn askC(h: *Handle, k: *Kernel, q: Kernel.Ask) void {
+    const cb = h.approval orelse return k.answer(q.id, .no);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ca: CAsk = .{
+        .session_id = (a.dupeSentinel(u8, q.session_id, 0) catch return k.answer(q.id, .no)).ptr,
+        .agent = (a.dupeSentinel(u8, q.agent, 0) catch return k.answer(q.id, .no)).ptr,
+        .tool = (a.dupeSentinel(u8, q.tool, 0) catch return k.answer(q.id, .no)).ptr,
+        .summary = (a.dupeSentinel(u8, q.summary, 0) catch return k.answer(q.id, .no)).ptr,
+    };
+    k.answer(q.id, switch (cb(h.approval_user, &ca)) {
+        1 => .yes,
+        2 => .always,
+        else => .no,
+    });
+}
+
+/// Installs (or clears, with NULL) the approval callback.
+export fn oi_set_approval(p: ?*anyopaque, cb: ?ApprovalCb, user: ?*anyopaque) void {
+    const h = handle(p) orelse return;
+    h.approval = cb;
+    h.approval_user = user;
+    h.k.asker = if (cb != null) .init(h, askC, null) else null;
+}
+
+export fn oi_session_info(p: ?*anyopaque, session_id: ?[*:0]const u8) ?[*:0]u8 {
+    const h = handle(p) orelse return null;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const info = (h.k.store.getSession(a, std.mem.span(session_id orelse return null)) catch return null) orelse return null;
+    const out = std.fmt.allocPrint(a, "{{\"id\":{f},\"title\":{f},\"parent_session\":{f},\"spawn_event\":{f},\"agent\":{f}}}", .{
+        json.fmtString(info.id), json.fmtString(info.title), json.fmtString(info.parent_session), json.fmtString(info.spawn_event), json.fmtString(info.agent),
+    }) catch return null;
+    return cstr(out);
+}
+
+export fn oi_session_children(p: ?*anyopaque, session_id: ?[*:0]const u8) ?[*:0]u8 {
+    const h = handle(p) orelse return null;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kids = h.k.store.children(a, std.mem.span(session_id orelse return null)) catch return null;
+    var b: std.ArrayList(u8) = .empty;
+    b.append(a, '[') catch return null;
+    for (kids, 0..) |c, i| {
+        b.print(a, "{s}{{\"id\":{f},\"agent\":{f},\"title\":{f},\"events\":{d}}}", .{ if (i > 0) "," else "", json.fmtString(c.id), json.fmtString(c.agent), json.fmtString(c.title), c.n_events }) catch return null;
+    }
+    b.append(a, ']') catch return null;
+    return cstr(b.items);
+}
 
 /// Runs one turn (blocking). Returns malloc'd JSON {stop_reason, steps, error}.
 export fn oi_prompt(p: ?*anyopaque, session_id: ?[*:0]const u8, text: ?[*:0]const u8, cb: ?EventCb, user: ?*anyopaque) ?[*:0]u8 {
@@ -165,6 +268,7 @@ export fn oi_prompt(p: ?*anyopaque, session_id: ?[*:0]const u8, text: ?[*:0]cons
     const info = (k.store.getSession(a, sid) catch null) orelse
         return cstr("{\"stop_reason\":\"error\",\"steps\":0,\"error\":\"no such session\"}");
     const res = oi.agent.prompt(k, a, info.id, if (text) |t| std.mem.span(t) else "");
+    oi.agent.waitIdle(k, info.id);
     const err_json = if (res.err.len == 0) "null" else (json.quote(a, res.err) catch "\"out of memory\"");
     const out = std.fmt.allocPrint(a, "{{\"stop_reason\":{f},\"steps\":{d},\"error\":{s}}}", .{ json.fmtString(res.stop_reason), res.steps, err_json }) catch return null;
     return cstr(out);

@@ -395,8 +395,7 @@ test "completions cache hints" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    k.current_sid = "s_session";
-    const req: llm.Request = .{ .system = "S", .messages = try json.parse(a,
+    const req: llm.Request = .{ .cache_key = "s_session", .system = "S", .messages = try json.parse(a,
         \\[{"role":"user","content":[{"type":"text","text":"hi"}]}]
     ), .tools = json.emptyArray(a) };
 

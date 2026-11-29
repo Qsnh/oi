@@ -62,6 +62,7 @@ pub const list = [_]Command{
     .{ .name = "rewind", .args = "<event>", .desc = "Move the head back; the next message branches from there", .noun = "Events", .choices = eventChoices },
     .{ .name = "tools", .desc = "List the tools the model can see right now" },
     .{ .name = "plugins", .desc = "List loaded plugins" },
+    .{ .name = "agents", .args = "[stop <id|all>]", .desc = "List sub-agent types and this session's sub-agents, or stop running ones" },
     .{ .name = "reload", .desc = "Hot-reload all plugins" },
     .{ .name = "exit", .aliases = &.{"quit"}, .desc = "Exit oi" },
 };
@@ -263,7 +264,7 @@ pub const Session = struct {
             const id = if (arg.len > 0) arg else k.model.provider;
             if (oi.secrets.keychainDelete(a, k.io, id)) {
                 s.keychainInvalidate();
-                k.cred = null;
+                k.creds.clearRetainingCapacity();
                 try w.print("removed the {s} key from the OS keychain\n", .{id});
             } else try w.print("no {s} key in the OS keychain (keys from environment variables or config stay)\n", .{id});
         } else if (eql(u8, name, "model")) {
@@ -310,9 +311,25 @@ pub const Session = struct {
             };
             k.cfg.mode = m;
             try w.print("permission mode → {s}\n", .{m.name()});
+        } else if (eql(u8, name, "agents")) {
+            if (std.mem.startsWith(u8, arg, "stop")) {
+                const which = util.trimSpace(arg[4..]);
+                var n: usize = 0;
+                for (k.agents.children.items) |c| {
+                    if (!std.mem.eql(u8, c.parent_sid, s.sid)) continue;
+                    if (which.len > 0 and !std.mem.eql(u8, which, "all") and !std.mem.startsWith(u8, c.id, which)) continue;
+                    c.scope.cancel.set();
+                    n += 1;
+                }
+                try w.print("stopping {d} sub-agent{s}\n", .{ n, if (n == 1) "" else "s" });
+                return false;
+            }
+            try listAgents(k, a, w, s.sid);
         } else if (eql(u8, name, "tools")) {
             const path = if (s.sid.len > 0) k.store.headPath(a, s.sid) catch &.{} else &.{};
-            const tools = try oi.agent.activeTools(k, a, path);
+            const scope = try oi.Scope.create(k, .{ .sid = s.sid });
+            defer scope.release();
+            const tools = try oi.agent.activeTools(k, a, scope, path);
             for (json.items(tools)) |t| {
                 try w.print("  {s: <28} {s}\n", .{ json.str(t, "name"), util.firstLine(json.str(t, "description"), 70) });
             }
@@ -323,6 +340,24 @@ pub const Session = struct {
             oi.plane.reload(k, s.sid, &d) catch try w.print("reload failed: {s}\n", .{d.message()});
         }
         return false;
+    }
+
+    fn listAgents(k: *Kernel, a: Allocator, w: *Io.Writer, sid: []const u8) !void {
+        try w.writeAll("agent types:\n");
+        for (k.agents.profiles.items) |p| {
+            try w.print("  {s: <12} {s}  \x1b[2m({s})\x1b[0m\n", .{ p.name, util.firstLine(p.description, 70), p.source });
+        }
+        if (sid.len == 0) return;
+        const kids = k.store.children(a, sid) catch &.{};
+        if (kids.len == 0) return w.writeAll("no sub-agents in this session yet\n");
+        try w.writeAll("this session's sub-agents:\n");
+        for (kids) |c| {
+            var state: []const u8 = "done";
+            for (k.agents.children.items) |live| if (std.mem.eql(u8, live.id, c.id)) {
+                state = @tagName(live.state);
+            };
+            try w.print("  {s}  {s: <10} {s: <8} {s}\n", .{ c.id, c.agent, state, util.firstLine(c.title, 60) });
+        }
     }
 
     fn provider(s: *Session, a: Allocator, w: *Io.Writer, id: []const u8) !void {
@@ -382,7 +417,7 @@ pub const Session = struct {
             return;
         }
         s.keychainInvalidate();
-        k.cred = null;
+        k.creds.clearRetainingCapacity();
         w.print("{s} connected · key stored in the OS keychain\n", .{name}) catch {};
         s.next_draft = std.fmt.allocPrint(k.arena.allocator(), "/model {s}/", .{id}) catch "";
     }

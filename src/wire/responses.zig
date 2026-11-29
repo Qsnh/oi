@@ -29,7 +29,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         .parallel_tool_calls = true,
     });
     // routes requests of one session to the same cache shard
-    if (k.current_sid.len > 0) try body.object.put(a, "prompt_cache_key", .{ .string = util.firstLine(k.current_sid, 64) });
+    if (req.cache_key.len > 0) try body.object.put(a, "prompt_cache_key", .{ .string = util.firstLine(req.cache_key, 64) });
     // extended prompt caching
     if (k.cfg.prompt_cache == .@"1h" and eql(u8, m.provider, "openai")) try body.object.put(a, "prompt_cache_retention", .{ .string = "24h" });
     if (json.items(req.tools).len > 0) {
@@ -46,7 +46,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         try body.object.put(a, "tool_choice", .{ .string = "auto" });
     }
     if (m.reasoning) {
-        const effort = m.effort(k.cfg.effort);
+        const effort = m.effort(req.effortOf(k));
         try body.object.put(a, "reasoning", try json.object(a, .{
             .effort = if (effort.len > 0) @as(?[]const u8, effort) else null,
             .summary = "auto",

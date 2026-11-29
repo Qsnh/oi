@@ -29,6 +29,8 @@ const SecretSet = @import("secrets.zig").Set;
 const secretsFromEnv = @import("secrets.zig").fromEnv;
 const scrubbedEnv = @import("secrets.zig").scrubbedEnv;
 const ReplayState = @import("replay.zig").State;
+pub const Scope = @import("Scope.zig");
+const subagent = @import("subagent.zig");
 
 gpa: Allocator,
 io: Io,
@@ -43,11 +45,11 @@ store: Store,
 http: std.http.Client,
 secrets: SecretSet = .{},
 catalog: Catalog = .{},
-/// The model the loop talks to (`setModel`).
+/// The default model for new root agents (`setModel`). A running agent
+/// uses its scope's model.
 model: Model = .{ .provider = "", .id = "" },
-/// Credential cache for `model` (see llm.credential).
-cred: ?llm.Credential = null,
-cred_for: []const u8 = "",
+/// Credentials resolved so far, by model ref (see llm.credential).
+creds: std.StringHashMapUnmanaged(llm.Credential) = .empty,
 mock: ?*llm.Mock = null,
 /// Set by `oi replay`: model turns and tool results come from a recording.
 replay: ?*ReplayState = null,
@@ -55,12 +57,21 @@ replay: ?*ReplayState = null,
 self_exe: []const u8 = "",
 /// Scrubbed environment for shell and MCP children.
 child_env: std.process.Environ.Map,
-/// Ctrl+C, ACP session/cancel.
-cancel: std.atomic.Value(bool) = .init(false),
-/// Session of the running turn.
-current_sid: []const u8 = "",
+/// The root of every scope's cancel chain: Ctrl+C cancels everything.
+cancel: Scope.Cancel = .{},
+/// Live scopes (main thread). `base` is the sessionless scope plugin calls
+/// run under when they name no session.
+scopes: std.ArrayList(*Scope) = .empty,
+base: *Scope = undefined,
 always_allow: std.StringHashMapUnmanaged(void) = .empty,
 asker: ?Asker = null,
+/// Approvals waiting for a client's answer.
+asks: std.ArrayList(PendingAsk) = .empty,
+next_ask: u32 = 0,
+/// Model streams in flight, so the pump can cancel them.
+streams: std.ArrayList(StreamWatch) = .empty,
+/// Agent profiles and running sub-agents (subagent.zig).
+agents: subagent.Registry = .{},
 
 sinks_mu: Io.Mutex = .init,
 sinks: std.ArrayList(Sink) = .empty,
@@ -89,9 +100,49 @@ pub const Update = struct {
     tool_id: []const u8 = "",
     tool_name: []const u8 = "",
     is_error: bool = false,
+    /// Lineage of a sub-agent's session ("" for a root agent).
+    parent_session_id: []const u8 = "",
+    /// The parent's `agent` tool_use id that started this session.
+    parent_tool_id: []const u8 = "",
+    /// Agent profile name.
+    agent: []const u8 = "",
+    /// Nesting depth (0 = root).
+    depth: u8 = 0,
+    /// The root agent's session (= session_id for a root agent).
+    root_session_id: []const u8 = "",
+    /// text / thinking: the model message they belong to (one per step;
+    /// recorded on the assistant event as `message_id`).
+    message_id: []const u8 = "",
+    /// tool_call: the input as JSON; agent_start: the task.
+    raw: []const u8 = "",
+    /// turn_end / agent_end: usage of the finished turn.
+    tokens_in: i64 = 0,
+    tokens_out: i64 = 0,
+    cost_usd: f64 = 0,
 
     /// Values are part of the C ABI (include/oi.h).
-    pub const Kind = enum(c_int) { text = 0, thinking = 1, tool_call = 2, tool_result = 3, notice = 4, @"error" = 5, turn_end = 6 };
+    pub const Kind = enum(c_int) {
+        text = 0,
+        thinking = 1,
+        tool_call = 2,
+        tool_result = 3,
+        notice = 4,
+        @"error" = 5,
+        turn_end = 6,
+        /// A sub-agent started (text: its label; tool_id: the parent call).
+        agent_start = 7,
+        /// A sub-agent finished (text: stop reason).
+        agent_end = 8,
+        /// A sub-agent's progress line for clients (not model context).
+        agent_status = 9,
+        /// A root agent's turn started (text: the user message event id,
+        /// or "" for a turn the kernel started on its own).
+        turn_start = 10,
+
+        pub fn name(k: Kind) []const u8 {
+            return @tagName(k);
+        }
+    };
 };
 
 pub const Sink = struct {
@@ -109,25 +160,78 @@ pub const Sink = struct {
     }
 };
 
-pub const AskAnswer = enum { no, yes, always };
+pub const AskAnswer = enum {
+    no,
+    yes,
+    always,
 
-/// Asks the attached client to approve a tool call.
+    pub fn parse(s: []const u8) AskAnswer {
+        return std.meta.stringToEnum(AskAnswer, s) orelse .no;
+    }
+};
+
+/// An approval request. Strings are borrowed for the duration of the
+/// `Asker.ask` call; the client answers later (from any thread) with
+/// `Kernel.answer(id, ...)`.
+pub const Ask = struct {
+    id: u32,
+    session_id: []const u8,
+    parent_session_id: []const u8 = "",
+    /// Agent profile name ("" for a root agent).
+    agent: []const u8 = "",
+    /// Agent label ("explore · find retry logic").
+    label: []const u8 = "",
+    tool: []const u8,
+    summary: []const u8,
+    /// The tool_use id of the call ("" for Codemode / plugin inner calls).
+    call_id: []const u8 = "",
+    /// bash: the command and the directory it runs in.
+    command: []const u8 = "",
+    cwd: []const u8 = "",
+};
+
+/// Asks the attached client to approve a tool call. Asynchronous: a client
+/// that can answer at once (a blocking terminal prompt) calls
+/// `k.answer(ask.id, ..)` before returning; others answer when the user
+/// decides. `dismiss` withdraws a request that no longer needs an answer
+/// (its agent was cancelled).
 pub const Asker = struct {
     ctx: *anyopaque,
-    func: *const fn (ctx: *anyopaque, sid: []const u8, tool: []const u8, summary: []const u8) AskAnswer,
+    func: *const fn (ctx: *anyopaque, k: *Kernel, ask: Ask) void,
+    dismiss_fn: ?*const fn (ctx: *anyopaque, id: u32) void = null,
 
-    pub fn init(ptr: anytype, comptime f: fn (@TypeOf(ptr), []const u8, []const u8, []const u8) AskAnswer) Asker {
+    pub fn init(ptr: anytype, comptime f: fn (@TypeOf(ptr), *Kernel, Ask) void, comptime d: ?fn (@TypeOf(ptr), u32) void) Asker {
         const P = @TypeOf(ptr);
-        return .{ .ctx = @ptrCast(ptr), .func = struct {
-            fn call(ctx: *anyopaque, sid: []const u8, tool: []const u8, summary: []const u8) AskAnswer {
-                return f(@as(P, @ptrCast(@alignCast(ctx))), sid, tool, summary);
-            }
-        }.call };
+        return .{
+            .ctx = @ptrCast(ptr),
+            .func = struct {
+                fn call(ctx: *anyopaque, k: *Kernel, ask: Ask) void {
+                    f(@as(P, @ptrCast(@alignCast(ctx))), k, ask);
+                }
+            }.call,
+            .dismiss_fn = if (d) |df| struct {
+                fn call(ctx: *anyopaque, id: u32) void {
+                    df(@as(P, @ptrCast(@alignCast(ctx))), id);
+                }
+            }.call else null,
+        };
     }
+};
 
-    pub fn ask(a: Asker, sid: []const u8, tool: []const u8, summary: []const u8) AskAnswer {
-        return a.func(a.ctx, sid, tool, summary);
-    }
+const PendingAsk = struct {
+    id: u32,
+    scope: *Scope,
+    cont: Cont,
+    /// Monotonic ms after which the request is denied (0 = none).
+    deadline_ms: i64 = 0,
+};
+
+/// A model stream the pump cancels when its scope is cancelled.
+pub const StreamWatch = struct {
+    cancel: *const Scope.Cancel,
+    ctx: *anyopaque,
+    stop: *const fn (ctx: *anyopaque, k: *Kernel) void,
+    stopped: bool = false,
 };
 
 pub const Hook = struct {
@@ -198,8 +302,10 @@ pub const Extension = struct {
         /// registered (the caller proceeds synchronously); otherwise `cont`
         /// later receives `{deny}` / `{input}` / nothing.
         before_tool: *const fn (ptr: *anyopaque, dc: dispatch.Ctx, name: []const u8, input: json.Value, cont: Cont) bool,
-        /// Plugin `before_model` hooks; returns the (possibly replaced) messages.
-        transform_messages: *const fn (ptr: *anyopaque, arena: Allocator, sid: []const u8, msgs: json.Value) json.Value,
+        /// Plugin `before_model` hooks. Returns false when none is
+        /// registered; otherwise `cont` later receives "" (unchanged), a
+        /// payload whose `messages` replace the context, or a failure.
+        transform_messages: *const fn (ptr: *anyopaque, sid: []const u8, msgs: json.Value, cont: Cont) bool,
         /// Appends plugin prompt sections to the system prompt.
         extra_prompt: *const fn (ptr: *anyopaque, w: *Io.Writer) Io.Writer.Error!void,
         /// Appends the meta tools and activated plugin / MCP tools.
@@ -281,13 +387,29 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
         if (k.mock == null) return error.OpenFailed;
         k.model = .{ .provider = "mock", .id = "mock", .api = .anthropic_messages, .reasoning = true, .max_output = 64000 };
     };
+    k.base = try Scope.create(k, .{ .sid = "" });
+    k.agents.loadProfiles(k);
     return k;
 }
 
 pub fn close(k: *Kernel) void {
+    // the plane unloads plugins (and their agent profiles) first
     if (k.ext) |e| e.vtable.shutdown(e.ptr);
     k.ext = null;
+    k.agents.deinit(k);
     k.jobs.cancel(k.io);
+    for (k.queue.items.items) |c| k.gpa.free(c.result.text);
+    k.base.release();
+    // scopes still alive here were leaked by an unfinished operation
+    while (k.scopes.items.len > 0) {
+        const s = k.scopes.items[k.scopes.items.len - 1];
+        s.refs = 1;
+        s.release();
+    }
+    k.scopes.deinit(k.gpa);
+    k.asks.deinit(k.gpa);
+    k.streams.deinit(k.gpa);
+    k.creds.deinit(k.gpa);
     k.store.close();
     k.http.deinit();
     k.child_env.deinit();
@@ -342,7 +464,7 @@ pub fn sessionLastModel(k: *Kernel, a: Allocator, sid: []const u8) []const u8 {
 }
 
 pub fn newSession(k: *Kernel, a: Allocator) Store.Error![]const u8 {
-    return k.store.createSession(a, k.cfg.cwd, null);
+    return k.store.createSession(a, k.cfg.cwd, .{});
 }
 
 // ---- clients --------------------------------------------------------------------
@@ -375,20 +497,155 @@ pub fn emit(k: *Kernel, u: Update) void {
     for (k.sinks.items) |s| s.func(s.ctx, u);
 }
 
+/// Emits an update on behalf of a scope: session id and lineage filled in.
+pub fn emitFor(k: *Kernel, s: *const Scope, u_in: Update) void {
+    var u = u_in;
+    u.session_id = s.sid;
+    u.root_session_id = @constCast(s).root().sid;
+    if (s.parent) |p| {
+        u.parent_session_id = p.sid;
+        u.parent_tool_id = s.parent_call;
+    }
+    u.agent = s.agent;
+    u.depth = s.depth;
+    k.emit(u);
+}
+
+/// Formats and emits a notice on behalf of a scope.
+pub fn noticeFor(k: *Kernel, s: *const Scope, comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    k.emitFor(s, .{ .kind = .notice, .text = std.fmt.bufPrint(&buf, fmt, args) catch fmt });
+}
+
+/// The live scope of a session's running agent, if any.
+pub fn scopeOf(k: *Kernel, sid: []const u8) ?*Scope {
+    if (sid.len == 0) return null;
+    for (k.scopes.items) |s| {
+        if (s.turn != null and std.mem.eql(u8, s.sid, sid)) return s;
+    }
+    return null;
+}
+
+// ---- approvals ----------------------------------------------------------------
+
+/// Asks the attached client to approve a call made in `s`; `cont` receives
+/// Result{text = "yes" | "always" | "no"} on the main thread. Without a
+/// client the answer is "no" at once.
+pub fn requestApproval(k: *Kernel, s: *Scope, tool: []const u8, summary: []const u8, call_id: []const u8, command: []const u8, cont: Cont) void {
+    const asker = k.asker orelse return k.complete(cont, .success("none"));
+    k.next_ask += 1;
+    const id = k.next_ask;
+    s.retain();
+    k.asks.append(k.gpa, .{ .id = id, .scope = s, .cont = cont }) catch {
+        s.release();
+        return k.complete(cont, .success("no"));
+    };
+    asker.func(asker.ctx, k, .{
+        .id = id,
+        .session_id = s.sid,
+        .parent_session_id = if (s.parent) |p| p.sid else "",
+        .agent = s.agent,
+        .label = s.label,
+        .tool = tool,
+        .summary = summary,
+        .call_id = call_id,
+        .command = command,
+        .cwd = s.cwd,
+    });
+}
+
+/// Answers an approval request. Safe from any thread; an unknown or
+/// already-settled id is ignored.
+pub fn answer(k: *Kernel, id: u32, ans: AskAnswer) void {
+    var buf: [32]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d} {s}", .{ id, @tagName(ans) }) catch return;
+    k.complete(.init(k, struct {
+        fn run(kk: *Kernel, _: *Kernel, r: Result) void {
+            var it = std.mem.splitScalar(u8, r.text, ' ');
+            const n = std.fmt.parseInt(u32, it.next() orelse "", 10) catch return;
+            kk.settleAsk(n, it.next() orelse "no", false);
+        }
+    }.run), .success(text));
+}
+
+/// True while approval `id` still waits for an answer (main thread).
+pub fn askPending(k: *const Kernel, id: u32) bool {
+    for (k.asks.items) |x| if (x.id == id) return true;
+    return false;
+}
+
+fn settleAsk(k: *Kernel, id: u32, ans: []const u8, dismiss: bool) void {
+    for (k.asks.items, 0..) |x, i| if (x.id == id) {
+        _ = k.asks.orderedRemove(i);
+        if (dismiss) if (k.asker) |asker| if (asker.dismiss_fn) |d| d(asker.ctx, id);
+        x.cont.run(k, .success(ans));
+        x.scope.release();
+        return;
+    };
+}
+
+/// Denies approvals whose agent was cancelled.
+fn expireAsks(k: *Kernel) void {
+    var i = k.asks.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (i >= k.asks.items.len) continue;
+        const x = k.asks.items[i];
+        if (x.scope.cancel.requested()) k.settleAsk(x.id, "no", true);
+    }
+}
+
+// ---- stream cancellation -----------------------------------------------------
+
+pub fn watchStream(k: *Kernel, w: StreamWatch) void {
+    k.streams.append(k.gpa, w) catch {};
+}
+
+pub fn unwatchStream(k: *Kernel, ctx: *anyopaque) void {
+    for (k.streams.items, 0..) |w, i| if (w.ctx == ctx) {
+        _ = k.streams.swapRemove(i);
+        return;
+    };
+}
+
+fn checkStreams(k: *Kernel) void {
+    for (k.streams.items) |*w| {
+        if (w.stopped or !w.cancel.requested()) continue;
+        w.stopped = true;
+        w.stop(w.ctx, k);
+    }
+}
+
 /// Formats and emits a notice.
 pub fn notice(k: *Kernel, sid: []const u8, comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
     k.emit(.{ .kind = .notice, .session_id = sid, .text = std.fmt.bufPrint(&buf, fmt, args) catch fmt });
 }
 
-/// Requests cancellation of the running turn. Safe from any thread or a
+/// Requests cancellation of every running turn. Safe from any thread or a
 /// signal handler.
 pub fn requestCancel(k: *Kernel) void {
-    k.cancel.store(true, .seq_cst);
+    k.cancel.set();
 }
 
+/// True after `requestCancel` (until the next turn starts with no other
+/// turn running).
 pub fn cancelled(k: *const Kernel) bool {
-    return k.cancel.load(.seq_cst);
+    return k.cancel.requested();
+}
+
+/// Cancels one session's running agent and its sub-agents. Main thread.
+pub fn cancelSession(k: *Kernel, sid: []const u8) bool {
+    const s = k.scopeOf(sid) orelse return false;
+    s.cancel.set();
+    return true;
+}
+
+/// Number of scopes with a running turn.
+pub fn runningTurns(k: *const Kernel) usize {
+    var n: usize = 0;
+    for (k.scopes.items) |s| n += @intFromBool(s.turn != null);
+    return n;
 }
 
 pub fn allowAlways(k: *Kernel, tool: []const u8) void {
@@ -478,7 +735,7 @@ fn pump(k: *Kernel, done: *const bool, stop_on_cancel: bool) bool {
     var batch: std.ArrayList(Completion) = .empty;
     defer batch.deinit(k.gpa);
     while (true) {
-        if (k.ext) |e| e.vtable.pump(e.ptr);
+        k.housekeeping();
         if (k.tick_hook) |h| h.func(h.ctx, k);
         if (done.*) return true;
         if (stop_on_cancel and k.cancelled()) return false;
@@ -486,7 +743,7 @@ fn pump(k: *Kernel, done: *const bool, stop_on_cancel: bool) bool {
         k.queue.mu.lockUncancelable(k.io);
         if (k.queue.items.items.len == 0) {
             const js = if (k.ext) |e| e.vtable.pending(e.ptr) else false;
-            if (k.inflight == 0 and !js) {
+            if (k.inflight == 0 and !js and k.asks.items.len == 0 and k.agents.queued() == 0) {
                 k.queue.mu.unlock(k.io);
                 return false;
             }
@@ -502,6 +759,40 @@ fn pump(k: *Kernel, done: *const bool, stop_on_cancel: bool) bool {
         }
         batch.clearRetainingCapacity();
     }
+}
+
+/// Per-tick work that is not a completion: JS microtasks and deadlines,
+/// cancelled streams and approvals, queued sub-agents.
+fn housekeeping(k: *Kernel) void {
+    if (k.ext) |e| e.vtable.pump(e.ptr);
+    k.checkStreams();
+    k.expireAsks();
+    k.agents.tick(k);
+}
+
+/// Pumps for up to `ms` milliseconds (or until a completion batch ran).
+/// For servers whose main thread also waits on client commands.
+pub fn pumpFor(k: *Kernel, ms: i64) void {
+    var batch: std.ArrayList(Completion) = .empty;
+    defer batch.deinit(k.gpa);
+    k.housekeeping();
+    if (k.tick_hook) |h| h.func(h.ctx, k);
+    k.queue.mu.lockUncancelable(k.io);
+    if (k.queue.items.items.len == 0) {
+        k.queue.cond.waitTimeout(k.io, &k.queue.mu, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+    }
+    std.mem.swap(std.ArrayList(Completion), &batch, &k.queue.items);
+    k.queue.mu.unlock(k.io);
+    for (batch.items) |c| {
+        if (c.from_job) k.inflight -= 1;
+        c.cont.run(k, c.result);
+        k.gpa.free(c.result.text);
+    }
+}
+
+/// Wakes a thread blocked in `pumpFor` / `pumpUntil`. Safe from any thread.
+pub fn wake(k: *Kernel) void {
+    k.queue.cond.signal(k.io);
 }
 
 /// Runs queued continuations without waiting.

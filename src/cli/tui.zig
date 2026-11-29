@@ -506,6 +506,12 @@ pub const Menu = struct {
 const EntryKind = enum { user, assistant, thinking, tool, text };
 const ToolState = enum { running, ok, failed };
 
+const PendingAsk = struct {
+    id: u32,
+    tool: []const u8,
+    text: []const u8,
+};
+
 const Entry = struct {
     kind: EntryKind,
     /// Prompt, reply, thinking, tool preview, or preformatted ANSI.
@@ -514,6 +520,10 @@ const Entry = struct {
     tool_name: []const u8 = "",
     result: []const u8 = "",
     state: ToolState = .running,
+    /// An `agent` call: its sub-agent's live status line (gpa).
+    status: []const u8 = "",
+    /// Sub-agent tool calls so far.
+    agent_calls: u32 = 0,
     /// A blank row above.
     gap: bool = true,
     version: u32 = 0,
@@ -605,12 +615,14 @@ pub const Ui = struct {
     /// Brief confirmation box at the top right, such as a clipboard copy.
     toast: std.ArrayList(u8) = .empty,
     toast_at: i64 = 0,
-    // approval prompt
+    // approval prompt (the head of `asks` is on screen)
     asking: bool = false,
     ask_tool: []const u8 = "",
     ask_text: []const u8 = "",
     ask_sel: usize = 0,
-    ask_answer: Kernel.AskAnswer = .no,
+    /// Approval requests waiting their turn on screen (several agents can
+    /// ask at once). Strings are gpa-owned.
+    asks: std.ArrayList(PendingAsk) = .empty,
     // API key entry
     key_for: []const u8 = "",
     key_label: []const u8 = "",
@@ -658,6 +670,7 @@ pub const Ui = struct {
         ui.gpa.free(e.tool_id);
         ui.gpa.free(e.tool_name);
         ui.gpa.free(e.result);
+        ui.gpa.free(e.status);
         e.cache_arena.deinit();
         ui.gpa.destroy(e);
     }
@@ -732,12 +745,21 @@ pub const Ui = struct {
                     .ok => "\x1b[32m●",
                     .failed => "\x1b[31m●",
                 };
-                P.add(&out, a, std.fmt.allocPrint(a, "{s}" ++ reset ++ " " ++ bold ++ "{s}" ++ reset ++ " " ++ dim ++ "{s}" ++ reset, .{ dot, e.tool_name, util.firstLine(text, 300) }) catch "", 2);
+                const is_agent = std.mem.eql(u8, e.tool_name, oi.subagent.tool_name);
+                const glyph = if (is_agent) (switch (e.state) {
+                    .running => "\x1b[35m◆",
+                    .ok => "\x1b[32m◆",
+                    .failed => "\x1b[31m◆",
+                }) else dot;
+                P.add(&out, a, std.fmt.allocPrint(a, "{s}" ++ reset ++ " " ++ bold ++ "{s}" ++ reset ++ " " ++ dim ++ "{s}" ++ reset, .{ glyph, e.tool_name, util.firstLine(text, 300) }) catch "", 2);
+                if (e.status.len > 0) {
+                    P.add(&out, a, std.fmt.allocPrint(a, "\x1b[35m  ┊ " ++ reset ++ dim ++ "{s}" ++ reset, .{util.firstLine(e.status, 300)}) catch "", 4);
+                }
                 if (e.state == .running) {
-                    P.add(&out, a, dim ++ "  ⎿ running…" ++ reset, 4);
+                    if (e.status.len == 0) P.add(&out, a, dim ++ "  ⎿ running…" ++ reset, 4);
                     return out.items;
                 }
-                const body = util.trimSpace(oi.gate.stripTaint(e.result));
+                const body = util.trimSpace(oi.gate.stripTaintAlloc(a, e.result) catch oi.gate.stripTaint(e.result));
                 if (body.len == 0) return out.items;
                 var lines: std.ArrayList([]const u8) = .empty;
                 var it = std.mem.splitScalar(u8, body, '\n');
@@ -813,7 +835,39 @@ pub const Ui = struct {
 
     // ---- kernel callbacks -------------------------------------------------------------
 
+    /// A sub-agent's update: the status line of the `agent` call that
+    /// started it (its text stays out of the transcript).
+    fn agentUpdate(ui: *Ui, u: Kernel.Update) void {
+        // only this session's direct children have a call entry here
+        if (u.depth != 1 or !std.mem.eql(u8, u.parent_session_id, ui.s.sid)) return;
+        const e = ui.findTool(u.parent_tool_id) orelse return;
+        var buf: [512]u8 = undefined;
+        const line: []const u8 = switch (u.kind) {
+            .agent_start => std.fmt.bufPrint(&buf, "{s} · {s} · starting", .{ u.agent, u.session_id }) catch return,
+            .tool_call => blk: {
+                e.agent_calls += 1;
+                break :blk std.fmt.bufPrint(&buf, "{s} · {d} call{s} · {s} {s}", .{ u.agent, e.agent_calls, if (e.agent_calls == 1) "" else "s", u.tool_name, util.firstLine(u.text, 120) }) catch return;
+            },
+            .agent_status, .notice => std.fmt.bufPrint(&buf, "{s} · {s}", .{ u.agent, util.firstLine(u.text, 160) }) catch return,
+            .@"error" => std.fmt.bufPrint(&buf, "{s} · error: {s}", .{ u.agent, util.firstLine(u.text, 160) }) catch return,
+            .agent_end => blk: {
+                var tb: [32]u8 = undefined;
+                break :blk std.fmt.bufPrint(&buf, "{s} · {s} · {d} call{s} · {s} tokens · ${d:.2}", .{
+                    u.agent, u.text, e.agent_calls, if (e.agent_calls == 1) "" else "s", util.humanTokens(&tb, u.tokens_in + u.tokens_out), u.cost_usd,
+                }) catch return;
+            },
+            else => return,
+        };
+        ui.gpa.free(e.status);
+        e.status = ui.gpa.dupe(u8, line) catch "";
+        e.version += 1;
+    }
+
     fn sink(ui: *Ui, u: Kernel.Update) void {
+        if (u.depth > 0) {
+            ui.agentUpdate(u);
+            return ui.tick(ui.k);
+        }
         switch (u.kind) {
             .text, .thinking => {
                 const kind: EntryKind = if (u.kind == .text) .assistant else .thinking;
@@ -833,6 +887,7 @@ pub const Ui = struct {
                 ui.turn_error = true;
             },
             .turn_end => ui.open = null,
+            .agent_start, .agent_end, .agent_status, .turn_start => {},
         }
         ui.tick(ui.k);
     }
@@ -856,26 +911,47 @@ pub const Ui = struct {
         if (got or ui.now() - ui.last_draw >= 33) ui.frame();
     }
 
-    fn ask(ui: *Ui, sid: []const u8, tool: []const u8, summary: []const u8) Kernel.AskAnswer {
-        _ = sid;
+    /// The Asker: queue the request; the head of the queue is on screen and
+    /// answered by `approvalKey` (keys are read by `tick` while the kernel
+    /// pumps, and by the main loop when idle).
+    fn ask(ui: *Ui, k: *Kernel, q: Kernel.Ask) void {
+        _ = k;
+        const gpa = ui.gpa;
+        const prefix = std.fmt.allocPrint(ui.scratch(), "{s}: ", .{q.tool}) catch "";
+        const body = if (std.mem.startsWith(u8, q.summary, prefix)) q.summary[prefix.len..] else q.summary;
+        const text = if (q.label.len > 0)
+            std.fmt.allocPrint(gpa, "\x1b[35m{s}\x1b[0m\n{s}", .{ q.label, body }) catch ""
+        else
+            gpa.dupe(u8, body) catch "";
+        ui.asks.append(gpa, .{ .id = q.id, .tool = gpa.dupe(u8, q.tool) catch "", .text = text }) catch return;
         ui.open = null;
-        _ = ui.owned.reset(.retain_capacity);
-        const oa = ui.owned.allocator();
-        ui.ask_tool = oa.dupe(u8, tool) catch "";
-        const prefix = std.fmt.allocPrint(oa, "{s}: ", .{tool}) catch "";
-        ui.ask_text = oa.dupe(u8, if (std.mem.startsWith(u8, summary, prefix)) summary[prefix.len..] else summary) catch "";
-        ui.ask_sel = 0;
-        ui.ask_answer = .no;
-        ui.asking = true;
-        while (ui.asking) {
-            _ = ui.tick_arena.reset(.retain_capacity);
-            ui.frame();
-            ui.onKey(ui.keys.next(250));
+        ui.showAsk();
+    }
+
+    /// An agent was cancelled while its request waited.
+    fn dismissAsk(ui: *Ui, id: u32) void {
+        for (ui.asks.items, 0..) |x, i| if (x.id == id) {
+            const removed = ui.asks.orderedRemove(i);
+            ui.gpa.free(removed.tool);
+            ui.gpa.free(removed.text);
+            if (i == 0) ui.showAsk();
+            return;
+        };
+    }
+
+    fn showAsk(ui: *Ui) void {
+        if (ui.asks.items.len == 0) {
+            ui.asking = false;
+            ui.ask_tool = "";
+            ui.ask_text = "";
+            return;
         }
-        _ = ui.tick_arena.reset(.retain_capacity);
-        ui.ask_tool = "";
-        ui.ask_text = "";
-        return ui.ask_answer;
+        const head = ui.asks.items[0];
+        if (ui.asking and ui.ask_text.ptr == head.text.ptr) return;
+        ui.ask_tool = head.tool;
+        ui.ask_text = head.text;
+        ui.ask_sel = 0;
+        ui.asking = true;
     }
 
     /// Moves what the redirected stdout/stderr received into the conversation.
@@ -916,8 +992,10 @@ pub const Ui = struct {
         ui.hint_at = ui.now();
     }
 
+    /// Cancels this session's turn and the sub-agents it waits on;
+    /// background agents keep running (`/agents stop` stops them).
     fn cancelTurn(ui: *Ui) void {
-        ui.k.requestCancel();
+        if (!ui.k.cancelSession(ui.s.sid)) ui.k.requestCancel();
         ui.setHint("cancelling…");
     }
 
@@ -1018,15 +1096,25 @@ pub const Ui = struct {
             else => {},
         }
         const p = pick orelse return;
+        if (ui.asks.items.len == 0) {
+            ui.asking = false;
+            return;
+        }
         const answers = [3]Kernel.AskAnswer{ .yes, .always, .no };
-        ui.ask_answer = answers[p];
-        const t = ui.ask_tool;
+        const head = ui.asks.orderedRemove(0);
+        defer {
+            ui.gpa.free(head.tool);
+            ui.gpa.free(head.text);
+        }
+        ui.k.answer(head.id, answers[p]);
+        const t = head.tool;
         ui.addText(switch (p) {
             0 => ui.fmt("\x1b[32m✓" ++ reset ++ " allowed " ++ bold ++ "{s}" ++ reset, .{t}),
             1 => ui.fmt("\x1b[32m✓" ++ reset ++ " always allowing " ++ bold ++ "{s}" ++ reset ++ " this session", .{t}),
             else => ui.fmt("\x1b[31m✗" ++ reset ++ " denied " ++ bold ++ "{s}" ++ reset, .{t}),
         }, true);
         ui.asking = false;
+        ui.showAsk();
     }
 
     fn closeKeyEntry(ui: *Ui) void {
@@ -1679,6 +1767,11 @@ pub const Ui = struct {
     }
 
     fn deinit(ui: *Ui) void {
+        for (ui.asks.items) |x| {
+            ui.gpa.free(x.tool);
+            ui.gpa.free(x.text);
+        }
+        ui.asks.deinit(ui.gpa);
         ui.clearEntries();
         ui.entries.deinit(ui.gpa);
         for (ui.queue.items) |q| ui.gpa.free(q);
@@ -1754,14 +1847,17 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32) ?u8 {
     k.unsubscribe(line_sink);
     const sink_id = k.subscribe(.init(ui, Ui.sink));
     const old_asker = k.asker;
-    k.asker = .init(ui, Ui.ask);
+    k.asker = .init(ui, Ui.ask, Ui.dismissAsk);
     k.tick_hook = .init(ui, Ui.tick);
     ui.screenEnter();
     if (s.sid.len > 0) ui.loadTranscript();
 
     while (!ui.quit) {
         _ = ui.loop_arena.reset(.retain_capacity);
-        if (ui.queue.items.len > 0 and !ui.in_kernel) {
+        // a turn the kernel started on its own (a background agent's report)
+        // holds the session: queued prompts wait for it
+        const session_busy = ui.s.sid.len > 0 and k.scopeOf(ui.s.sid) != null;
+        if (ui.queue.items.len > 0 and !ui.in_kernel and !session_busy) {
             const text = ui.queue.orderedRemove(0);
             defer gpa.free(text);
             ui.runTurn(text);
@@ -1770,6 +1866,11 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32) ?u8 {
         ui.frame();
         var timeout: i32 = 250;
         if (armed(ui.io, ui.ed.ctrl_c_at, 2000) or armed(ui.io, ui.ed.esc_at, 1000) or armed(ui.io, ui.hint_at, 3000) or armed(ui.io, ui.toast_at, 2000)) timeout = 100;
+        // background agents keep running while the prompt is idle
+        if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.asks.items.len > 0) {
+            k.pumpFor(20);
+            timeout = 30;
+        }
         ui.onKey(ui.keys.next(timeout));
     }
 

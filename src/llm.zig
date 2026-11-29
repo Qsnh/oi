@@ -13,6 +13,7 @@ const catalog = @import("catalog.zig");
 const secrets = @import("secrets.zig");
 const transport = @import("transport.zig");
 const replay = @import("replay.zig");
+const Scope = @import("Scope.zig");
 
 pub const anthropic = @import("wire/anthropic.zig");
 pub const responses = @import("wire/responses.zig");
@@ -32,6 +33,30 @@ pub const Request = struct {
     /// JSON array of {name, description, input_schema} (+ private `_deferred`).
     tools: json.Value,
     max_tokens: u32 = 0,
+    /// The model to call (default: the kernel's default model).
+    model: ?catalog.Model = null,
+    /// Reasoning effort (default: the configured effort).
+    effort: []const u8 = "",
+    /// Prompt-cache routing key (the root session id), for APIs that take one.
+    cache_key: []const u8 = "",
+    /// Agent profile of the caller ("" = root); routes mock script lines.
+    agent: []const u8 = "",
+    /// The calling session (replay routes recorded turns by it).
+    session_id: []const u8 = "",
+    /// Cancellation token (default: the kernel's root token).
+    cancel: ?*const Scope.Cancel = null,
+
+    pub fn modelOf(r: Request, k: *const Kernel) catalog.Model {
+        return r.model orelse k.model;
+    }
+
+    pub fn effortOf(r: Request, k: *const Kernel) []const u8 {
+        return if (r.effort.len > 0) r.effort else k.cfg.effort;
+    }
+
+    pub fn cancelOf(r: Request, k: *const Kernel) *const Scope.Cancel {
+        return r.cancel orelse &k.cancel;
+    }
 };
 
 /// Streaming callbacks. They run on the main thread.
@@ -230,130 +255,208 @@ pub fn maxTokens(k: *const Kernel, m: catalog.Model, req: Request) u32 {
 
 // ---- dispatch -----------------------------------------------------------------
 
-/// Runs one model call. Allocations (the result included) go to `a`, which
-/// the stream worker uses while this thread pumps: continuations that run
-/// meanwhile must not allocate from it.
-pub fn complete(k: *Kernel, a: Allocator, req: Request, cb: Callbacks) Result {
-    if (k.replay != null) return replay.complete(k, a, req);
-    if (k.mock) |m| return m.complete(k, a, req, cb);
-
-    const m = k.model;
+/// Starts one model call. Never blocks: the HTTP stream runs as a job and
+/// `cont` runs on the main thread once `out` holds the result (retries
+/// included). Allocations (the result included) go to `a`, which the stream
+/// worker uses until `cont` runs: the caller must not touch `a` meanwhile.
+pub fn start(k: *Kernel, a: Allocator, req: Request, cb: Callbacks, out: *Result, cont: Kernel.Cont) void {
+    if (k.replay != null) {
+        out.* = replay.complete(k, a, req);
+        return k.complete(cont, .success(""));
+    }
+    if (k.mock) |m| {
+        out.* = m.complete(k, a, req, cb);
+        if (Mock.last_delay_ms > 0) {
+            return k.spawn(cont, sleepJob, SleepJob{ .io = k.io, .ms = Mock.last_delay_ms, .cancel = req.cancelOf(k) });
+        }
+        return k.complete(cont, .success(""));
+    }
+    const m = req.modelOf(k);
+    out.* = .{};
     if (m.api == .unsupported) {
-        return .{ .err = std.fmt.allocPrint(a, "{s}/{s} has no supported wire API", .{ m.provider, m.id }) catch "unsupported model" };
+        out.err = std.fmt.allocPrint(a, "{s}/{s} has no supported wire API", .{ m.provider, m.id }) catch "unsupported model";
+        return k.complete(cont, .success(""));
     }
-    const ref = m.ref(a) catch return .{ .err = "out of memory" };
-    if (k.cred == null or !std.mem.eql(u8, k.cred_for, ref)) {
-        const ka = k.arena.allocator();
-        var msg: []const u8 = "";
-        const cred = credential(k, ka, m, &msg) catch |e| return .{ .err = if (e == error.NoCredentials) (a.dupe(u8, msg) catch msg) else "out of memory" };
-        k.cred = cred;
-        k.cred_for = ka.dupe(u8, ref) catch ref;
-    }
-    return switch (m.api) {
+    const cred = credentialCached(k, a, m, &out.err) orelse return k.complete(cont, .success(""));
+    switch (m.api) {
         .unsupported => unreachable,
-        inline else => |api| completeWith(Adapter(api), k, a, m, req, cb),
+        inline else => |api| Op(Adapter(api)).begin(k, a, m, cred, req, cb, out, cont),
+    }
+}
+
+/// The credential for `m`, resolved once per model ref (kernel arena).
+/// Null, with `err` set (in `a`), when there is none.
+fn credentialCached(k: *Kernel, a: Allocator, m: catalog.Model, err: *[]const u8) ?Credential {
+    const ka = k.arena.allocator();
+    const ref = m.ref(a) catch {
+        err.* = "out of memory";
+        return null;
     };
+    if (k.creds.get(ref)) |c| return c;
+    var msg: []const u8 = "";
+    const cred = credential(k, ka, m, &msg) catch |e| {
+        err.* = if (e == error.NoCredentials) (a.dupe(u8, msg) catch msg) else "out of memory";
+        return null;
+    };
+    const key = ka.dupe(u8, ref) catch return cred;
+    k.creds.put(k.gpa, key, cred) catch {};
+    return cred;
 }
 
-fn completeWith(comptime A: type, k: *Kernel, a: Allocator, m: catalog.Model, req: Request, cb: Callbacks) Result {
-    var wreq = A.build(a, k, m, k.cred.?, req) catch return .{ .err = "out of memory" };
-    if (k.catalog.get(m.provider)) |p| {
-        var it = p.headers.iterator();
-        while (it.next()) |h| wreq.header(a, h.key_ptr.*, h.value_ptr.*) catch {};
-    }
+/// One model call in flight: attempts, retry timers and the stream job.
+/// Lives in the caller's arena until `cont` runs.
+fn Op(comptime A: type) type {
+    return struct {
+        const Self = @This();
 
-    const backoff_s = [_]i64{ 0, 2, 6, 15 };
-    var res: Result = .{};
-    for (backoff_s, 0..) |wait, attempt| {
-        if (wait > 0) {
-            k.notice("", "retrying model request in {d}s (attempt {d})", .{ wait, attempt + 1 });
-            if (!sleepPumping(k, wait * 1000)) {
-                res.err = "cancelled";
-                break;
-            }
-        }
-        res = .{};
-        var call: Call = .{ .k = k, .a = a, .model = m, .res = &res, .cb = cb };
-        var state = A.State.init(&call);
-        const s = streamPumping(k, a, &wreq, sse.Handler.init(&state, A.State.onEvent));
-        res.request_bytes = wreq.body.len;
-        var retry = false;
-        if (s.cancelled) {
-            res.err = "cancelled";
-        } else if (!s.ok()) {
-            res.err = s.errorMessage(a) catch "request failed";
-            retry = s.retryable() and !call.got_output;
-        } else if (res.err.len > 0) {
-            retry = call.retryable_err and !call.got_output;
-        } else if (!call.done) {
-            res.err = "stream ended before the response completed";
-            retry = !call.got_output;
-        } else {
-            state.finish();
-        }
-        if (!retry or k.cancelled()) break;
-    }
-    if (res.err.len == 0 and res.cost_usd == 0) {
-        const uncached = res.tokens_in - res.cache_read - res.cache_write;
-        res.cost_usd = m.costUsd(@max(uncached, 0), res.cache_read, res.cache_write, res.tokens_out);
-    }
-    if (res.err.len == 0 and res.model.len == 0) res.model = m.id;
-    if (res.content == .null) res.content = json.emptyArray(a);
-    return res;
-}
-
-/// Runs the HTTP stream on a worker while this (main) thread pumps
-/// completions, so text deltas reach clients and the UI stays live. A
-/// cancel request interrupts the worker's blocking read.
-fn streamPumping(k: *Kernel, a: Allocator, wreq: *const WireRequest, handler: sse.Handler) transport.Stream {
-    const Ctx = struct {
         k: *Kernel,
         a: Allocator,
-        wreq: *const WireRequest,
-        handler: sse.Handler,
-        out: transport.Stream = .{},
-        done: bool = false,
+        m: catalog.Model,
+        cb: Callbacks,
+        out: *Result,
+        cont: Kernel.Cont,
+        cancel: *const Scope.Cancel,
+        wreq: WireRequest,
+        attempt: usize = 0,
+        call: Call = undefined,
+        state: A.State = undefined,
+        stream: transport.Stream = .{},
+        future: ?Io.Future(void) = null,
+        /// The pump cancelled the stream's future (it must not be awaited).
+        stopped: bool = false,
 
-        fn work(ctx: *@This()) void {
-            ctx.out = transport.post(ctx.k, ctx.a, ctx.wreq.url, ctx.wreq.headers.items, ctx.wreq.body, ctx.handler);
-            ctx.k.finishJob(.init(ctx, finished), .success(""));
+        const backoff_s = [_]i64{ 0, 2, 6, 15 };
+
+        fn begin(k: *Kernel, a: Allocator, m: catalog.Model, cred: Credential, req: Request, cb: Callbacks, out: *Result, cont: Kernel.Cont) void {
+            var wreq = A.build(a, k, m, cred, req) catch {
+                out.err = "out of memory";
+                return k.complete(cont, .success(""));
+            };
+            if (k.catalog.get(m.provider)) |p| {
+                var it = p.headers.iterator();
+                while (it.next()) |h| wreq.header(a, h.key_ptr.*, h.value_ptr.*) catch {};
+            }
+            const op = a.create(Self) catch {
+                out.err = "out of memory";
+                return k.complete(cont, .success(""));
+            };
+            op.* = .{ .k = k, .a = a, .m = m, .cb = cb, .out = out, .cont = cont, .cancel = req.cancelOf(k), .wreq = wreq };
+            op.attemptNow();
         }
-        fn finished(ctx: *@This(), _: *Kernel, _: Kernel.Result) void {
-            ctx.done = true;
+
+        fn attemptNow(op: *Self) void {
+            const k = op.k;
+            op.out.* = .{};
+            op.stream = .{};
+            op.stopped = false;
+            op.future = null;
+            op.call = .{ .k = k, .a = op.a, .model = op.m, .res = op.out, .cb = op.cb };
+            op.state = A.State.init(&op.call);
+            k.beginJob();
+            op.future = k.io.concurrent(work, .{op}) catch {
+                work(op);
+                return;
+            };
+            k.watchStream(.{ .cancel = op.cancel, .ctx = op, .stop = stop });
+        }
+
+        fn work(op: *Self) void {
+            op.stream = transport.post(op.k, op.a, op.wreq.url, op.wreq.headers.items, op.wreq.body, sse.Handler.init(&op.state, A.State.onEvent), op.cancel);
+            op.k.finishJob(.init(op, finished), .success(""));
+        }
+
+        /// Pump: the scope was cancelled. Interrupts the blocking read; the
+        /// worker still posts `finished`.
+        fn stop(ctx: *anyopaque, k: *Kernel) void {
+            const op: *Self = @ptrCast(@alignCast(ctx));
+            if (op.future) |*f| {
+                op.stopped = true;
+                f.cancel(k.io);
+            }
+        }
+
+        fn finished(op: *Self, k: *Kernel, _: Kernel.Result) void {
+            k.unwatchStream(op);
+            if (op.future) |*f| if (!op.stopped) f.await(k.io);
+            op.future = null;
+            const res = op.out;
+            const s = op.stream;
+            res.request_bytes = op.wreq.body.len;
+            var retry = false;
+            if (s.cancelled or op.stopped) {
+                res.err = "cancelled";
+            } else if (!s.ok()) {
+                res.err = s.errorMessage(op.a) catch "request failed";
+                retry = s.retryable() and !op.call.got_output;
+            } else if (res.err.len > 0) {
+                retry = op.call.retryable_err and !op.call.got_output;
+            } else if (!op.call.done) {
+                res.err = "stream ended before the response completed";
+                retry = !op.call.got_output;
+            } else {
+                op.state.finish();
+            }
+            if (retry and !op.cancel.requested() and op.attempt + 1 < backoff_s.len) {
+                op.attempt += 1;
+                const wait = backoff_s[op.attempt];
+                k.notice("", "retrying model request in {d}s (attempt {d})", .{ wait, op.attempt + 1 });
+                k.spawn(.init(op, retryNow), sleepJob, SleepJob{ .io = k.io, .ms = wait * 1000, .cancel = op.cancel });
+                return;
+            }
+            op.settle();
+        }
+
+        fn retryNow(op: *Self, _: *Kernel, r: Kernel.Result) void {
+            if (!r.ok) {
+                op.out.err = "cancelled";
+                return op.settle();
+            }
+            op.attemptNow();
+        }
+
+        fn settle(op: *Self) void {
+            const res = op.out;
+            if (res.err.len == 0 and res.cost_usd == 0) {
+                const uncached = res.tokens_in - res.cache_read - res.cache_write;
+                res.cost_usd = op.m.costUsd(@max(uncached, 0), res.cache_read, res.cache_write, res.tokens_out);
+            }
+            if (res.err.len == 0 and res.model.len == 0) res.model = op.m.id;
+            if (res.content == .null) res.content = json.emptyArray(op.a);
+            op.cont.run(op.k, .success(""));
         }
     };
-    var ctx: Ctx = .{ .k = k, .a = a, .wreq = wreq, .handler = handler };
-    k.beginJob();
-    var future = k.io.concurrent(Ctx.work, .{&ctx}) catch {
-        Ctx.work(&ctx);
-        _ = k.pumpUntil(&ctx.done);
-        return ctx.out;
-    };
-    while (!k.pumpUntilOrCancel(&ctx.done)) {
-        if (k.cancelled()) {
-            future.cancel(k.io);
-            // the worker still posts its completion; reap it
-            _ = k.pumpUntil(&ctx.done);
-            ctx.out.cancelled = true;
-            return ctx.out;
-        }
-        break;
-    }
-    future.await(k.io);
-    return ctx.out;
 }
 
-/// Sleeps while pumping (so the UI stays live). False when cancelled.
-fn sleepPumping(k: *Kernel, ms: i64) bool {
-    const deadline = util.monoMs(k.io) + ms;
-    while (util.monoMs(k.io) < deadline) {
-        if (k.cancelled()) return false;
-        k.pumpOnce();
-        if (k.tick_hook == null) {
-            k.io.sleep(.fromMilliseconds(50), .awake) catch return false;
-        } else k.io.sleep(.fromMilliseconds(20), .awake) catch return false;
+const SleepJob = struct {
+    io: Io,
+    ms: i64,
+    cancel: *const Scope.Cancel,
+};
+
+/// A retry backoff off the main thread; fails when cancelled meanwhile.
+fn sleepJob(_: Allocator, j: SleepJob) Kernel.Result {
+    var left = j.ms;
+    while (left > 0) : (left -= 50) {
+        if (j.cancel.requested()) return .failure("cancelled");
+        j.io.sleep(.fromMilliseconds(50), .awake) catch return .failure("cancelled");
     }
-    return !k.cancelled();
+    return if (j.cancel.requested()) .failure("cancelled") else .success("");
+}
+
+/// Runs one model call to completion, pumping meanwhile. For one-shot
+/// callers outside an agent turn (tests, tools); turns use `start`.
+pub fn complete(k: *Kernel, a: Allocator, req: Request, cb: Callbacks) Result {
+    var out: Result = .{};
+    var done = false;
+    const Flag = struct {
+        fn set(d: *bool, _: *Kernel, _: Kernel.Result) void {
+            d.* = true;
+        }
+    };
+    start(k, a, req, cb, &out, .init(&done, Flag.set));
+    if (!done) _ = k.pumpUntil(&done);
+    if (!done) out.err = "model call stalled";
+    return out;
 }
 
 // ---- helpers shared by adapters ---------------------------------------------------
@@ -373,10 +476,17 @@ pub fn textBlock(a: Allocator, s: []const u8) Allocator.Error!json.Value {
 //   {"tool": "bash", "input": {...}}        single tool call (stop_reason tool_use)
 //   {"tools": [{"name":..,"input":..},..]}  parallel tool calls
 //   {"content": [...], "stop_reason": ".."} verbatim content blocks
+// Optional keys on any line:
+//   "agent": "explore"   the line answers a request from that sub-agent
+//                        profile (lines without it answer the root agent)
+//   "delay_ms": 200      the response settles after a delay (parallel tests)
 // OI_MOCK_RECORD, when set, receives every request body as one JSON line.
 
 pub const Mock = struct {
     lines: []const []const u8,
+    /// Per line: the agent profile it answers ("" = root).
+    agents: []const []const u8,
+    used: []bool,
     next: usize = 0,
     record: []const u8 = "",
     mu: Io.Mutex = .init,
@@ -384,36 +494,52 @@ pub const Mock = struct {
     pub fn load(a: Allocator, io: Io, env: *const std.process.Environ.Map, path: []const u8) !*Mock {
         const data = util.readFile(a, io, path, 64 << 20) orelse return error.FileNotFound;
         var lines: std.ArrayList([]const u8) = .empty;
+        var agents: std.ArrayList([]const u8) = .empty;
         var it = std.mem.splitScalar(u8, data, '\n');
         while (it.next()) |line| {
             const l = util.trimSpace(line);
             if (l.len == 0 or std.mem.startsWith(u8, l, "//")) continue;
             try lines.append(a, l);
+            const v = json.parseOrNull(a, l) orelse json.emptyObject();
+            try agents.append(a, json.str(v, "agent"));
         }
         const m = try a.create(Mock);
-        m.* = .{ .lines = lines.items, .record = util.getenv(env, "OI_MOCK_RECORD") };
+        const used = try a.alloc(bool, lines.items.len);
+        @memset(used, false);
+        m.* = .{ .lines = lines.items, .agents = agents.items, .used = used, .record = util.getenv(env, "OI_MOCK_RECORD") };
         return m;
     }
+
+    /// The `delay_ms` of the line the last `complete` consumed.
+    pub var last_delay_ms: i64 = 0;
 
     pub fn complete(m: *Mock, k: *Kernel, a: Allocator, req: Request, cb: Callbacks) Result {
         m.mu.lockUncancelable(k.io);
         defer m.mu.unlock(k.io);
+        last_delay_ms = 0;
         var res: Result = .{ .model = "mock", .content = json.emptyArray(a) };
         // recorded in Anthropic wire format so tests can assert on request shape
-        const body = (anthropic.build(a, k, k.model, .{ .value = "mock" }, req) catch return .{ .err = "out of memory" }).body;
+        const body = (anthropic.build(a, k, req.modelOf(k), .{ .value = "mock" }, req) catch return .{ .err = "out of memory" }).body;
         res.request_bytes = body.len;
         if (m.record.len > 0) appendLine(k.io, m.record, body);
         res.tokens_in = util.approxTokens(body.len);
-        if (m.next >= m.lines.len) {
-            res.err = "mock script exhausted";
-            return res;
-        }
-        const line = m.lines[m.next];
-        m.next += 1;
-        mockTurn(a, m.next, line, &res) catch {
-            res.err = std.fmt.allocPrint(a, "mock script line {d} is not valid", .{m.next}) catch "invalid mock line";
+        const idx = for (m.lines, 0..) |_, i| {
+            if (!m.used[i] and std.mem.eql(u8, m.agents[i], req.agent)) break i;
+        } else {
+            res.err = if (req.agent.len > 0)
+                std.fmt.allocPrint(a, "mock script exhausted (agent {s})", .{req.agent}) catch "mock script exhausted"
+            else
+                "mock script exhausted";
             return res;
         };
+        m.used[idx] = true;
+        m.next += 1;
+        const line = m.lines[idx];
+        mockTurn(a, m.next, line, &res) catch {
+            res.err = std.fmt.allocPrint(a, "mock script line {d} is not valid", .{idx + 1}) catch "invalid mock line";
+            return res;
+        };
+        if (json.parseOrNull(a, line)) |v| last_delay_ms = json.int(v, "delay_ms");
         // stream it like the real thing
         for (res.contentItems()) |blk| {
             if (!std.mem.eql(u8, json.str(blk, "type"), "text")) continue;

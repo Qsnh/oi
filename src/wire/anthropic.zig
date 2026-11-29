@@ -76,7 +76,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     }
     if (m.reasoning) {
         try body.object.put(a, "thinking", try json.object(a, .{ .type = "adaptive", .display = "summarized" }));
-        const effort = m.effort(k.cfg.effort);
+        const effort = m.effort(req.effortOf(k));
         if (effort.len > 0) try body.object.put(a, "output_config", try json.object(a, .{ .effort = effort }));
     }
     // Automatic breakpoint for the growing conversation tail.

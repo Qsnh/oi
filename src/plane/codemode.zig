@@ -84,7 +84,7 @@ pub fn start(p: *Plane, dc: dispatch.Ctx, input: json.Value, cont: Cont) void {
     };
     cm.* = .{ .p = p, .inst = inst, .cont = cont, .deadline_ms = util.monoMs(k.io) + k.cfg.codemode_ms };
     inst.deadline_ms = cm.deadline_ms;
-    inst.setSession(dc.sid) catch {};
+    inst.setScope(dc.scope);
     p.codemodes.append(k.gpa, cm) catch {
         _ = inst.destroy();
         k.gpa.destroy(cm);
@@ -114,7 +114,8 @@ pub fn checkDeadlines(p: *Plane) void {
         if (i >= p.codemodes.items.len) continue;
         const cm = p.codemodes.items[i];
         if (cm.posted) continue;
-        if (k.cancelled()) {
+        const cancelled = if (cm.inst.scope) |s| s.cancel.requested() else k.cancelled();
+        if (cancelled) {
             cm.finish(.failure("cancelled"));
         } else if (now > cm.deadline_ms) {
             var buf: [128]u8 = undefined;

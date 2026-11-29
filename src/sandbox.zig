@@ -12,6 +12,7 @@ const Io = std.Io;
 const util = @import("util.zig");
 const gate = @import("gate.zig");
 const Kernel = @import("Kernel.zig");
+const Scope = @import("Scope.zig");
 
 const os_tag = builtin.os.tag;
 
@@ -21,19 +22,20 @@ pub const Policy = struct {
     require: bool,
 };
 
-pub fn policyFor(k: *Kernel, a: Allocator) Allocator.Error!Policy {
+/// The sandbox policy for a command run in scope `s`: its write roots plus
+/// the temp dir, and its network setting.
+pub fn policyFor(k: *Kernel, a: Allocator, s: *const Scope) Allocator.Error!Policy {
     var roots: std.ArrayList([]const u8) = .empty;
-    try roots.append(a, try gate.canonicalPath(a, k.io, k.env, k.cfg.cwd, k.cfg.cwd));
-    for (k.cfg.write_roots.items) |r| try roots.append(a, try gate.canonicalPath(a, k.io, k.env, k.cfg.cwd, r));
+    try roots.appendSlice(a, try s.writeRoots(a));
     try roots.append(a, try gate.canonicalPath(a, k.io, k.env, "/", util.tempDir(k.env)));
-    return .{ .write_roots = roots.items, .network = k.cfg.network, .require = k.cfg.sandbox == .require };
+    return .{ .write_roots = roots.items, .network = s.network(), .require = k.cfg.sandbox == .require };
 }
 
 /// The argv that runs `argv` inside the sandbox (or `argv` itself when the
 /// sandbox is off or there is no helper).
-pub fn wrap(k: *Kernel, a: Allocator, argv: []const []const u8) Allocator.Error![]const []const u8 {
+pub fn wrap(k: *Kernel, a: Allocator, s: *const Scope, argv: []const []const u8) Allocator.Error![]const []const u8 {
     if (k.cfg.sandbox == .off or k.self_exe.len == 0 or (os_tag != .linux and !os_tag.isDarwin() and k.cfg.sandbox != .require)) return argv;
-    const pol = try policyFor(k, a);
+    const pol = try policyFor(k, a, s);
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(a, &.{ k.self_exe, "__sandbox" });
     for (pol.write_roots) |r| try out.appendSlice(a, &.{ "--write", r });
