@@ -68,6 +68,10 @@ Kernel :: struct {
 	queue:        Completion_Queue,
 	inflight:     int,
 	pump_hook:    proc(k: ^Kernel),
+	// Called while a turn waits on the model stream or on tools, so an
+	// interactive client on this thread can read keys and redraw. It must not
+	// call back into the kernel.
+	tick_hook:    proc(k: ^Kernel),
 	pending_js:   proc(k: ^Kernel) -> bool,
 
 	// Extension seams filled in by the QuickJS plane (plugins.odin). The

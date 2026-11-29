@@ -17,7 +17,7 @@ Requires the Odin compiler (pinned in `mise.toml`: `mise install`), a C compiler
 ```
 export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY, OPENCODE_API_KEY, ...
                                     # or: oi secret set <provider>   (OS keychain)
-oi                                  # interactive, scrollback-native REPL
+oi                                  # interactive full-screen terminal UI
 oi -p "fix the failing test"        # one-shot; answer on stdout, activity on stderr
 oi -c                               # continue the latest session in this directory
 oi log            oi rewind <id>    # event tree; move the head, next turn branches
@@ -29,6 +29,16 @@ oi models [query] [--refresh]       # model catalog (built-in snapshot + models.
 oi -m openai/gpt-6.2-sol            # any provider/model; -c resumes on the session's last model
 oi doctor                           # sandbox / runtime / model / credential status
 ```
+
+**The terminal UI.** `oi` opens a full-screen UI on the terminal's alternate screen. It has a header, the conversation, an input box and a status bar showing the permission mode, model, effort and session. Like ratatui, it draws each frame into a cell buffer and writes only the cells that changed. Replies render as Markdown while they stream: headings, bold, italic, code spans, lists, quotes, fenced code and rules. Tool calls show their command and the first lines of output.
+
+- **Commands.** Type `/` to open the command menu. It filters as you type: exact names first, then prefixes, then substrings, then letters in order, so `/mdl` finds `/model`. Enter runs the highlighted command. `/model`, `/effort`, `/mode`, `/resume`, `/rewind`, `/provider` and `/logout` open a picker for their argument; Tab completes and Esc closes.
+- **Providers.** `/provider` lists every provider with how it is connected: env var, config, keychain, or local. Picking an unconnected one asks for its API key without showing it, stores the key in the OS keychain, and opens `/model` on that provider. `/logout` removes a stored key.
+- **Turns.** A prompt typed while a turn runs waits in a queue. Ctrl+C or Esc twice cancels the turn. Approvals pop up above the input box and take one key: `1`/`y` allow, `2`/`a` always allow, `3`/`n`/Esc deny.
+- **Keys.** PgUp/PgDn and the mouse wheel scroll; Ctrl+O shows full tool output and thinking. Shift+Tab cycles the permission mode. Alt+Enter, Ctrl+J, or `\` then Enter inserts a newline, and pasted text stays one prompt. Up and Down move between lines, then through prompt history (kept in `<data>/history`). Ctrl+D, or Ctrl+C twice, exits; Ctrl+Z suspends. Since the UI captures the mouse, most terminals select text with Shift+drag.
+- **Command output.** stdout and stderr are captured while the UI runs, so command output and anything plugins print appear in the conversation.
+
+`/help` lists every command and key. With stdin not a terminal, `oi` reads prompts line by line instead.
 
 Flags: `-y` (auto-approve), `--read-only`, `-m/--model provider/model`, `--effort`, `--no-net`, `--sandbox auto|require|off`, `--write-root DIR`, `--plugin FILE`, `--no-plugins`. The default model is `anthropic/claude-opus-5-5` at effort `high`; see Providers below.
 
@@ -111,7 +121,7 @@ Per provider:
 
 The turn footer shows the cache-hit share, e.g. `4.0k in / 49 out · 40% cached · $0.0087`.
 
-**Switching models mid-session** (`-m`, `/model` in the REPL, ACP `session/set_model`, or `"model"` on `POST /session/{id}/prompt`) is safe. History is stored once in a canonical, Anthropic-shaped form. Each assistant turn records which API, provider and model produced it, and each adapter converts the history when it builds a request:
+**Switching models mid-session** (`-m`, `/model` in the terminal UI, ACP `session/set_model`, or `"model"` on `POST /session/{id}/prompt`) is safe. History is stored once in a canonical, Anthropic-shaped form. Each assistant turn records which API, provider and model produced it, and each adapter converts the history when it builds a request:
 
 - **Opaque reasoning** goes back only to the model that wrote it. That covers Anthropic thinking signatures and redacted thinking, OpenAI encrypted reasoning items and item ids, chat-completions reasoning fields, and Gemini thought signatures. A different model gets the visible text and tool calls, never the reasoning.
 - **Tool-call ids** are mapped deterministically per wire format (Anthropic's `[A-Za-z0-9_-]{1,64}`, OpenAI's 40-character limit), and every result follows its call.
@@ -204,7 +214,7 @@ The plugin layer is not trusted to enforce anything. Enforcement lives in the ke
 
 ## Testing
 
-`make test` runs 24 Odin unit tests and 73 end-to-end checks. The end-to-end suite uses a scripted mock provider (`OI_MOCK_SCRIPT`, with every request recorded to `OI_MOCK_RECORD`), a fake MCP server, an ACP client, the HTTP daemon, the C ABI, Landlock, replay, and a local stand-in for all four LLM wire APIs. The stand-in covers each API's round trip and same-model reasoning replay, cross-provider conversion, retries, usage and cost normalization, and the OpenCode Zen free tier.
+`make test` runs 24 Odin unit tests and 77 end-to-end checks. The end-to-end suite uses a scripted mock provider (`OI_MOCK_SCRIPT`, with every request recorded to `OI_MOCK_RECORD`), a pty-driven terminal UI session (read through a small VT emulator), a fake MCP server, an ACP client, the HTTP daemon, the C ABI, Landlock, replay, and a local stand-in for all four LLM wire APIs. The stand-in covers each API's round trip and same-model reasoning replay, cross-provider conversion, retries, usage and cost normalization, and the OpenCode Zen free tier.
 
 ## Deviations from the design draft
 

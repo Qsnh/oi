@@ -93,6 +93,7 @@ pump_until :: proc(k: ^Kernel, done: ^bool) -> bool {
 		if k.pump_hook != nil {
 			k.pump_hook(k) // drain JS microtasks, reap dead isolates, enforce deadlines
 		}
+		if k.tick_hook != nil do k.tick_hook(k)
 		if done^ {
 			return true
 		}

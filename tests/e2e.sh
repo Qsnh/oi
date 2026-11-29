@@ -348,5 +348,81 @@ check "replay runs two variants offline" '[ $rc -eq 0 ] && grep -q "model calls 
 check "replay counts policy blocks" 'grep -q "tool calls blocked *0 *1" <<<"$out"'
 check "replay reports first divergence" 'grep -q "first divergence: model call #3" <<<"$out"'
 
+# ---------------------------------------------------------------------------
+section "full-screen UI (pty)"
+W="$T/w8"; mkdir -p "$W"
+mock s9 <<'EOF'
+{"text":"Got **it**."}
+EOF
+# Drives the UI in a pty and reads the screen through a tiny VT emulator
+# (cursor moves, SGR bold, clears; all the UI emits). Types /mode, Tab opens
+# the picker, Down + Enter picks "auto"; a bracketed paste with a \r line
+# break is one prompt; the reply's **it** must be bold; Ctrl-D exits.
+out=$(cd "$W" && OI_MOCK_SCRIPT="$T/s9.jsonl" OI_MOCK_RECORD="$T/s9.rec" timeout 30 python3 -I - "$OI" <<'EOF' 2>&1
+import codecs, fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata
+W, H = 100, 30
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1]])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
+cells = [[(" ", False)] * W for _ in range(H)]
+cx = cy = 0; bold = False; pend = ""; dec = codecs.getincrementaldecoder("utf-8")("replace")
+def feed(data):
+    global cx, cy, bold, pend, cells
+    t = pend + dec.decode(data); pend = ""; i = 0
+    while i < len(t):
+        ch = t[i]
+        if ch == "\x1b":
+            m = re.compile(r"\x1b\[([0-9;?<]*)([@-~])").match(t, i)
+            if not m:
+                if len(t) - i < 32: pend = t[i:]; return
+                i += 1; continue
+            ps, f = m.group(1), m.group(2); i = m.end()
+            if f == "H":
+                r, _, c = ps.partition(";"); cy, cx = int(r or 1) - 1, int(c or 1) - 1
+            elif f == "m":
+                it = iter((ps or "0").split(";"))
+                for p in it:
+                    if p in ("0", ""): bold = False
+                    elif p == "1": bold = True
+                    elif p in ("38", "48"):
+                        if next(it, "") == "5": next(it, "")
+                        else: [next(it, "") for _ in range(3)]
+            elif f == "J" and ps == "2":
+                cells = [[(" ", False)] * W for _ in range(H)]
+            continue
+        i += 1
+        if ch in "\r\n" or ord(ch) < 32: continue
+        if 0 <= cy < H and 0 <= cx < W: cells[cy][cx] = (ch, bold)
+        cx += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+def screen(): return "\n".join("".join(c for c, _ in row) for row in cells)
+def until(s, t=10):
+    end = time.time() + t
+    while s not in screen() and time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try: feed(os.read(fd, 65536))
+            except OSError: break
+    assert s in screen(), s + "\n" + screen()
+until("type / for commands")
+for keys in (b"/mode", b"\t", b"\x1b[B", b"\r"):
+    os.write(fd, keys); time.sleep(0.15)
+until("permission mode → auto")
+print("picked-auto")
+os.write(fd, b"\x1b[200~first\rsecond\x1b[201~"); time.sleep(0.15); os.write(fd, b"\r")
+until("Got it.")
+until("1 step")
+row = next(r for r in cells if "Got it." in "".join(c for c, _ in r))
+line = "".join(c for c, _ in row); j = line.index("Got it.")
+print("bold-rendered" if row[j + 4][1] and row[j + 5][1] and not row[j][1] else "bold-missing")
+os.write(fd, b"\x04")
+_, status = os.waitpid(pid, 0)
+print("exit", os.waitstatus_to_exitcode(status))
+EOF
+)
+check "slash menu completes and picks an argument" 'grep -q "^picked-auto" <<<"$out"' "$out"
+check "pasted line breaks stay in one prompt" 'grep -q "first\\\\nsecond" "$T/s9.rec"' "$(cat "$T/s9.rec" 2>/dev/null | head -c 600)"
+check "replies render Markdown" 'grep -q "^bold-rendered" <<<"$out"' "$out"
+check "ctrl+d exits cleanly" 'grep -q "^exit 0" <<<"$out"' "$out"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ $fail -eq 0 ]

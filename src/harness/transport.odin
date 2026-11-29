@@ -117,6 +117,10 @@ http_error_message :: proc(s: Http_Stream) -> string {
 @(private = "file")
 transport_progress :: proc "c" (clientp: rawptr, dltotal, dlnow, ultotal, ulnow: curl.off_t) -> c.int {
 	k := (^Kernel)(clientp)
+	if k.tick_hook != nil {
+		context = runtime.default_context()
+		k.tick_hook(k)
+	}
 	return 1 if sync.atomic_load(&k.cancel) else 0
 }
 

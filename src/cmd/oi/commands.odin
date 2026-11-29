@@ -243,45 +243,7 @@ cmd_models :: proc(k: ^h.Kernel, rest: []string) -> int {
 			fmt.eprintfln("refreshed from models.dev → %s", h.catalog_cache_path(context.temp_allocator))
 		}
 	}
-	Row :: struct {
-		ref:  string,
-		m:    h.Model_Info,
-		cred: bool,
-	}
-	rows := make([dynamic]Row)
-	for pid, p in k.catalog.providers {
-		has_cred := false
-		for e in p.env do if os.get_env(e, context.temp_allocator) != "" do has_cred = true
-		if h.is_local_url(p.base_url) || p.api_key.env != "" || p.api_key.keychain != "" do has_cred = true
-		for id, m in p.models {
-			ref := fmt.tprintf("%s/%s", pid, id)
-			if query != "" {
-				if !strings.contains(strings.to_lower(ref, context.temp_allocator), query) && !strings.contains(strings.to_lower(m.name, context.temp_allocator), query) do continue
-			} else if !all && !has_cred && pid != k.model.provider {
-				continue
-			}
-			if m.api == .Unsupported do continue
-			append(&rows, Row{ref, m, has_cred})
-		}
-	}
-	// first-party providers and the main gateways first, then everything else
-	rank :: proc(pid: string) -> int {
-		switch pid {
-		case "anthropic": return 0
-		case "openai":    return 1
-		case "google":    return 2
-		case "opencode":  return 3
-		case "openrouter": return 4
-		case "xai", "mistral", "deepseek", "groq": return 5
-		case "ollama", "lmstudio": return 6
-		}
-		return 10
-	}
-	slice.sort_by(rows[:], proc(a, b: Row) -> bool {
-		ra, rb := rank(a.m.provider), rank(b.m.provider)
-		if ra != rb do return ra < rb
-		return a.ref < b.ref
-	})
+	rows := model_rows(k, query, all, h.keychain_accounts(context.temp_allocator)[:])
 	if len(rows) == 0 {
 		fmt.eprintln("no models match (providers with a key in the environment are shown by default; --all for everything)")
 		return 1
@@ -294,4 +256,71 @@ cmd_models :: proc(k: ^h.Kernel, rest: []string) -> int {
 	}
 	if !all && query == "" do fmt.eprintln("\x1b[2m(showing providers with credentials; `oi models <query>` searches everything, --all lists all)\x1b[0m")
 	return 0
+}
+
+Model_Row :: struct {
+	ref:  string,
+	m:    h.Model_Info,
+	cred: bool,
+}
+
+// Catalog models matching `query`, first-party providers first. With no query
+// and !all, only providers with a credential (and the current one) are listed.
+model_rows :: proc(k: ^h.Kernel, query: string, all: bool, keyed: []string) -> [dynamic]Model_Row {
+	rows := make([dynamic]Model_Row)
+	for pid, p in k.catalog.providers {
+		has_cred := provider_status(p, keyed).connected
+		for id, m in p.models {
+			ref := fmt.tprintf("%s/%s", pid, id)
+			if query != "" {
+				if !strings.contains(strings.to_lower(ref, context.temp_allocator), query) && !strings.contains(strings.to_lower(m.name, context.temp_allocator), query) do continue
+			} else if !all && !has_cred && pid != k.model.provider {
+				continue
+			}
+			if m.api == .Unsupported do continue
+			append(&rows, Model_Row{ref, m, has_cred})
+		}
+	}
+	slice.sort_by(rows[:], proc(a, b: Model_Row) -> bool {
+		ra, rb := provider_rank(a.m.provider), provider_rank(b.m.provider)
+		if ra != rb do return ra < rb
+		return a.ref < b.ref
+	})
+	return rows
+}
+
+// First-party providers and the main gateways first, then everything else.
+provider_rank :: proc(pid: string) -> int {
+	switch pid {
+	case "anthropic": return 0
+	case "openai":    return 1
+	case "google":    return 2
+	case "opencode":  return 3
+	case "openrouter": return 4
+	case "xai", "mistral", "deepseek", "groq": return 5
+	case "ollama", "lmstudio": return 6
+	}
+	return 10
+}
+
+Provider_Status :: struct {
+	connected: bool,
+	how:       string, // where the credential comes from, or why none is needed
+}
+
+// How a provider authenticates right now, in credential_resolve's order.
+// `keyed` lists keychain accounts (keychain_accounts); on macOS it is empty,
+// so keychain keys show up only once checked by name.
+provider_status :: proc(p: ^h.Provider_Info, keyed: []string) -> Provider_Status {
+	if p.api_key.env != "" {
+		if os.get_env(p.api_key.env, context.temp_allocator) != "" do return {true, p.api_key.env}
+		return {false, fmt.tprintf("config expects $%s", p.api_key.env)}
+	}
+	if p.api_key.keychain != "" && slice.contains(keyed, p.api_key.keychain) do return {true, "keychain"}
+	if p.id == "anthropic" && os.get_env("ANTHROPIC_AUTH_TOKEN", context.temp_allocator) != "" do return {true, "ANTHROPIC_AUTH_TOKEN"}
+	for e in p.env do if os.get_env(e, context.temp_allocator) != "" do return {true, e}
+	if slice.contains(keyed, p.id) do return {true, "keychain"}
+	if p.id != "opencode" && h.is_local_url(p.base_url) do return {true, "local, no key needed"}
+	if p.id == "opencode" do return {false, "free models work without a key"}
+	return {}
 }

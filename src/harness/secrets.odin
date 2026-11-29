@@ -191,3 +191,32 @@ keychain_set :: proc(name, value: string) -> bool {
 		return state.success
 	}
 }
+
+keychain_delete :: proc(name: string) -> bool {
+	cmd: []string
+	when ODIN_OS == .Darwin {
+		cmd = {"security", "delete-generic-password", "-s", "oi", "-a", name}
+	} else {
+		cmd = {"secret-tool", "clear", "service", "oi", "account", name}
+	}
+	state, _, _, err := os.process_exec(os.Process_Desc{command = cmd}, context.temp_allocator)
+	return err == nil && state.success
+}
+
+// Account names stored under service "oi", from one keychain query. Linux
+// only: macOS has no cheap listing, so callers there check names one by one.
+keychain_accounts :: proc(allocator := context.allocator) -> [dynamic]string {
+	out := make([dynamic]string, allocator)
+	when ODIN_OS != .Darwin {
+		state, stdout, stderr, err := os.process_exec(os.Process_Desc{command = {"secret-tool", "search", "--all", "service", "oi"}}, context.temp_allocator)
+		if err != nil || !state.success do return out
+		// secret-tool prints attributes to stderr and secrets to stdout
+		_ = stdout
+		for line in strings.split_lines(string(stderr), context.temp_allocator) {
+			if strings.has_prefix(line, "attribute.account = ") {
+				append(&out, strings.clone(strings.trim_space(line[len("attribute.account = "):]), allocator))
+			}
+		}
+	}
+	return out
+}

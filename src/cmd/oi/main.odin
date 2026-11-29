@@ -5,6 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
+import "core:time"
 import h "../../harness"
 
 VERSION :: "0.1.0"
@@ -12,7 +13,7 @@ VERSION :: "0.1.0"
 USAGE :: `oi — a single-binary coding agent harness (Odin kernel + quickjs-ng plane)
 
 usage:
-  oi [flags]                      interactive session (scrollback-native REPL)
+  oi [flags]                      interactive session (full-screen terminal UI)
   oi [flags] -p "prompt"          one-shot: run a turn, print the answer, exit
   oi sessions                     list recent sessions
   oi log [session]                show a session's event tree (● on head path, ◉ head)
@@ -42,6 +43,7 @@ flags:
 `
 
 g_kernel: ^h.Kernel
+g_need_key: string // set by /provider when a key must be entered
 g_busy: bool
 
 Cli :: struct {
@@ -49,7 +51,9 @@ Cli :: struct {
 	at_bol:     bool,
 	in_think:   bool,
 	quiet:      bool,
+	sink_id:    int,
 	last_call:  string, // tool id of the most recent Tool_Call line
+	md:         Md,     // Markdown renderer for replies on a terminal
 }
 
 main :: proc() {
@@ -161,7 +165,8 @@ run :: proc(args: []string) -> int {
 	cli := new(Cli)
 	cli.tty = bool(posix.isatty(posix.STDOUT_FILENO))
 	cli.at_bol = true
-	h.kernel_subscribe(k, cli_sink, cli)
+	md_init(&cli.md)
+	cli.sink_id = h.kernel_subscribe(k, cli_sink, cli)
 	if e := h.plane_start(k); e != "" {
 		fmt.eprintln("oi:", e)
 		return 1
@@ -252,13 +257,12 @@ on_sigint :: proc "c" (sig: posix.Signal) {
 // ---- REPL ---------------------------------------------------------------------------
 
 repl :: proc(k: ^h.Kernel, cli: ^Cli, sid_in: string) -> int {
-	sid := sid_in
-	fmt.eprintfln("\x1b[1moi\x1b[0m %s · %s · %v · sandbox: %s", VERSION, k.cfg.model, k.cfg.mode, k.cfg.sandbox == .Off ? "off" : h.sandbox_describe())
-	if sid != "" {
-		info, _ := h.session_get(&k.store, sid)
-		fmt.eprintfln("resumed %s (%d events) — /tree to inspect, /rewind <id> to branch", info.id, info.n_events)
+	if bool(posix.isatty(posix.STDIN_FILENO)) && bool(posix.isatty(posix.STDERR_FILENO)) {
+		if code, ok := tui_run(k, cli, sid_in); ok do return code
 	}
-	fmt.eprintln("\x1b[2m/help for commands · Ctrl-C cancels a turn · Ctrl-D exits\x1b[0m")
+	// stdin is not a terminal: a plain line loop
+	sid := sid_in
+	print_banner(k, sid)
 	reader: Line_Reader
 	for {
 		fmt.eprint("\x1b[1;32m› \x1b[0m")
@@ -271,6 +275,15 @@ repl :: proc(k: ^h.Kernel, cli: ^Cli, sid_in: string) -> int {
 		if line == "" do continue
 		if strings.has_prefix(line, "/") {
 			if repl_command(k, &sid, line) do return 0
+			if g_need_key != "" {
+				fmt.eprintfln("run `oi secret set %s` to store its API key (reads stdin)", g_need_key)
+				delete(g_need_key)
+				g_need_key = ""
+			}
+			if g_next_draft != "" {
+				delete(g_next_draft)
+				g_next_draft = ""
+			}
 			continue
 		}
 		if sid == "" {
@@ -281,6 +294,7 @@ repl :: proc(k: ^h.Kernel, cli: ^Cli, sid_in: string) -> int {
 			}
 			sid = s
 		}
+		start := time.tick_now()
 		sync.atomic_store(&g_busy, true)
 		res := h.kernel_prompt(k, sid, line)
 		sync.atomic_store(&g_busy, false)
@@ -289,30 +303,55 @@ repl :: proc(k: ^h.Kernel, cli: ^Cli, sid_in: string) -> int {
 			cli.at_bol = true
 		}
 		if res.err != "" do fmt.eprintfln("\x1b[31merror: %s\x1b[0m", res.err)
-		if u := usage_suffix(res); u != "" do fmt.eprintfln("\x1b[2m[%s%s]\x1b[0m", k.cfg.model, u)
 		if res.stop_reason == "cancelled" do fmt.eprintln("\x1b[33m[cancelled]\x1b[0m")
+		secs := time.duration_seconds(time.tick_since(start))
+		fmt.eprintfln("\x1b[2m%s · %d step%s · %.1fs%s\x1b[0m\n", k.cfg.model, res.steps, res.steps == 1 ? "" : "s", secs, usage_suffix(res))
 		free_all(context.temp_allocator)
 	}
 }
 
+print_banner :: proc(k: ^h.Kernel, sid: string) {
+	sandbox := k.cfg.sandbox == .Off ? "off" : h.sandbox_describe()
+	fmt.eprintfln("\x1b[1;36m●\x1b[0m \x1b[1moi\x1b[0m %s  \x1b[2m%s · %s · sandbox: %s\x1b[0m", VERSION, k.cfg.model, mode_name(k.cfg.mode), sandbox)
+	if sid != "" {
+		info, _ := h.session_get(&k.store, sid)
+		fmt.eprintfln("  \x1b[2mresumed %s · %d events · %s\x1b[0m", info.id, info.n_events, h.first_line(info.title, 60))
+	}
+	fmt.eprintln("\x1b[2m/help for commands · Ctrl-C cancels a turn · Ctrl-D exits\x1b[0m")
+	fmt.eprintln()
+}
+
+HELP_KEYS :: `
+  enter              send · alt+enter, ctrl+j, or \ then enter for a newline
+  /                  command menu: type to filter, ↑↓ move, tab complete, enter run
+  ↑ ↓                move between lines, then through earlier prompts
+  pgup pgdn, wheel   scroll the conversation          ctrl+o   full tool output and thinking
+  shift+tab          cycle the permission mode: ask → auto → read-only
+  ctrl+c             clear the draft · cancel a running turn · twice to exit
+  esc esc            clear the draft, or cancel a running turn
+  ctrl+d             exit             ctrl+l   redraw             ctrl+z   suspend
+  typing during a turn queues the prompt for when it ends`
+
 // Returns true when the REPL should exit.
 repl_command :: proc(k: ^h.Kernel, sid: ^string, line: string) -> bool {
 	parts := strings.fields(line, context.temp_allocator)
-	switch parts[0] {
-	case "/exit", "/quit":
+	cmd := find_command(parts[0][1:])
+	if cmd == nil {
+		fmt.eprintfln("unknown command %s (/help lists them)", parts[0])
+		return false
+	}
+	arg := len(parts) > 1 ? parts[1] : ""
+	switch cmd.name {
+	case "exit":
 		return true
-	case "/help":
-		fmt.eprintln(`/tree              show this session's event tree
-/rewind <event>    move the head back; your next message branches from there
-/new               start a new session
-/session           show the current session id
-/tools             list the tools the model can see right now
-/plugins           list loaded plugins
-/reload            hot-reload all plugins (unload sweeps every effect they registered)
-/model [provider/model]  show or switch the model (history is converted per provider)
-/mode ask|auto|read-only
-/exit`)
-	case "/tree":
+	case "help":
+		fmt.eprintln("\x1b[1mcommands\x1b[0m")
+		for c in SLASH_COMMANDS {
+			name := fmt.tprintf("/%s %s", c.name, c.args)
+			fmt.eprintfln("  \x1b[36m%-28s\x1b[0m %s", name, c.desc)
+		}
+		fmt.eprintfln("\x1b[1mkeys\x1b[0m\x1b[2m%s\x1b[0m", HELP_KEYS)
+	case "tree":
 		if sid^ == "" {
 			fmt.eprintln("no session yet")
 			return false
@@ -320,59 +359,163 @@ repl_command :: proc(k: ^h.Kernel, sid: ^string, line: string) -> bool {
 		b := strings.builder_make(context.temp_allocator)
 		h.render_tree(k, sid^, &b)
 		fmt.eprint(strings.to_string(b))
-	case "/rewind":
-		if len(parts) < 2 || sid^ == "" {
+	case "rewind":
+		if arg == "" || sid^ == "" {
 			fmt.eprintln("usage: /rewind <event-id>")
 			return false
 		}
-		ev, ok := h.event_get(&k.store, parts[1])
+		ev, ok := h.event_get(&k.store, arg)
 		if !ok || ev.session_id != sid^ {
-			fmt.eprintfln("no event %s in this session", parts[1])
+			fmt.eprintfln("no event %s in this session", arg)
 			return false
 		}
 		h.session_set_head(&k.store, sid^, ev.id)
 		fmt.eprintfln("head → %s (%s). The next message starts a new branch.", h.short_id(ev.id), ev.kind)
-	case "/new":
+	case "new":
 		sid^ = ""
 		fmt.eprintln("new session")
-	case "/session":
-		fmt.eprintln(sid^ if sid^ != "" else "(no session yet)")
-	case "/model":
-		if len(parts) < 2 {
+	case "resume":
+		if arg == "" {
+			fmt.eprintln("usage: /resume <session>  (type /resume and a space to pick one)")
+			return false
+		}
+		info, ok := h.session_get(&k.store, arg)
+		if !ok {
+			fmt.eprintfln("no session %s", arg)
+			return false
+		}
+		sid^ = strings.clone(info.id)
+		if ref := h.session_last_model(k, info.id); ref != "" && ref != k.cfg.model && k.mock == nil {
+			h.kernel_set_model(k, ref)
+		}
+		fmt.eprintfln("resumed %s · %d events · %s · %s", info.id, info.n_events, h.first_line(info.title, 60), k.cfg.model)
+	case "status":
+		m := k.model
+		fmt.eprintfln("session   %s", sid^ if sid^ != "" else "(new; created by the first message)")
+		fmt.eprintfln("model     %s · %s · context %s · max out %s%s", k.cfg.model, h.WIRE_API_NAMES[m.api], human_tokens(i64(m.context_window)), human_tokens(i64(m.max_output)), m.reasoning ? " · reasoning" : "")
+		if eff := h.model_effort(m, k.cfg.effort); eff != "" do fmt.eprintfln("effort    %s", eff)
+		fmt.eprintfln("mode      %s", mode_name(k.cfg.mode))
+		fmt.eprintfln("sandbox   %s%s", k.cfg.sandbox == .Off ? "off" : h.sandbox_describe(), k.cfg.network ? "" : " · no network")
+		fmt.eprintfln("cwd       %s", k.cfg.cwd)
+	case "provider":
+		provider_command(k, arg)
+	case "logout":
+		id := arg if arg != "" else k.model.provider
+		if h.keychain_delete(id) {
+			keychain_invalidate()
+			k.cred = {}
+			fmt.eprintfln("removed the %s key from the OS keychain", id)
+		} else {
+			fmt.eprintfln("no %s key in the OS keychain (keys from environment variables or config stay)", id)
+		}
+	case "model":
+		if arg == "" {
 			m := k.model
 			fmt.eprintfln("%s · %s · %s · context %d · max out %d%s", k.cfg.model, h.WIRE_API_NAMES[m.api], m.base_url, m.context_window, m.max_output, m.reasoning ? " · reasoning" : "")
 			return false
 		}
-		if e := h.kernel_set_model(k, parts[1]); e != "" {
+		if e := h.kernel_set_model(k, arg); e != "" {
 			fmt.eprintln(e)
 			return false
 		}
 		fmt.eprintfln("model → %s (%s)", k.cfg.model, h.WIRE_API_NAMES[k.model.api])
-	case "/mode":
-		if len(parts) == 2 {
-			if m, ok := h.parse_mode(parts[1]); ok {
-				k.cfg.mode = m
-				fmt.eprintfln("permission mode: %v", m)
-				return false
-			}
+	case "effort":
+		if arg == "" {
+			eff := h.model_effort(k.model, k.cfg.effort)
+			fmt.eprintfln("effort: %s", eff if eff != "" else "(this model does not reason)")
+			return false
+		}
+		known := false
+		for l in EFFORT_LEVELS do if l == arg do known = true
+		if !known {
+			fmt.eprintln("usage: /effort none|minimal|low|medium|high|xhigh|max")
+			return false
+		}
+		k.cfg.effort = strings.clone(arg)
+		eff := h.model_effort(k.model, k.cfg.effort)
+		if eff == "" {
+			fmt.eprintfln("effort → %s (%s does not reason; applies when you switch models)", arg, k.cfg.model)
+		} else if eff != arg {
+			fmt.eprintfln("effort → %s (%s accepts %s)", arg, k.cfg.model, eff)
+		} else {
+			fmt.eprintfln("effort → %s", eff)
+		}
+	case "mode":
+		if arg == "" {
+			fmt.eprintfln("permission mode: %s", mode_name(k.cfg.mode))
+			return false
+		}
+		if m, ok := h.parse_mode(arg); ok {
+			k.cfg.mode = m
+			fmt.eprintfln("permission mode → %s", mode_name(m))
+			return false
 		}
 		fmt.eprintln("usage: /mode ask|auto|read-only")
-	case "/tools":
+	case "tools":
 		info, _ := h.session_get(&k.store, sid^)
 		path := h.event_path(&k.store, info.head, context.temp_allocator)
 		for t in h.active_tools(k, path[:]) {
 			fmt.eprintfln("  %-28s %s", h.obj_str(t, "name"), h.first_line(h.obj_str(t, "description"), 70))
 		}
-	case "/plugins":
+	case "plugins":
 		h.plane_list_plugins(k)
-	case "/reload":
+	case "reload":
 		if e := h.plane_reload(k, sid^); e != "" {
 			fmt.eprintln("reload failed:", e)
 		}
-	case:
-		fmt.eprintfln("unknown command %s (/help)", parts[0])
 	}
 	return false
+}
+
+provider_command :: proc(k: ^h.Kernel, id: string) {
+	if id == "" {
+		p := h.catalog_provider(&k.catalog, k.model.provider)
+		st := provider_status(p, keychain_cached())
+		fmt.eprintfln("provider: %s · %s", p.id, st.connected ? fmt.tprintf("connected via %s", st.how) : "not connected")
+		fmt.eprintln("type /provider and a space to pick another")
+		return
+	}
+	p, ok := k.catalog.providers[id]
+	if !ok || p.api == .Unsupported {
+		fmt.eprintfln("unknown provider %s (`oi models --refresh` updates the catalog)", id)
+		return
+	}
+	name := p.name if p.name != "" else p.id
+	st := provider_status(p, keychain_cached())
+	if !st.connected && ODIN_OS == .Darwin {
+		if _, found := h.keychain_get(p.id, context.temp_allocator); found do st = {true, "keychain"}
+	}
+	switch {
+	case st.connected:
+		fmt.eprintfln("%s is connected via %s", name, st.how)
+	case p.api_key.env != "":
+		fmt.eprintfln("%s: your config reads the key from $%s; set it and restart oi", name, p.api_key.env)
+		return
+	case:
+		g_need_key = strings.clone(p.id) // the UI asks for the key, then calls provider_save_key
+		return
+	}
+	g_next_draft = fmt.aprintf("/model %s/", p.id) // open the model picker on this provider
+}
+
+provider_key_hint :: proc(p: ^h.Provider_Info) -> string {
+	hint := fmt.tprintf("stored in the OS keychain as \"%s\"", p.id)
+	if len(p.env) > 0 do hint = fmt.tprintf("%s; or set %s instead", hint, strings.join(p.env, " or ", context.temp_allocator))
+	if p.id == "opencode" do hint = fmt.tprintf("%s · free models work without one", hint)
+	return hint
+}
+
+provider_save_key :: proc(k: ^h.Kernel, id, key: string) {
+	p := k.catalog.providers[id]
+	name := p.name if p.name != "" else p.id
+	if !h.keychain_set(id, key) {
+		fmt.eprintfln("could not write to the OS keychain (is secret-tool / security installed?)%s", len(p.env) > 0 ? fmt.tprintf("; set %s instead", p.env[0]) : "")
+		return
+	}
+	keychain_invalidate()
+	k.cred = {}
+	fmt.eprintfln("%s connected · key stored in the OS keychain", name)
+	g_next_draft = fmt.aprintf("/model %s/", id)
 }
 
 Line_Reader :: struct {
@@ -412,6 +555,14 @@ index_nl :: proc(b: []u8) -> int {
 	return -1
 }
 
+// Prints any reply text the Markdown renderer is holding back.
+md_flush :: proc(cli: ^Cli) {
+	if !cli.tty do return
+	out, mid := md_finish(&cli.md)
+	if out != "" do fmt.print(out, flush = true)
+	if out != "" || mid do cli.at_bol = !mid
+}
+
 // ---- rendering ----------------------------------------------------------------------
 
 cli_sink :: proc(user: rawptr, u: h.Update) {
@@ -419,6 +570,7 @@ cli_sink :: proc(user: rawptr, u: h.Update) {
 	dim := cli.tty ? "\x1b[2m" : ""
 	reset := cli.tty ? "\x1b[0m" : ""
 	end_think :: proc(cli: ^Cli) {
+		md_flush(cli)
 		if cli.in_think {
 			fmt.eprint("\x1b[0m\n")
 			cli.in_think = false
@@ -426,12 +578,21 @@ cli_sink :: proc(user: rawptr, u: h.Update) {
 	}
 	switch u.kind {
 	case .Text:
-		end_think(cli)
-		fmt.print(u.text, flush = true)
-		if len(u.text) > 0 do cli.at_bol = u.text[len(u.text) - 1] == '\n'
+		if cli.in_think {
+			fmt.eprint("\x1b[0m\n")
+			cli.in_think = false
+		}
+		if !cli.tty {
+			fmt.print(u.text, flush = true)
+			if len(u.text) > 0 do cli.at_bol = u.text[len(u.text) - 1] == '\n'
+			return
+		}
+		fmt.print(md_feed(&cli.md, u.text), flush = true)
+		cli.at_bol = !cli.md.col
 	case .Thinking:
 		if !cli.tty do return
 		if !cli.in_think {
+			md_flush(cli)
 			fmt.eprint("\x1b[2;3m")
 			cli.in_think = true
 		}
@@ -442,7 +603,7 @@ cli_sink :: proc(user: rawptr, u: h.Update) {
 			fmt.println()
 			cli.at_bol = true
 		}
-		fmt.eprintfln("%s●%s %s %s%s%s", cli.tty ? "\x1b[36m" : "", reset, u.tool_name, dim, h.first_line(u.text, 120), reset)
+		fmt.eprintfln("%s●%s %s%s%s %s%s%s", cli.tty ? "\x1b[36m" : "", reset, cli.tty ? "\x1b[1m" : "", u.tool_name, reset, dim, h.first_line(u.text, 120), reset)
 		delete(cli.last_call)
 		cli.last_call = strings.clone(u.tool_id)
 	case .Tool_Result:
@@ -473,6 +634,7 @@ cli_sink :: proc(user: rawptr, u: h.Update) {
 
 cli_ask :: proc(user: rawptr, sid, tool, summary: string) -> h.Ask_Answer {
 	cli := (^Cli)(user)
+	md_flush(cli)
 	if cli.in_think {
 		fmt.eprint("\x1b[0m\n")
 		cli.in_think = false
@@ -480,6 +642,11 @@ cli_ask :: proc(user: rawptr, sid, tool, summary: string) -> h.Ask_Answer {
 	tty, err := os.open("/dev/tty", {.Read, .Write})
 	if err != nil do return .No
 	defer os.close(tty)
+	if !cli.at_bol {
+		fmt.println()
+		cli.at_bol = true
+	}
+	if ans, ok := ask_raw(tty, tool, summary); ok do return ans
 	fmt.fprintf(tty, "\x1b[1;33m? allow\x1b[0m %s  \x1b[2m[y]es / [n]o / [a]lways %s\x1b[0m ", summary, tool)
 	buf: [64]u8
 	n, _ := os.read(tty, buf[:])
