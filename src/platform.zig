@@ -7,6 +7,17 @@ const Io = std.Io;
 
 const is_windows = builtin.os.tag == .windows;
 
+/// The environment helper programs inherit (clipboard, keychain, browser,
+/// updater): the process environment minus what no child may see, such as
+/// the terminal's `OSC7577_TOKEN`. Null: the process environment as is.
+/// Shell, MCP and hook children get `Kernel.child_env` instead.
+pub var inherited_env: ?*const std.process.Environ.Map = null;
+
+pub fn pid() i64 {
+    if (is_windows) return std.os.windows.GetCurrentProcessId();
+    return std.c.getpid();
+}
+
 /// The argv the bash tool runs `cmd` with. On Windows: Git for Windows'
 /// bash when installed (models write bash), else PowerShell.
 pub fn shellArgv(a: Allocator, io: Io, env: *const std.process.Environ.Map, cmd: []const u8) Allocator.Error![]const []const u8 {
@@ -50,9 +61,9 @@ fn findBash(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?[]const 
 pub fn killTree(a: Allocator, io: Io, child: *std.process.Child) void {
     const id = child.id orelse return;
     if (is_windows) {
-        const pid = win32.GetProcessId(id);
-        const pid_s = std.fmt.allocPrint(a, "{d}", .{pid}) catch return;
-        if (std.process.run(a, io, .{ .argv = &.{ "taskkill", "/F", "/T", "/PID", pid_s } })) |_| {} else |_| {}
+        const child_pid = win32.GetProcessId(id);
+        const pid_s = std.fmt.allocPrint(a, "{d}", .{child_pid}) catch return;
+        if (std.process.run(a, io, .{ .argv = &.{ "taskkill", "/F", "/T", "/PID", pid_s }, .environ_map = inherited_env })) |_| {} else |_| {}
     } else {
         _ = std.c.kill(-id, .KILL);
         _ = std.c.kill(id, .KILL);

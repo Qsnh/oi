@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
+const platform = @import("platform.zig");
 
 pub const Secret = struct {
     name: []const u8,
@@ -153,7 +154,7 @@ pub fn keychainGet(a: Allocator, io: Io, name: []const u8) ?[]const u8 {
         &.{ "security", "find-generic-password", "-s", "oi", "-a", name, "-w" }
     else
         &.{ "secret-tool", "lookup", "service", "oi", "account", name };
-    const r = std.process.run(a, io, .{ .argv = argv }) catch return null;
+    const r = std.process.run(a, io, .{ .argv = argv, .environ_map = platform.inherited_env }) catch return null;
     if (!(r.term == .exited and r.term.exited == 0)) return null;
     const v = std.mem.trimEnd(u8, r.stdout, "\r\n");
     return if (v.len > 0) v else null;
@@ -163,12 +164,13 @@ pub fn keychainSet(a: Allocator, io: Io, name: []const u8, value: []const u8) bo
     if (file_store.path()) |p| return file_store.set(a, io, p, name, value);
     if (is_windows) return win.set(a, name, value);
     if (is_darwin) {
-        const r = std.process.run(a, io, .{ .argv = &.{ "security", "add-generic-password", "-U", "-s", "oi", "-a", name, "-w", value } }) catch return false;
+        const r = std.process.run(a, io, .{ .argv = &.{ "security", "add-generic-password", "-U", "-s", "oi", "-a", name, "-w", value }, .environ_map = platform.inherited_env }) catch return false;
         return r.term == .exited and r.term.exited == 0;
     }
     const label = std.fmt.allocPrint(a, "oi: {s}", .{name}) catch return false;
     var child = std.process.spawn(io, .{
         .argv = &.{ "secret-tool", "store", "--label", label, "service", "oi", "account", name },
+        .environ_map = platform.inherited_env,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -190,7 +192,7 @@ pub fn keychainDelete(a: Allocator, io: Io, name: []const u8) bool {
         &.{ "security", "delete-generic-password", "-s", "oi", "-a", name }
     else
         &.{ "secret-tool", "clear", "service", "oi", "account", name };
-    const r = std.process.run(a, io, .{ .argv = argv }) catch return false;
+    const r = std.process.run(a, io, .{ .argv = argv, .environ_map = platform.inherited_env }) catch return false;
     return r.term == .exited and r.term.exited == 0;
 }
 
@@ -201,7 +203,7 @@ pub fn keychainAccounts(a: Allocator, io: Io) []const []const u8 {
     if (file_store.path()) |p| return file_store.accounts(a, io, p);
     if (is_windows) return win.accounts(a);
     if (is_darwin) return &.{};
-    const r = std.process.run(a, io, .{ .argv = &.{ "secret-tool", "search", "--all", "service", "oi" } }) catch return &.{};
+    const r = std.process.run(a, io, .{ .argv = &.{ "secret-tool", "search", "--all", "service", "oi" }, .environ_map = platform.inherited_env }) catch return &.{};
     if (!(r.term == .exited and r.term.exited == 0)) return &.{};
     // secret-tool prints attributes to stderr and secrets to stdout
     var out: std.ArrayList([]const u8) = .empty;

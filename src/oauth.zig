@@ -23,6 +23,7 @@ const util = @import("util.zig");
 const secrets = @import("secrets.zig");
 const Kernel = @import("Kernel.zig");
 const mhttp = @import("plane/mcp_http.zig");
+const platform = @import("platform.zig");
 
 const metadata_timeout_ms = 15_000;
 const token_timeout_ms = 30_000;
@@ -512,7 +513,7 @@ pub fn openBrowser(io: Io, url: []const u8) void {
         .macos => &.{ "open", url },
         else => &.{ "xdg-open", url },
     };
-    _ = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch {};
+    _ = std.process.spawn(io, .{ .argv = argv, .environ_map = platform.inherited_env, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch {};
 }
 
 /// Waits (at most five minutes) for the browser to arrive at `path` on

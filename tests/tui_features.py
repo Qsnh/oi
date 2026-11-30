@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Drives the full-screen UI in a pty for the harness features: the approval
 popup's diff and "always" rule, kernel commands in the / menu, the @ file
-picker, and an image attached by pasting its path."""
-import codecs, fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata
+picker, an image attached by pasting its path, and the status (OSC 7501) and
+resume (OSC 7577) reports the terminal receives."""
+import base64, codecs, fcntl, hashlib, os, pty, re, select, struct, sys, termios, time, unicodedata
 
 W, H = 110, 40
 oi, png = sys.argv[1], sys.argv[2]
+TOKEN = "test-token-0123456789abcdef"
+os.environ["OSC7577_TOKEN"] = TOKEN
 pid, fd = pty.fork()
 if pid == 0:
     os.execv(oi, [oi])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
 cells = [[" "] * W for _ in range(H)]
 cx = cy = 0; pend = ""; dec = codecs.getincrementaldecoder("utf-8")("replace")
+raw = bytearray()
 
 def feed(data):
     global cx, cy, pend, cells
+    raw.extend(data)
     t = pend + dec.decode(data); pend = ""; i = 0
     while i < len(t):
         ch = t[i]
@@ -81,5 +86,33 @@ until("Edited", 15)
 until("done", 15)
 print("approved-always")
 keys(b"\x04")
+while True:  # the reports sent on the way out
+    try: data = os.read(fd, 65536)
+    except OSError: break
+    if not data: break
+    feed(data)
 _, status = os.waitpid(pid, 0)
 print("exit", os.waitstatus_to_exitcode(status))
+
+def b64(v): return base64.b64decode(v + "=" * (-len(v) % 4)).decode()
+def fields(body): return dict(p.split("=", 1) for p in body.split(":"))
+osc = [(m.group(1).decode(), m.group(2).decode()) for m in re.finditer(rb"\x1b\](7501|7577);([^\x07]*)\x07", raw)]
+status = [fields(b) for n, b in osc if n == "7501"]
+root = [f for f in status if "id" not in f]
+states = [f["state"] + ("/" + f["kind"] if "kind" in f else "") for f in root]
+assert all(f.get("app") == "oi" for f in status), status
+assert "working" in states and "blocked/permission" in states and "done" in states, states
+assert states.index("working") < states.index("blocked/permission") < states.index("done"), states
+assert any(b64(f.get("msg", "")) == "Allow edit?" for f in root), root
+assert states[-1] == "idle", states
+print("status-reported")
+resumes = [b for n, b in osc if n == "7577"]
+for b in resumes:  # every report is sealed with the token
+    body, _, mac = b.rpartition(":mac=")
+    assert mac == hashlib.sha256((body + ":" + TOKEN).encode()).hexdigest(), b
+cmds = [[b64(x) for x in fields(b)["argv"].split(",")] for b in resumes if "argv=" in b]
+assert cmds and os.path.isabs(cmds[0][0]) and "-s" not in cmds[0], cmds
+assert cmds[-1][-2] == "-s" and cmds[-1][-1].startswith("s_"), cmds
+assert b64(fields(resumes[-2])["cwd"]) == os.getcwd(), resumes
+assert "clear=1" in resumes[-1], resumes
+print("resume-reported")

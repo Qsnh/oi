@@ -153,10 +153,7 @@ pub fn run(k: *Kernel, port: u16) u8 {
     }
 }
 
-fn pid() i64 {
-    if (builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
-    return std.c.getpid();
-}
+const pid = @import("platform.zig").pid;
 
 /// Writes `data` to `path`, readable by the owner only.
 fn writePrivate(io: Io, dir: []const u8, path: []const u8, data: []const u8) !void {

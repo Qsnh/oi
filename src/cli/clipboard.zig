@@ -11,7 +11,7 @@ const util = oi.util;
 const media = oi.media;
 
 fn run(a: Allocator, io: Io, argv: []const []const u8) ?[]const u8 {
-    const r = std.process.run(a, io, .{ .argv = argv, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(64 << 10) }) catch return null;
+    const r = std.process.run(a, io, .{ .argv = argv, .environ_map = oi.platform.inherited_env, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(64 << 10) }) catch return null;
     switch (r.term) {
         .exited => |c| if (c != 0) return null,
         else => return null,

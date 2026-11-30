@@ -17,6 +17,7 @@ const scr = @import("screen.zig");
 const Md = @import("markdown.zig");
 const repl = @import("repl.zig");
 const clipboard = @import("clipboard.zig");
+const osc = @import("osc.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Kernel = oi.Kernel;
@@ -709,6 +710,31 @@ const Captured = struct {
     }
 };
 
+/// What the terminal was last told about this program (see osc.zig).
+const Report = struct {
+    /// The root status report last sent; only a change is sent again.
+    last: osc.StatusBuf = undefined,
+    last_len: usize = 0,
+    /// How the last turn ended, shown while the prompt waits.
+    outcome: osc.State = .idle,
+    /// The error an `error` outcome reports (gpa).
+    outcome_msg: std.ArrayList(u8) = .empty,
+    /// The terminal's OSC 7577 token; "" sends no resume reports.
+    token: []const u8 = "",
+    /// The command that starts the UI again; the session flag is added.
+    cmd: []const []const u8 = &.{},
+    /// The session the last resume report named (gpa); null before the first.
+    sid: ?[]const u8 = null,
+    /// The terminal went away: its resume record stays.
+    tty_gone: bool = false,
+
+    fn setOutcome(r: *Report, gpa: Allocator, state: osc.State, msg: []const u8) void {
+        r.outcome = state;
+        r.outcome_msg.clearRetainingCapacity();
+        r.outcome_msg.appendSlice(gpa, util.firstLine(msg, 400)) catch {};
+    }
+};
+
 pub const Ui = struct {
     k: *Kernel,
     gpa: Allocator,
@@ -787,6 +813,8 @@ pub const Ui = struct {
     /// Last mode written to config.
     mode_seen: oi.config.PermissionMode = .ask,
     captured: ?*Captured = null,
+    /// Terminal reports (OSC 7501 status, OSC 7577 resume).
+    report: Report = .{},
     out_part: std.ArrayList(u8) = .empty,
     loop_arena: std.heap.ArenaAllocator,
     tick_arena: std.heap.ArenaAllocator,
@@ -995,7 +1023,12 @@ pub const Ui = struct {
     /// started it (its text stays out of the transcript).
     fn agentUpdate(ui: *Ui, u: Kernel.Update) void {
         // only this session's direct children have a call entry here
-        if (u.depth != 1 or !std.mem.eql(u8, u.parent_session_id, ui.s.sid)) return;
+        if (u.depth != 1) return;
+        // each child has its own status record under the root, cleared
+        // when it ends even if its call left the transcript (/new)
+        var sb: osc.StatusBuf = undefined;
+        if (u.kind == .agent_end) term.write(ui.tty, osc.clearStatus(&sb, u.session_id));
+        if (!std.mem.eql(u8, u.parent_session_id, ui.s.sid)) return;
         const e = ui.findTool(u.parent_tool_id) orelse return;
         var buf: [512]u8 = undefined;
         const line: []const u8 = switch (u.kind) {
@@ -1017,6 +1050,7 @@ pub const Ui = struct {
         ui.gpa.free(e.status);
         e.status = ui.gpa.dupe(u8, line) catch "";
         e.version += 1;
+        if (u.kind != .agent_end) term.write(ui.tty, osc.status(&sb, .{ .state = .working, .id = u.session_id, .title = u.agent, .msg = line }));
     }
 
     fn sink(ui: *Ui, u: Kernel.Update) void {
@@ -1041,6 +1075,7 @@ pub const Ui = struct {
             .@"error" => {
                 ui.addText(ui.fmt("\x1b[31m✗ {s}" ++ reset, .{u.text}), true);
                 ui.turn_error = true;
+                ui.report.setOutcome(ui.gpa, .@"error", u.text);
             },
             .turn_end => ui.open = null,
             .title => if (std.mem.eql(u8, u.session_id, ui.s.sid)) ui.setTitle(util.firstLine(u.text, 60)),
@@ -1218,6 +1253,7 @@ pub const Ui = struct {
             .submit => ui.submit(),
             .exit => {
                 if (ui.in_kernel) ui.cancelTurn();
+                if (key == .eof) ui.report.tty_gone = true;
                 ui.quit = true;
             },
         }
@@ -1447,6 +1483,7 @@ pub const Ui = struct {
             ui.clearEntries();
             ui.title.clearRetainingCapacity();
             ui.s.sid = "";
+            ui.report.setOutcome(ui.gpa, .idle, "");
             return;
         }
         const echo = ui.fmt(dim ++ "› {s}" ++ reset, .{line});
@@ -1461,6 +1498,7 @@ pub const Ui = struct {
             return;
         }
         if (repl.is(cmd, "resume") or repl.is(cmd, "rewind")) {
+            ui.report.setOutcome(ui.gpa, .idle, "");
             ui.loadTranscript();
             ui.addText(echo, true);
         }
@@ -1491,6 +1529,7 @@ pub const Ui = struct {
         ui.busy = true;
         ui.in_kernel = true;
         ui.turn_error = false;
+        ui.report.setOutcome(ui.gpa, .idle, "");
         repl.busy.store(true, .seq_cst);
         ui.started = ui.now();
         ui.frame();
@@ -1505,6 +1544,12 @@ pub const Ui = struct {
         if (res.err.len > 0 and !ui.turn_error) ui.addText(ui.fmt("\x1b[31m✗ {s}" ++ reset, .{res.err}), true);
         const cancelled = std.mem.eql(u8, res.stop_reason, "cancelled");
         if (cancelled) ui.addText("\x1b[33m· cancelled" ++ reset, true);
+        // a cancelled turn waits on the user like any idle prompt
+        if (cancelled) {
+            ui.report.setOutcome(ui.gpa, .idle, "");
+        } else if (res.err.len > 0) {
+            ui.report.setOutcome(ui.gpa, .@"error", res.err);
+        } else if (!ui.turn_error) ui.report.setOutcome(ui.gpa, .done, "");
         const secs = @as(f64, @floatFromInt(ui.now() - ui.started)) / 1000;
         var ub: [160]u8 = undefined;
         ui.addText(ui.fmt(dim ++ "{s} · {d} step{s} · {d:.1}s{s}" ++ reset, .{ k.cfg.model, res.steps, if (res.steps == 1) "" else "s", secs, usageSuffix(&ub, res) }), !cancelled);
@@ -1516,6 +1561,84 @@ pub const Ui = struct {
         term.suspendSelf();
         if (term.raw(ui.tty)) |s| ui.saved = s;
         ui.screenEnter();
+        // the shell may have replaced the status meanwhile; resume reports
+        // are renewed after every stop
+        ui.report.last_len = 0;
+        ui.reportResume(true);
+    }
+
+    // ---- terminal reports -------------------------------------------------------------
+
+    /// OSC 7501 for the root record: what the UI is doing now. Runs every
+    /// frame; only a change reaches the terminal.
+    fn reportStatus(ui: *Ui) void {
+        const r = &ui.report;
+        const title = ui.title.items;
+        const session_busy = ui.s.sid.len > 0 and ui.k.scopeOf(ui.s.sid) != null;
+        const st: osc.Status = if (ui.asks.items.len > 0)
+            .{ .state = .blocked, .kind = .permission, .title = title, .msg = ui.fmt("Allow {s}?", .{ui.asks.items[0].tool}) }
+        else if (ui.key_for.len > 0)
+            .{ .state = .blocked, .kind = .auth, .title = title, .msg = ui.key_label }
+        else if (ui.busy or session_busy)
+            .{ .state = .working, .title = title, .msg = ui.runningTool() }
+        else
+            .{ .state = r.outcome, .title = title, .msg = r.outcome_msg.items };
+        var buf: osc.StatusBuf = undefined;
+        const out = osc.status(&buf, st);
+        if (std.mem.eql(u8, out, r.last[0..r.last_len])) return;
+        term.write(ui.tty, out);
+        @memcpy(r.last[0..out.len], out);
+        r.last_len = out.len;
+    }
+
+    /// "bash npm test" while this turn's newest tool call runs.
+    fn runningTool(ui: *Ui) []const u8 {
+        var i = ui.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = ui.entries.items[i];
+            if (e.kind == .user) break;
+            if (e.kind != .tool) continue;
+            if (e.state != .running) break;
+            return ui.fmt("{s} {s}", .{ e.tool_name, util.firstLine(e.text.items, 200) });
+        }
+        return "";
+    }
+
+    /// OSC 7577: tells the terminal to start this command, in this session
+    /// and directory, after it restarts. Sent when the session changes, and
+    /// always with `force`.
+    fn reportResume(ui: *Ui, force: bool) void {
+        const r = &ui.report;
+        if (r.token.len == 0) return;
+        if (!force) if (r.sid) |last| if (std.mem.eql(u8, last, ui.s.sid)) return;
+        const a = ui.scratch();
+        var argv: std.ArrayList([]const u8) = .empty;
+        argv.appendSlice(a, r.cmd) catch return;
+        if (ui.s.sid.len > 0) argv.appendSlice(a, &.{ "-s", ui.s.sid }) catch return;
+        ui.sendResume(argv.items);
+        if (r.sid) |old| ui.gpa.free(old);
+        r.sid = ui.gpa.dupe(u8, ui.s.sid) catch null;
+    }
+
+    /// No `argv` clears the record: the user ended the program.
+    fn sendResume(ui: *Ui, argv: []const []const u8) void {
+        const out = osc.resumeReport(ui.scratch(), ui.report.token, .{
+            .pid = oi.platform.pid(),
+            .time = Io.Clock.real.now(ui.io).toSeconds(),
+            .argv = argv,
+            .cwd = ui.k.cfg.cwd,
+        }) catch return;
+        term.write(ui.tty, out);
+    }
+
+    /// The last reports of a deliberate quit: nothing to resume, nothing
+    /// running. A lost terminal gets neither, so it can bring oi back.
+    fn reportQuit(ui: *Ui) void {
+        if (ui.report.tty_gone) return;
+        var buf: osc.StatusBuf = undefined;
+        term.write(ui.tty, osc.status(&buf, .{ .state = .idle }));
+        if (ui.report.token.len > 0) ui.sendResume(&.{});
     }
 
     // ---- drawing ----------------------------------------------------------------------
@@ -1528,6 +1651,8 @@ pub const Ui = struct {
 
     fn frame(ui: *Ui) void {
         ui.drainOutput();
+        ui.reportStatus();
+        ui.reportResume(false);
         const k = ui.k;
         const a = ui.scratch();
         if (k.cfg.mode != ui.mode_seen) { // shift+tab or /mode: keep it for later runs
@@ -1818,7 +1943,7 @@ pub const Ui = struct {
         else
             &.{};
         for (tools) |argv| {
-            var child = std.process.spawn(ui.io, .{ .argv = argv, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }) catch continue;
+            var child = std.process.spawn(ui.io, .{ .argv = argv, .environ_map = oi.platform.inherited_env, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }) catch continue;
             if (child.stdin) |f| {
                 f.writeStreamingAll(ui.io, text) catch {};
                 f.close(ui.io);
@@ -2039,6 +2164,8 @@ pub const Ui = struct {
         ui.toast.deinit(ui.gpa);
         ui.key_buf.deinit(ui.gpa);
         ui.out_part.deinit(ui.gpa);
+        ui.report.outcome_msg.deinit(ui.gpa);
+        if (ui.report.sid) |x| ui.gpa.free(x);
         ui.cur.deinit(ui.gpa);
         ui.prev.deinit(ui.gpa);
         ui.keys.deinit();
@@ -2061,9 +2188,16 @@ pub fn usageSuffix(buf: []u8, r: oi.agent.TurnResult) []const u8 {
     return w.buffered();
 }
 
+pub const Options = struct {
+    /// `OSC7577_TOKEN` from the environment ("" when the terminal set none).
+    resume_token: []const u8 = "",
+    /// The command that starts the UI again, without a session flag.
+    resume_cmd: []const []const u8 = &.{},
+};
+
 /// Runs the interactive session; null when there is no terminal to use.
 /// `line_sink` is the line-mode client, replaced while the UI runs.
-pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32) ?u8 {
+pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
     const tty = term.open() orelse return null;
     const saved = term.raw(tty) orelse {
         term.close(tty);
@@ -2085,6 +2219,7 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32) ?u8 {
         .tick_arena = .init(gpa),
         .owned = .init(gpa),
         .mode_seen = k.cfg.mode,
+        .report = .{ .token = opts.resume_token, .cmd = opts.resume_cmd },
     };
     defer ui.deinit();
     ui.ed.init(k);
@@ -2134,6 +2269,7 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32) ?u8 {
     k.tick_hook = null;
     k.asker = old_asker;
     k.unsubscribe(sink_id);
+    ui.reportQuit();
     ui.screenLeave();
     term.restore(tty, &ui.saved);
     if (ui.captured) |c| c.cap.stop();

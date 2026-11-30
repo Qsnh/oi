@@ -17,6 +17,7 @@ const update = @import("cli/update.zig");
 const mcp_cmd = @import("cli/mcp_cmd.zig");
 const login_cmd = @import("cli/login_cmd.zig");
 const Md = @import("cli/markdown.zig");
+const osc = @import("cli/osc.zig");
 
 const usage =
     \\oi — a single-binary coding agent harness (Zig kernel + quickjs-ng plane)
@@ -65,6 +66,14 @@ const usage =
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    // the terminal's resume token is for this process alone: no child,
+    // helper or agent-run command inherits it
+    var resume_token: []const u8 = "";
+    if (init.environ_map.get(osc.token_var)) |v| {
+        resume_token = osc.tokenFrom(try arena.dupe(u8, v));
+        _ = init.environ_map.swapRemove(osc.token_var);
+        oi.platform.inherited_env = init.environ_map;
+    }
     if (args.len > 1 and std.mem.eql(u8, args[1], "__sandbox")) {
         return oi.sandbox.main(arena, init.io, args[2..]);
     }
@@ -73,7 +82,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     term.consoleInit();
     oi.platform.ignoreSigpipe();
-    return run(init, arena, args[1..]);
+    return run(init, arena, args, resume_token);
 }
 
 /// Parsed command line.
@@ -88,6 +97,14 @@ const Cli = struct {
     model_flag: bool = false,
     cmd: []const u8 = "",
     rest: std.ArrayList([]const u8) = .empty,
+    /// The flags that shape a session (mode, sandbox, plugins, store), kept
+    /// for the command the terminal resumes; -s/-c/-m/-p are not.
+    keep: std.ArrayList([]const u8) = .empty,
+
+    fn keepFlag(cli: *Cli, a: Allocator, flag: []const u8, v: ?[]const u8) !void {
+        try cli.keep.append(a, flag);
+        if (v) |x| try cli.keep.append(a, x);
+    }
 };
 
 fn fail(comptime fmt: []const u8, args: anytype) u8 {
@@ -97,7 +114,8 @@ fn fail(comptime fmt: []const u8, args: anytype) u8 {
 
 const command_names = [_][]const u8{ "sessions", "log", "rewind", "checkpoint", "doctor", "secret", "rpc", "serve", "replay", "models", "update", "mcp", "login", "logout", "usage" };
 
-fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
+fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resume_token: []const u8) !u8 {
+    const args = argv[1..];
     const io = init.io;
     const env = init.environ_map;
     var cfg = try oi.config.defaults(arena, io, env);
@@ -140,30 +158,42 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
         } else if (eql(u8, a, "-y") or eql(u8, a, "--yes")) {
             cfg.mode = .auto;
             cfg.mode_by_user = true;
+            try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "--yolo")) {
             cfg.mode = .yolo;
             cfg.mode_by_user = true;
+            try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "--read-only")) {
             cfg.mode = .read_only;
             cfg.mode_by_user = true;
+            try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "-m") or eql(u8, a, "--model")) {
             cfg.model = value(args, &i) orelse return fail("{s} needs a value", .{a});
             cli.model_flag = true;
         } else if (eql(u8, a, "--effort")) {
             cfg.effort = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            try cli.keepFlag(arena, a, cfg.effort);
         } else if (eql(u8, a, "--no-net")) {
             cfg.network = false;
+            try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "--db")) {
             cfg.db_path = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            try cli.keepFlag(arena, a, cfg.db_path);
         } else if (eql(u8, a, "--write-root")) {
-            try cfg.write_roots.append(arena, value(args, &i) orelse return fail("{s} needs a value", .{a}));
+            const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            try cfg.write_roots.append(arena, v);
+            try cli.keepFlag(arena, a, v);
         } else if (eql(u8, a, "--plugin")) {
-            try cfg.plugin_files.append(arena, value(args, &i) orelse return fail("{s} needs a value", .{a}));
+            const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            try cfg.plugin_files.append(arena, v);
+            try cli.keepFlag(arena, a, v);
         } else if (eql(u8, a, "--no-plugins")) {
             cfg.no_plugins = true;
+            try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "--sandbox")) {
             const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
             cfg.sandbox = oi.config.SandboxMode.parse(v) orelse return fail("--sandbox must be auto|require|off", .{});
+            try cli.keepFlag(arena, a, v);
         } else if (cli.cmd.len == 0 and !std.mem.startsWith(u8, a, "-") and cli.prompt.len == 0) {
             cli.cmd = a;
         } else {
@@ -303,12 +333,28 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
     session.setSid(sid);
     var code: u8 = 0;
     if (stdin_tty and (Io.File.stderr().isTty(io) catch false)) {
-        if (tui.run(k, &session, line_sink)) |c| {
+        const opts: tui.Options = if (resume_token.len > 0) .{
+            .resume_token = resume_token,
+            .resume_cmd = try resumeCommand(arena, io, argv[0], cli.keep.items),
+        } else .{};
+        if (tui.run(k, &session, line_sink, opts)) |c| {
             code = c;
         } else code = try lineLoop(k, arena, &line, &session);
     } else code = try lineLoop(k, arena, &line, &session);
     update.report(arena, io, &k.cfg);
     return code;
+}
+
+/// How a terminal starts this UI again: the program as invoked when that
+/// was a bare name (found on PATH, so it survives a reinstall elsewhere),
+/// else its absolute path, then the kept flags.
+fn resumeCommand(arena: Allocator, io: Io, argv0: []const u8, flags: []const []const u8) ![]const []const u8 {
+    const bare = argv0.len > 0 and argv0[0] != '-' and std.mem.findAny(u8, argv0, "/\\") == null;
+    const exe = if (bare) argv0 else std.process.executablePathAlloc(io, arena) catch argv0;
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.append(arena, exe);
+    try out.appendSlice(arena, flags);
+    return out.items;
 }
 
 fn writeStdout(io: Io, s: []const u8) !void {
@@ -592,5 +638,6 @@ test {
     _ = term;
     _ = update;
     _ = Md;
+    _ = osc;
     _ = @import("cli/screen.zig");
 }

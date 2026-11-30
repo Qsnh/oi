@@ -224,6 +224,7 @@ pub fn inBackground(arena: Allocator, io: Io, env: *const Environ.Map, cfg: *con
     util.writeFile(io, stamp, oi.version) catch return;
     _ = std.process.spawn(io, .{
         .argv = &.{ exe, "__update", cfg.data_dir },
+        .environ_map = oi.platform.inherited_env,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,

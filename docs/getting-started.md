@@ -40,6 +40,7 @@ In the UI:
 - Shift+Tab cycles the permission mode. Approval prompts take one key: `y` allow, `a` always allow, `n` deny.
 - Esc twice cancels the running turn. Ctrl+D exits.
 - Alt+Enter or Ctrl+J inserts a newline.
+- Terminals that support it show oi's state (OSC 7501): working, waiting on an approval, done or failed, with one entry per sub-agent. A terminal that sets `OSC7577_TOKEN` can also reopen the session after it restarts (OSC 7577). Quitting with Ctrl+D tells it not to.
 
 `AGENTS.md` in the workspace (and in `~/.config/oi/`) is added to the system prompt.
 
