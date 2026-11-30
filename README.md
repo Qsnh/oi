@@ -1,6 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
-# oi
+<img src="assets/icon.svg" width="64" height="64" alt="oi">
 
 A coding agent in one native binary. It works with any model, runs shell commands in an OS sandbox, and can rewind any change, files included.
 
