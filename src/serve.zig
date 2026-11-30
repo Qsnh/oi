@@ -681,7 +681,7 @@ test isLoopbackHost {
 pub const openapi_spec =
     \\{
     \\  "openapi": "3.1.0",
-    \\  "info": {"title": "oi agent harness", "version": "0.1.7", "description": "Local daemon driving the oi session engine. All routes except /health require Authorization: Bearer <token>."},
+    \\  "info": {"title": "oi agent harness", "version": "0.1.8", "description": "Local daemon driving the oi session engine. All routes except /health require Authorization: Bearer <token>."},
     \\  "servers": [{"url": "http://127.0.0.1:4096"}],
     \\  "components": {
     \\    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
