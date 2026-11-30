@@ -92,7 +92,7 @@ pub fn name(k: *Kernel, s: *const Scope, text: []const u8, command: []const u8) 
     if (!wanted(k)) return;
     const message = util.cutUtf8(util.trimSpace(text), max_input);
     if (message.len == 0) return;
-    const model = pick(k, s.model) orelse return;
+    const model = pick(k, s.model) orelse return k.noticeFor(s, "unknown titles model \"{s}\"; sessions keep their first line as the title", .{k.cfg.title_model});
     const j = k.gpa.create(Job) catch return;
     j.* = .{ .k = k, .arena = .init(k.gpa) };
     const a = j.arena.allocator();

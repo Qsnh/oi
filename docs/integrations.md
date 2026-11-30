@@ -11,6 +11,7 @@ oi can be driven by other programs in three ways. All of them share sessions, ap
 - **Prompts** accept text, images and resources. Slash commands are advertised as `availableCommands`.
 - **Approvals** arrive as `session/request_permission`, with the diff for file changes.
 - **Sub-agents** are ACP child sessions, announced with `subagent_update`. A child only accepts `session/cancel`.
+- **Titles** arrive as `session_info_update`: the first line of the first message right away, then a short title written by a small model (see `titles` in [Configuration](configuration.md)).
 
 ## HTTP (`oi serve`)
 
@@ -18,7 +19,7 @@ oi can be driven by other programs in three ways. All of them share sessions, ap
 
 - **Auth:** it listens on 127.0.0.1 only. Every route except `/health` needs `Authorization: Bearer <token>`. The token changes each start and is written to `<data>/serve.json`.
 - **Prompts:** `POST /session/{id}/prompt` returns `202` and runs the turn in the background. Pass `"wait": true` to get the result instead. Sessions run in parallel; a busy session answers `409`.
-- **Events:** `GET /events` streams updates to any number of clients, so a terminal and an editor can watch the same session. `?session=` filters to one session and its sub-agents.
+- **Events:** `GET /events` streams updates to any number of clients, so a terminal and an editor can watch the same session. `?session=` filters to one session and its sub-agents. A `title` event carries a session's new title.
 - **Other routes:** `POST /session/{id}/rewind`, `POST /session/{id}/cancel`, `GET /session/{id}/children` and `GET /commands`. Approvals are answered with `POST /permission/{id}`.
 
 ## C library (`libharness`)
