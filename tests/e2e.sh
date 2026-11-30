@@ -403,10 +403,10 @@ ms=$(( ($(date +%s%N) - t0) / 1000000 ))
 check "non-blocking prompts run concurrently (202, 409 when busy)" '[ "$c1$c2$c3" = 202202409 ] && [ "$(n $s1)" = 2 ] && [ "$(n $s2)" = 2 ] && [ $ms -lt 1700 ]' "codes $c1 $c2 $c3, ${ms}ms"
 kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null
 
-section "M3 · libharness C ABI"
+section "M3 · liboi C ABI"
 LIBDIR="$ROOT/zig-out/lib"
-if [ -f "$LIBDIR/libharness.so" ] || [ -f "$LIBDIR/libharness.dylib" ]; then
-  cc -o "$T/c_abi_test" "$ROOT/tests/c_abi_test.c" -L"$LIBDIR" -lharness -Wl,-rpath,"$LIBDIR"
+if [ -f "$LIBDIR/liboi.so" ] || [ -f "$LIBDIR/liboi.dylib" ]; then
+  cc -o "$T/c_abi_test" "$ROOT/tests/c_abi_test.c" -L"$LIBDIR" -loi -Wl,-rpath,"$LIBDIR"
   mock s7 <<'EOF'
 {"text":"Hi from C.","tool":"bash","input":{"command":"echo c-abi"}}
 {"text":"Done."}

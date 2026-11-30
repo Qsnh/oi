@@ -1,4 +1,4 @@
-/* Embeds libharness from C: open a kernel, run a (mock) turn, stream events. */
+/* Embeds liboi from C: open a kernel, run a (mock) turn, stream events. */
 #include <stdio.h>
 #include <string.h>
 #include "../include/oi.h"
@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     char *err = NULL;
     oi_kernel *k = oi_open(argv[1], argv[2], "{\"permission_mode\":\"auto\"}", &err);
     if (!k) { fprintf(stderr, "oi_open: %s\n", err); oi_free(err); return 1; }
-    printf("libharness %s\n", oi_version());
+    printf("liboi %s\n", oi_version());
     char *sid = oi_session_new(k);
     char *res = oi_prompt(k, sid, "say hi", on_event, NULL);
     printf("result: %s\ntext chunks: %d, tool calls: %d\n", res, n_text, n_tool);

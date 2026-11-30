@@ -44,7 +44,7 @@ The core rule: **the Zig kernel owns all I/O, state and enforcement.** quickjs-n
 
 ```
 clients      full-screen TUI and line mode (oi) · ACP v2 stdio (oi rpc)
-             HTTP + SSE (oi serve) · C ABI (libharness)
+             HTTP + SSE (oi serve) · C ABI (liboi)
                                    │ all drive one Kernel
 kernel       event-sourced SQLite tree · capability gate · keychain · taint
 (Zig)        LLM supervisor (std.http SSE, 4 wire APIs)
@@ -66,7 +66,7 @@ planes       quickjs-ng isolates                         OS sandbox
 Every mode wraps one `Kernel` struct ([`Kernel.zig`](src/Kernel.zig)):
 
 - `zig build` builds `zig-out/bin/oi`. That binary is the CLI, `oi rpc` and `oi serve`.
-- `zig build lib` builds the shared library `libharness` from [`lib.zig`](src/lib.zig) and exposes the C ABI in [`include/oi.h`](include/oi.h).
+- `zig build lib` builds the shared library `liboi` from [`lib.zig`](src/lib.zig) and exposes the C ABI in [`include/oi.h`](include/oi.h).
 
 Both link the same `oi` module ([`oi.zig`](src/oi.zig)), so the library is not a separate code path.
 

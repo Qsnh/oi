@@ -398,7 +398,7 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
     secretsFromEnv(&k.secrets, a, env) catch {};
     scrubbedEnv(&k.child_env, env) catch {};
     // The sandbox helper is this binary re-executed as `oi __sandbox`.
-    // Embedders (libharness) point OI_SANDBOX_HELPER at an oi binary.
+    // Embedders (liboi) point OI_SANDBOX_HELPER at an oi binary.
     const helper = util.getenv(env, "OI_SANDBOX_HELPER");
     if (helper.len > 0) {
         k.self_exe = helper;
@@ -478,7 +478,7 @@ pub fn close(k: *Kernel) void {
 }
 
 /// Only an oi executable understands `__sandbox`; a host program embedding
-/// libharness must not be re-executed with it.
+/// liboi must not be re-executed with it.
 pub fn isOiBinary(path: []const u8) bool {
     const base = util.basename(path);
     return std.mem.eql(u8, base, "oi") or std.mem.startsWith(u8, base, "oi-") or std.mem.startsWith(u8, base, "oi.");

@@ -1,5 +1,5 @@
-//! libharness: the oi kernel as a C-ABI shared library (see include/oi.h).
-//! Build: `zig build lib` -> zig-out/lib/libharness.{so,dylib,dll} + zig-out/include/oi.h
+//! liboi: the oi kernel as a C-ABI shared library (see include/oi.h).
+//! Build: `zig build lib` -> zig-out/lib/liboi.{so,dylib,dll} + zig-out/include/oi.h
 //!
 //! A library has no `std.process.Init`: each handle owns its own
 //! `Io.Threaded` and an environment map copied from the C environment.

@@ -22,8 +22,8 @@ oi can be driven by other programs in three ways. All of them share sessions, ap
 - **Events:** `GET /events` streams updates to any number of clients, so a terminal and an editor can watch the same session. `?session=` filters to one session and its sub-agents. A `title` event carries a session's new title.
 - **Other routes:** `POST /session/{id}/rewind`, `POST /session/{id}/cancel`, `GET /session/{id}/children` and `GET /commands`. Approvals are answered with `POST /permission/{id}`.
 
-## C library (`libharness`)
+## C library (`liboi`)
 
-`zig build lib` builds `libharness` and `oi.h`. The main calls are `oi_open`, `oi_session_new`, `oi_prompt` (with an update callback), `oi_cancel`, `oi_set_approval` and `oi_close`. See `include/oi.h` and `tests/c_abi_test.c`.
+`zig build lib` builds `liboi` and `oi.h`. Link with `-loi` on Linux and macOS. The main calls are `oi_open`, `oi_session_new`, `oi_prompt` (with an update callback), `oi_cancel`, `oi_set_approval` and `oi_close`. See `include/oi.h` and `tests/c_abi_test.c`.
 
 Set `OI_SANDBOX_HELPER=/path/to/oi` so shell and MCP children are still sandboxed when oi is embedded.

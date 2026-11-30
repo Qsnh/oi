@@ -1,4 +1,4 @@
-/* libharness — embed the oi agent kernel over a C ABI.
+/* liboi — embed the oi agent kernel over a C ABI.
  *
  * All returned strings are malloc'd; release them with oi_free().
  * oi_prompt() blocks for the whole turn (and for any background sub-agents

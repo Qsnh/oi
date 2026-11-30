@@ -7,7 +7,7 @@ oi needs only Zig 0.17.1 (`mise install`). SQLite and quickjs-ng are vendored an
 ```sh
 zig build                       # debug build: zig-out/bin/oi
 zig build -Doptimize=small      # release build
-zig build lib                   # libharness and oi.h
+zig build lib                   # liboi and oi.h
 zig build test                  # unit tests
 zig build e2e                   # end-to-end tests (offline, no API key)
 ```

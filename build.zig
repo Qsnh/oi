@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     b.step("run", "Run oi").dependOn(&run.step);
 
-    // zig build lib -> ./zig-out/lib/libharness.{so,dylib,dll} + ./zig-out/include/oi.h
+    // zig build lib -> ./zig-out/lib/liboi.{so,dylib,dll} + ./zig-out/include/oi.h
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
@@ -62,8 +62,8 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     lib_mod.addImport("oi", oi);
-    const lib = b.addLibrary(.{ .name = "harness", .linkage = .dynamic, .root_module = lib_mod });
-    const lib_step = b.step("lib", "Build libharness, the C ABI shared library (include/oi.h)");
+    const lib = b.addLibrary(.{ .name = "oi", .linkage = .dynamic, .root_module = lib_mod });
+    const lib_step = b.step("lib", "Build liboi, the C ABI shared library (include/oi.h)");
     lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
     lib_step.dependOn(&b.addInstallHeaderFile(b.path("include/oi.h"), "oi.h").step);
 
