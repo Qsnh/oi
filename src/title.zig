@@ -250,7 +250,7 @@ pub fn clean(buf: []u8, answer: []const u8) []const u8 {
 /// Strips surrounding whitespace, quotes, backticks and markdown emphasis.
 fn trimMarks(s_in: []const u8) []const u8 {
     var s = s_in;
-    const marks = [_][]const u8{ " ", "\t", "\"", "'", "`", "*", "#","\u{201C}", "\u{201D}", "\u{2018}", "\u{2019}", "\u{00AB}", "\u{00BB}" };
+    const marks = [_][]const u8{ " ", "\t", "\"", "'", "`", "*", "#", "\u{201C}", "\u{201D}", "\u{2018}", "\u{2019}", "\u{00AB}", "\u{00BB}" };
     var changed = true;
     while (changed) {
         changed = false;
