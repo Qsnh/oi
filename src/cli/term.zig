@@ -27,9 +27,29 @@ pub var current: ?Tty = null;
 /// Opens the controlling terminal; null when there is none.
 pub fn open() ?Tty {
     if (is_windows) return win.openConsole();
+    // Prefer the device stdio is attached to (/dev/ttys003): macOS poll()
+    // reports POLLNVAL at once for the /dev/tty alias, so `wait` would see
+    // input that is not there and the read after it would block.
+    if (realTtyPath()) |path| {
+        const fd = c.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOCTTY = true });
+        if (fd >= 0) return .{ .fd = fd };
+    }
     const fd = c.open("/dev/tty", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
     if (fd < 0) return null;
     return .{ .fd = fd };
+}
+
+extern "c" fn ttyname_r(fd: c_int, buf: [*]u8, len: usize) c_int;
+var tty_path_buf: [256]u8 = undefined;
+
+/// Path of the terminal device stdin, stdout or stderr is on.
+fn realTtyPath() ?[*:0]const u8 {
+    for ([_]c_int{ 0, 1, 2 }) |fd| {
+        if (c.isatty(fd) == 0) continue;
+        if (ttyname_r(fd, &tty_path_buf, tty_path_buf.len) != 0) continue;
+        return @ptrCast(&tty_path_buf);
+    }
+    return null;
 }
 
 pub fn close(t: Tty) void {
