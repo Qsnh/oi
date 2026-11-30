@@ -24,6 +24,7 @@ const codemode = @import("codemode.zig");
 const mcp = @import("mcp.zig");
 const media = @import("../media.zig");
 const commands = @import("../commands.zig");
+const config = @import("../config.zig");
 const Cont = Kernel.Cont;
 const Result = Kernel.Result;
 
@@ -52,8 +53,12 @@ pub const PluginRuntime = struct {
         mem_used: *const fn (ptr: *anyopaque, handle: Handle) Isolate.MemUsage,
         /// Runs queued guest jobs (microtasks); true if any ran.
         drain: *const fn (ptr: *anyopaque) bool,
-        /// True while guest jobs are queued.
+        /// True while guest jobs are queued or a one-shot timer is armed.
         pending: *const fn (ptr: *anyopaque) bool,
+        /// Runs the timer callbacks due at monotonic ms `now`.
+        fire_timers: *const fn (ptr: *anyopaque, now: i64) void,
+        /// Monotonic ms of the earliest armed timer, or null.
+        next_timer: *const fn (ptr: *anyopaque) ?i64,
     };
 
     pub fn load(r: PluginRuntime, a: Allocator, handle: Handle, name: []const u8, src: []const u8) ?[]const u8 {
@@ -167,10 +172,26 @@ pub const Plane = struct {
 
     // ---- lifecycle ------------------------------------------------------------
 
+    const Found = struct {
+        path: []const u8,
+        /// Named with --plugin: loads even when the config disables it.
+        explicit: bool = false,
+
+        fn name(f: Found) []const u8 {
+            return std.fs.path.stem(f.path);
+        }
+
+        fn enabled(f: Found, cfg: *const config.Config) bool {
+            if (f.explicit) return true;
+            const ps = config.pluginSettings(cfg, f.name()) orelse return true;
+            return ps.enabled;
+        }
+    };
+
     /// Project plugins are loaded after user plugins, then --plugin files.
-    fn pluginPaths(p: *Plane, a: Allocator) Allocator.Error![]const []const u8 {
+    fn pluginPaths(p: *Plane, a: Allocator) Allocator.Error![]const Found {
         const k = p.k;
-        var out: std.ArrayList([]const u8) = .empty;
+        var out: std.ArrayList(Found) = .empty;
         const dirs = [_][]const u8{
             try util.join(a, &.{ try util.configHome(a, k.env), "plugins" }),
             try util.join(a, &.{ k.cfg.cwd, ".oi", "plugins" }),
@@ -185,9 +206,9 @@ pub const Plane = struct {
                 try names.append(a, try a.dupe(u8, e.name));
             }
             std.mem.sort([]const u8, names.items, {}, lessThan);
-            for (names.items) |n| try out.append(a, try util.join(a, &.{ dir, n }));
+            for (names.items) |n| try out.append(a, .{ .path = try util.join(a, &.{ dir, n }) });
         }
-        for (k.cfg.plugin_files.items) |f| try out.append(a, try gate.canonicalPath(a, k.io, k.env, k.cfg.cwd, f));
+        for (k.cfg.plugin_files.items) |f| try out.append(a, .{ .path = try gate.canonicalPath(a, k.io, k.env, k.cfg.cwd, f), .explicit = true });
         return out.items;
     }
 
@@ -196,10 +217,11 @@ pub const Plane = struct {
         if (p.k.cfg.no_plugins) return 0;
         var scratch: std.heap.ArenaAllocator = .init(p.k.gpa);
         defer scratch.deinit();
-        const paths = p.pluginPaths(scratch.allocator()) catch return 0;
+        const found = p.pluginPaths(scratch.allocator()) catch return 0;
         var errs: usize = 0;
-        for (paths) |path| {
-            if (p.loadFile(path) != null) errs += 1;
+        for (found) |f| {
+            if (!f.enabled(&p.k.cfg)) continue;
+            if (p.loadFile(f.path) != null) errs += 1;
         }
         return errs;
     }
@@ -470,6 +492,7 @@ const ext_vtable: Kernel.Extension.VTable = .{
     .extra_tools = extExtraTools,
     .pump = extPump,
     .pending = extPending,
+    .next_timer = extNextTimer,
     .announce = extAnnounce,
     .shutdown = extShutdown,
 };
@@ -516,7 +539,13 @@ fn extStart(ptr: *anyopaque, dc: dispatch.Ctx, tool: dispatch.Resolved, input: j
             pt.* = .{ .cont = cont };
             var scratch: std.heap.ArenaAllocator = .init(k.gpa);
             defer scratch.deinit();
-            const payload = json.stringify(scratch.allocator(), input) catch "{}";
+            const sa = scratch.allocator();
+            // the handler learns which agent called it: (input, ctx)
+            const call = json.object(sa, .{
+                .input = input,
+                .ctx = json.object(sa, .{ .session_id = dc.scope.sid, .agent = dc.scope.agent, .call_id = dc.call_id }) catch json.emptyObject(),
+            }) catch json.emptyObject();
+            const payload = json.stringify(sa, call) catch "{}";
             p.runtime.invoke(t.owner, t.fn_ref, payload, .init(pt, PluginToolCall.done));
         },
         .mcp => p.mcp.call(k, tool.mcp_server, tool.mcp_tool, input, cont),
@@ -669,6 +698,7 @@ fn toolJson(a: Allocator, name: []const u8, description: []const u8, schema: []c
 
 fn extPump(ptr: *anyopaque) void {
     const p = self(ptr);
+    p.runtime.vtable.fire_timers(p.runtime.ptr, util.monoMs(p.k.io));
     while (true) {
         const a = p.runtime.vtable.drain(p.runtime.ptr);
         const b = codemode.drain(p);
@@ -677,8 +707,14 @@ fn extPump(ptr: *anyopaque) void {
     codemode.checkDeadlines(p);
 }
 
-/// True while JS can still make progress on its own: queued microtasks, or
-/// a live Codemode call whose deadline will eventually settle it.
+fn extNextTimer(ptr: *anyopaque) ?i64 {
+    const p = self(ptr);
+    return p.runtime.vtable.next_timer(p.runtime.ptr);
+}
+
+/// True while JS can still make progress on its own: queued microtasks, an
+/// armed setTimeout, or a live Codemode call whose deadline will eventually
+/// settle it.
 fn extPending(ptr: *anyopaque) bool {
     const p = self(ptr);
     if (codemode.pending(p)) return true;
@@ -1023,7 +1059,13 @@ pub fn reload(k: *Kernel, sid: []const u8, diag: *Kernel.Diagnostic) error{Faile
 /// `/plugins`: one line per loaded plugin.
 pub fn listPlugins(k: *Kernel, w: *Io.Writer) Io.Writer.Error!void {
     const p = of(k) orelse return w.writeAll("no plugins loaded (put .js files in .oi/plugins or pass --plugin)\n");
-    if (p.infos.items.len == 0) return w.writeAll("no plugins loaded (put .js files in .oi/plugins or pass --plugin)\n");
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const found = p.pluginPaths(scratch.allocator()) catch &.{};
+    var disabled: usize = 0;
+    for (found) |f| disabled += @intFromBool(!f.enabled(&k.cfg));
+    if (p.infos.items.len == 0 and disabled == 0) return w.writeAll("no plugins loaded (put .js files in .oi/plugins or pass --plugin)\n");
+    for (found) |f| if (!f.enabled(&k.cfg)) try w.print("  -  {s: <18} disabled (plugins.{s}.enabled)  {s}\n", .{ f.name(), f.name(), f.path });
     for (p.infos.items) |i| {
         const m = p.runtime.memUsed(i.handle);
         var nt: usize = 0;
@@ -1056,6 +1098,7 @@ pub fn doctor(k: *Kernel, w: *Io.Writer) Io.Writer.Error!void {
 
 test {
     _ = mcp;
+    _ = @import("host.zig");
     _ = codemode;
     _ = Isolate;
     _ = QuickJs;
@@ -1071,6 +1114,11 @@ const TestKernel = struct {
     cwd: [:0]const u8,
 
     fn init(t: *TestKernel) !void {
+        return t.initMock("");
+    }
+
+    /// `mock`: the mock provider's script (JSON lines).
+    fn initMock(t: *TestKernel, mock: []const u8) !void {
         t.threaded = .init(testing.allocator, .{});
         const io = t.threaded.io();
         t.env = .init(testing.allocator);
@@ -1080,7 +1128,7 @@ const TestKernel = struct {
         try t.env.put("XDG_CONFIG_HOME", t.cwd);
         try t.env.put("HOME", t.cwd);
         try t.env.put("OI_OFFLINE", "1");
-        try t.tmp.dir.writeFile(io, .{ .sub_path = "mock.jsonl", .data = "" });
+        try t.tmp.dir.writeFile(io, .{ .sub_path = "mock.jsonl", .data = mock });
         const script = try std.fs.path.join(testing.allocator, &.{ t.cwd, "mock.jsonl" });
         defer testing.allocator.free(script);
         var diag: Kernel.Diagnostic = .{};
@@ -1396,4 +1444,116 @@ test "an isolate without a heap budget is refused" {
     try t.init();
     defer t.deinit();
     try testing.expectError(error.RuntimeFailed, Isolate.create(t.k, .codemode, "cm", 0, null));
+}
+
+test "plugin timers fire, clear, and are swept on unload" {
+    var t: TestKernel = undefined;
+    try t.init();
+    defer t.deinit();
+    const k = t.k;
+    var diag: Kernel.Diagnostic = .{};
+    try start(k, &diag);
+    const p = of(k).?;
+    const src =
+        \\globalThis.seen = [];
+        \\let n = 0;
+        \\const iv = setInterval(() => { seen.push("i"); if (++n === 3) clearInterval(iv); }, 10);
+        \\clearTimeout(setTimeout(() => seen.push("never"), 1));
+        \\setTimeout((a, b) => seen.push(a + b), 1, "x", "y");
+        \\setTimeout(() => seen.push("late"), 3600000);
+        \\oi.registerTool({name: "sleep"}, async ({ ms }) => {
+        \\  await new Promise((r) => setTimeout(r, ms));
+        \\  return seen.join(",");
+        \\});
+    ;
+    try testing.expect(p.loadSource("timers", "<test>", src) == null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var got: TestGot = .{};
+    dispatch.start(k, .{ .scope = k.base, .origin = .plugin }, "sleep", try json.parse(a, "{\"ms\":400}"), .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    const content = json.str(try json.parse(a, got.text()), "content");
+    try testing.expect(std.mem.find(u8, content, "xy") != null);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, content, "i"));
+    try testing.expect(std.mem.find(u8, content, "never") == null);
+    // the hour-long timer is still armed, and goes with the plugin
+    try testing.expect(k.timerDueIn().? > 60_000);
+    p.unload(p.infos.items[0].handle);
+    try testing.expect(k.timerDueIn() == null);
+    try testing.expectEqual(@as(usize, 0), p.last_leak);
+}
+
+test "plugin settings: options, disabled plugins, and the tool caller" {
+    var t: TestKernel = undefined;
+    try t.init();
+    defer t.deinit();
+    const k = t.k;
+    const io = t.threaded.io();
+    try t.tmp.dir.createDirPath(io, ".oi/plugins");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = ".oi/plugins/greeter.js", .data = "oi.registerTool({name: \"greet\"}, (input, ctx) => `${oi.config.options.greeting} ${input.who} from [${ctx.session_id}]`)" });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = ".oi/plugins/off.js", .data = "oi.registerTool({name: \"off_tool\"}, () => 1)" });
+    var diag: Kernel.Diagnostic = .{};
+    const ka = k.arena.allocator();
+    try config.applyJson(&k.cfg, ka, try json.parse(ka, "{\"plugins\":{\"greeter\":{\"options\":{\"greeting\":\"hello\"}},\"off\":{\"enabled\":false}}}"), &diag);
+    k.cfg.no_plugins = false;
+    try start(k, &diag);
+    try testing.expectEqual(dispatch.Kind.unknown, dispatch.resolve(k, "off_tool").kind);
+    try testing.expectEqual(@as(usize, 1), of(k).?.infos.items.len);
+
+    var buf: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try listPlugins(k, &w);
+    try testing.expect(std.mem.find(u8, w.buffered(), "disabled (plugins.off.enabled)") != null);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var got: TestGot = .{};
+    dispatch.start(k, .{ .scope = k.base, .origin = .plugin }, "greet", try json.parse(a, "{\"who\":\"you\"}"), .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    try testing.expectEqualStrings("hello you from []", json.str(try json.parse(a, got.text()), "content"));
+}
+
+test "oi.llm.complete calls the model; fetch and spawn refuse what isn't granted" {
+    var t: TestKernel = undefined;
+    try t.initMock(
+        \\{"agent":"plugin","text":"pong"}
+        \\
+    );
+    defer t.deinit();
+    const k = t.k;
+    var diag: Kernel.Diagnostic = .{};
+    try start(k, &diag);
+    const p = of(k).?;
+    const src =
+        \\const err = async (f) => { try { await f(); return "no error"; } catch (e) { return e.message; } };
+        \\oi.registerTool({name: "probe"}, async () => {
+        \\  const r = await oi.llm.complete({ system: "be terse", prompt: "ping", model: "small", max_tokens: 50 });
+        \\  return [
+        \\    `${r.text}/${r.stop_reason}/${typeof r.usage.tokens_in}`,
+        \\    await err(() => oi.llm.complete({ messages: [{ role: "system", content: "x" }] })),
+        \\    await err(() => oi.llm.complete({ prompt: "again" })),
+        \\    await err(() => oi.fetch("https://example.com/")),
+        \\    await err(() => oi.agents.spawn({ task: "look around" })),
+        \\    await err(() => oi.secret("token")),
+        \\  ].join("\n");
+        \\});
+    ;
+    try testing.expect(p.loadSource("probe", "<test>", src) == null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var got: TestGot = .{};
+    dispatch.start(k, .{ .scope = k.base, .origin = .plugin }, "probe", json.emptyObject(), .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    const content = json.str(try json.parse(a, got.text()), "content");
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    try testing.expectEqualStrings("pong/end_turn/number", lines.next().?);
+    try testing.expectEqualStrings("each message needs role \"user\" or \"assistant\"", lines.next().?);
+    try testing.expectEqualStrings("mock script exhausted (agent plugin)", lines.next().?);
+    try testing.expectEqualStrings("plugin probe may not fetch example.com: add it to plugins.probe.net in your config.json", lines.next().?);
+    const last = lines.next().?;
+    try testing.expect(std.mem.find(u8, last, "needs the session_id of a running session") != null);
+    try testing.expectEqualStrings("plugin probe has no secret \"token\" (set plugins.probe.secrets.token in your config.json)", lines.next().?);
 }

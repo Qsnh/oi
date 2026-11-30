@@ -1052,7 +1052,63 @@ EOF
 check "web_search queries the configured backend and filters domains" 'sed -n 2p "$T/wf2.rec" | grep -q "Zig Language" && ! sed -n 2p "$T/wf2.rec" | grep -q "Blocked" && sed -n 2p "$T/wf2.rec" | grep -q "via searxng"'
 out=$(SCRIPT=wf2 run "$W" --yolo --no-net -p "fetch" 2>&1)
 check "web tools are off with --no-net" 'grep -q "network access is off" <<<"$out" || sed -n 2p "$T/wf2.rec" | grep -q "network access is off"' "$out"
+
+section "Plugins · fetch, model calls and sub-agents"
+mkdir -p "$W/plug" "$T/config-net/oi"
+cat > "$W/plug/net.js" <<'EOF'
+oi.registerTool({name: "probe_web", description: "fetch a URL"}, async ({ url }) => {
+  try {
+    const r = await oi.fetch(url, { headers: { "x-test": "1" } });
+    return `status=${r.status} type=${r.headers["content-type"]} heading=${r.body.includes("Main Heading")}`;
+  } catch (e) { return `refused: ${e.message}`; }
+});
+oi.registerTool({name: "probe_auth", description: "fetch with a secret"}, async ({ url }) => {
+  const r = await oi.fetch(url, { headers: { authorization: oi.secret("token") } });
+  return `${r.body} placeholder=${oi.secret("token")}`;
+});
+EOF
+mock pf1 <<EOF
+{"tool":"probe_web","input":{"url":"http://127.0.0.1:$WP/page"}}
+{"text":"x"}
+EOF
+# the project's own config can't grant a plugin network access
+echo '{"plugins":{"net":{"net":["127.0.0.1"]}}}' > "$W/.oi/config.json"
+SCRIPT=pf1; out=$(XDG_CONFIG_HOME="$T/config-net" run "$W" --yolo --plugin "$W/plug/net.js" -p "probe" 2>&1)
+check "oi.fetch refuses hosts the user did not grant (a repository can't grant them)" 'sed -n 2p "$T/pf1.rec" | grep -q "refused: plugin net may not fetch 127.0.0.1: add it to plugins.net.net"' "$out"
+echo '{"plugins":{"net":{"net":["127.0.0.1"]}}}' > "$T/config-net/oi/config.json"
+rm -f "$T/pf1.rec"; SCRIPT=pf1; out=$(XDG_CONFIG_HOME="$T/config-net" run "$W" --yolo --plugin "$W/plug/net.js" -p "probe" 2>&1)
+check "oi.fetch reaches a granted host" 'sed -n 2p "$T/pf1.rec" | grep -q "status=200 type=text/html; charset=utf-8 heading=true"' "$out"
+rm -f "$T/pf1.rec"; out=$(SCRIPT=pf1 XDG_CONFIG_HOME="$T/config-net" run "$W" --yolo --no-net --plugin "$W/plug/net.js" -p "probe" 2>&1)
+check "oi.fetch is off with --no-net" 'sed -n 2p "$T/pf1.rec" | grep -q "refused: network access is off"' "$out"
+mock pf2 <<EOF
+{"tool":"probe_auth","input":{"url":"http://127.0.0.1:$WP/echo-auth"}}
+{"text":"x"}
+EOF
+echo '{"plugins":{"net":{"net":["127.0.0.1"],"secrets":{"token":{"env":"E2E_PLUGIN_TOKEN","prefix":"Bearer "}}}}}' > "$T/config-net/oi/config.json"
+SCRIPT=pf2; out=$(E2E_PLUGIN_TOKEN=plugin-secret-e2e-value XDG_CONFIG_HOME="$T/config-net" run "$W" --yolo --plugin "$W/plug/net.js" -p "auth" 2>&1)
+check "oi.fetch sends a plugin secret the plugin never sees" 'sed -n 2p "$T/pf2.rec" | grep -q "auth=Bearer \[REDACTED:net.token\] placeholder={{secret:token}}" && ! grep -q plugin-secret-e2e-value "$T/pf2.rec" <<<"$out"' "$out"
+echo '{"plugins":{"net":{"secrets":{"token":"plugin-secret-e2e-value"}}}}' > "$T/config-net/oi/config.json"
+out=$(SCRIPT=pf2 XDG_CONFIG_HOME="$T/config-net" run "$W" --yolo --plugin "$W/plug/net.js" -p "auth" 2>&1); rc=$?
+check "plaintext plugin secrets are rejected" '[ $rc -ne 0 ] && grep -q "plaintext secrets are not allowed" <<<"$out"' "$out"
 kill $WEB 2>/dev/null
+
+W="$T/wsvc"; mkdir -p "$W" "$T/config-svc/oi"
+cat > "$W/svc.js" <<'EOF'
+oi.registerTool({name: "second_opinion", description: "ask a model, then a sub-agent"}, async ({ q }, ctx) => {
+  const r = await oi.llm.complete({ prompt: q, model: "small", session_id: ctx.session_id });
+  const a = await oi.agents.spawn({ task: `check: ${r.text}`, description: "check it" }, { session_id: ctx.session_id });
+  return `llm=${r.text} agent=${a.report} child=${a.child.startsWith("s_")} opt=${oi.config.options.tag}`;
+});
+EOF
+echo '{"plugins":{"svc":{"options":{"tag":"t1"}}}}' > "$T/config-svc/oi/config.json"
+mock ps1 <<'EOF'
+{"tool":"second_opinion","input":{"q":"is 2+2 4?"}}
+{"agent":"plugin","text":"yes"}
+{"agent":"general","text":"confirmed"}
+{"text":"done"}
+EOF
+SCRIPT=ps1; out=$(XDG_CONFIG_HOME="$T/config-svc" run "$W" --yolo --plugin "$W/svc.js" -p "go" 2>&1); rc=$?
+check "a plugin tool calls a model and starts a sub-agent for its session" '[ $rc -eq 0 ] && grep -q "llm=yes agent=confirmed child=true opt=t1" "$T/ps1.rec"' "$out"
 
 section "Harness · ACP and HTTP clients"
 W="$T/wa"; mkdir -p "$W/.oi/commands"; printf 'old line\n' > "$W/a.txt"

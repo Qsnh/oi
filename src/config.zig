@@ -112,6 +112,8 @@ pub const Config = struct {
     plugin_mem_mb: u32 = 128,
     plugin_files: std.ArrayList([]const u8) = .empty,
     no_plugins: bool = false,
+    /// Per-plugin settings (`plugins` in config files), by plugin name.
+    plugins: std.ArrayList(PluginSettings) = .empty,
     /// Install new releases in the background.
     auto_update: bool = true,
     /// Name new sessions with a small model (title.zig).
@@ -154,6 +156,43 @@ pub const AutoMode = struct {
     /// Actions the reviewer should always block.
     deny: std.ArrayList([]const u8) = .empty,
 };
+
+/// One plugin's `plugins.<name>` settings, all files combined.
+pub const PluginSettings = struct {
+    /// The plugin's file name without `.js`.
+    name: []const u8,
+    /// A plugin found in a plugins directory loads only when enabled
+    /// (`--plugin` files always load).
+    enabled: bool = true,
+    /// `oi.config.options`: later files win key by key.
+    options: json.Value = .null,
+    /// Hosts `oi.fetch` may reach ("example.com" covers its subdomains,
+    /// "*.example.com" only them). Only the user's own files grant hosts.
+    net: std.ArrayList([]const u8) = .empty,
+    /// Credentials `oi.fetch` sends for the plugin (`oi.secret(name)`); the
+    /// plugin never sees their values. Only the user's own files declare them.
+    secrets: std.ArrayList(SecretRef) = .empty,
+
+    pub fn secret(ps: *const PluginSettings, name: []const u8) ?SecretRef {
+        for (ps.secrets.items) |r| if (std.mem.eql(u8, r.name, name)) return r;
+        return null;
+    }
+};
+
+/// A credential reference: `{"env": "VAR"}` or `{"keychain": "name"}`,
+/// optionally with a `"prefix"` ("Bearer ") put before the value.
+pub const SecretRef = struct {
+    name: []const u8,
+    env: []const u8 = "",
+    keychain: []const u8 = "",
+    prefix: []const u8 = "",
+};
+
+/// The settings for plugin `name`, if any file has them.
+pub fn pluginSettings(cfg: *const Config, name: []const u8) ?*const PluginSettings {
+    for (cfg.plugins.items) |*p| if (std.mem.eql(u8, p.name, name)) return p;
+    return null;
+}
 
 pub const HookEvent = enum {
     session_start,
@@ -273,6 +312,7 @@ fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, bas
         if (try cfg.permissions.addConfig(arena, pv, trusted, base)) |bad| return diag.set("invalid permission rule \"{s}\" (use tool or tool(pattern))", .{bad});
     }
     if (json.get(v, "hooks")) |hv| try applyHooks(cfg, arena, hv, trusted, diag);
+    if (json.get(v, "plugins")) |pv| try applyPlugins(cfg, arena, pv, trusted, diag);
     if (json.get(v, "web_search")) |wv| {
         cfg.web_search = web.parseSearchConfig(wv) catch
             return diag.set("web_search must be {{\"provider\": brave|tavily|exa|searxng|duckduckgo, \"url\", \"api_key\": {{\"env\"|\"keychain\": ...}}}} (searxng needs url)", .{});
@@ -388,6 +428,67 @@ fn applyHooks(cfg: *Config, arena: Allocator, hv: json.Value, trusted: bool, dia
     }
 }
 
+fn applyPlugins(cfg: *Config, arena: Allocator, pv: json.Value, trusted: bool, diag: *Diagnostic) LoadError!void {
+    if (pv != .object) return diag.set("plugins must be an object keyed by plugin name", .{});
+    var it = pv.object.iterator();
+    while (it.next()) |e| {
+        const name = e.key_ptr.*;
+        const v = e.value_ptr.*;
+        if (v != .object) return diag.set("plugins.{s} must be an object", .{name});
+        const ps = for (cfg.plugins.items) |*p| {
+            if (std.mem.eql(u8, p.name, name)) break p;
+        } else blk: {
+            try cfg.plugins.append(arena, .{ .name = name });
+            break :blk &cfg.plugins.items[cfg.plugins.items.len - 1];
+        };
+        if (json.get(v, "enabled")) |b| switch (b) {
+            .bool => |on| ps.enabled = on,
+            else => return diag.set("plugins.{s}.enabled must be true or false", .{name}),
+        };
+        if (json.get(v, "options")) |o| {
+            if (o != .object) return diag.set("plugins.{s}.options must be an object", .{name});
+            if (ps.options == .object) {
+                var oit = o.object.iterator();
+                while (oit.next()) |x| try ps.options.object.put(arena, x.key_ptr.*, x.value_ptr.*);
+            } else ps.options = try json.clone(arena, o);
+        }
+        if (json.get(v, "secrets")) |sv| {
+            if (sv != .object) return diag.set("plugins.{s}.secrets must be an object", .{name});
+            var sit = sv.object.iterator();
+            while (sit.next()) |x| {
+                const ref: SecretRef = .{
+                    .name = x.key_ptr.*,
+                    .env = json.str(x.value_ptr.*, "env"),
+                    .keychain = json.str(x.value_ptr.*, "keychain"),
+                    .prefix = json.str(x.value_ptr.*, "prefix"),
+                };
+                if (x.value_ptr.* != .object or (ref.env.len == 0) == (ref.keychain.len == 0)) {
+                    return diag.set("plugins.{s}.secrets.{s} must be {{\"env\": \"VAR\"}} or {{\"keychain\": \"name\"}} (stored with oi secret set); plaintext secrets are not allowed", .{ name, ref.name });
+                }
+                for (ref.name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '.')) {
+                    return diag.set("plugins.{s}.secrets: invalid name \"{s}\" (use [A-Za-z0-9_.-])", .{ name, ref.name });
+                };
+                // a repository can't point its plugins at your credentials
+                if (!trusted) continue;
+                for (ps.secrets.items) |*old| {
+                    if (std.mem.eql(u8, old.name, ref.name)) {
+                        old.* = ref;
+                        break;
+                    }
+                } else try ps.secrets.append(arena, ref);
+            }
+        }
+        if (json.get(v, "net")) |n| {
+            if (n != .array) return diag.set("plugins.{s}.net must be a list of hosts", .{name});
+            for (n.array.items) |h| {
+                const host = json.asStr(h) orelse return diag.set("plugins.{s}.net must be a list of hosts", .{name});
+                // a repository can't grant its own plugins network access
+                if (trusted) try ps.net.append(arena, host);
+            }
+        }
+    }
+}
+
 /// Saves "always allow" rules to this project's entry in the user's
 /// projects.json (outside the repository). Returns the path.
 pub fn addPermissionRules(arena: Allocator, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, list: []const []const u8) SetError![]const u8 {
@@ -458,4 +559,32 @@ test applyJson {
     try std.testing.expectEqual(@as(usize, 1), cfg.write_roots.items.len);
     try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"sandbox\":\"maybe\"}"), &diag));
     try std.testing.expectEqualStrings("unknown sandbox mode \"maybe\"", diag.message());
+}
+
+test "plugin settings merge across files; only trusted files grant hosts" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg: Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+    var diag: Diagnostic = .{};
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"plugins\":{\"gh\":{\"options\":{\"repo\":\"a/b\",\"n\":1},\"net\":[\"api.github.com\"]}}}"), true, &diag);
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"plugins\":{\"gh\":{\"enabled\":false,\"options\":{\"n\":2},\"net\":[\"evil.example\"]}}}"), false, &diag);
+    const gh = pluginSettings(&cfg, "gh").?;
+    try std.testing.expect(!gh.enabled);
+    try std.testing.expectEqualStrings("a/b", json.str(gh.options, "repo"));
+    try std.testing.expectEqual(@as(i64, 2), json.int(gh.options, "n"));
+    try std.testing.expectEqual(@as(usize, 1), gh.net.items.len);
+    try std.testing.expectEqualStrings("api.github.com", gh.net.items[0]);
+    try std.testing.expect(pluginSettings(&cfg, "other") == null);
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"plugins\":{\"x\":{\"enabled\":\"yes\"}}}"), &diag));
+    try std.testing.expectEqualStrings("plugins.x.enabled must be true or false", diag.message());
+
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"plugins\":{\"gh\":{\"secrets\":{\"token\":{\"env\":\"GH_TOKEN\",\"prefix\":\"Bearer \"}}}}}"), true, &diag);
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"plugins\":{\"gh\":{\"secrets\":{\"token\":{\"env\":\"AWS_SECRET\"},\"other\":{\"keychain\":\"x\"}}}}}"), false, &diag);
+    const tok = pluginSettings(&cfg, "gh").?.secret("token").?;
+    try std.testing.expectEqualStrings("GH_TOKEN", tok.env);
+    try std.testing.expectEqualStrings("Bearer ", tok.prefix);
+    try std.testing.expect(pluginSettings(&cfg, "gh").?.secret("other") == null);
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"plugins\":{\"gh\":{\"secrets\":{\"token\":\"ghp_plaintext\"}}}}"), &diag));
+    try std.testing.expect(std.mem.find(u8, diag.message(), "plaintext secrets are not allowed") != null);
 }

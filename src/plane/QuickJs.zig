@@ -30,6 +30,8 @@ const vtable: PluginRuntime.VTable = .{
     .mem_used = memUsed,
     .drain = drain,
     .pending = pending,
+    .fire_timers = fireTimers,
+    .next_timer = nextTimer,
 };
 
 fn self(ptr: *anyopaque) *QuickJs {
@@ -91,8 +93,22 @@ fn drain(ptr: *anyopaque) bool {
 
 fn pending(ptr: *anyopaque) bool {
     const q = self(ptr);
-    for (q.plugins.values()) |inst| if (inst.jobPending()) return true;
+    for (q.plugins.values()) |inst| if (inst.jobPending() or inst.oneShotArmed()) return true;
     return false;
+}
+
+fn fireTimers(ptr: *anyopaque, now: i64) void {
+    const q = self(ptr);
+    for (q.plugins.values()) |inst| inst.fireTimers(now);
+}
+
+fn nextTimer(ptr: *anyopaque) ?i64 {
+    const q = self(ptr);
+    var best: ?i64 = null;
+    for (q.plugins.values()) |inst| if (inst.nextDue()) |d| {
+        if (best == null or d < best.?) best = d;
+    };
+    return best;
 }
 
 pub fn deinit(q: *QuickJs) void {

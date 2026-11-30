@@ -9,6 +9,9 @@
 //! functions (__host_sync, __host_call, __host_register) that the preludes
 //! wrap and then delete from the global object.
 //!
+//! A plugin isolate also owns its timers (setTimeout / setInterval): the
+//! plane fires them from the pump, and destroying the isolate drops them.
+//!
 //! Main-thread only, like everything that touches a JS runtime.
 
 const Isolate = @This();
@@ -23,6 +26,8 @@ const dispatch = @import("../dispatch.zig");
 const Kernel = @import("../Kernel.zig");
 const Scope = @import("../Scope.zig");
 const Plane = @import("plane.zig").Plane;
+const host = @import("host.zig");
+const config = @import("../config.zig");
 const Cont = Kernel.Cont;
 const Result = Kernel.Result;
 
@@ -52,11 +57,27 @@ logs: std.ArrayList(u8) = .empty,
 scope: ?*Scope = null,
 /// Tool calls made through the host (Codemode reports the count).
 calls: u32 = 0,
+/// Armed setTimeout / setInterval callbacks (plugins only).
+timers: std.ArrayList(Timer) = .empty,
+next_timer: u32 = 0,
 
 /// Max synchronous run time of one plugin entry.
 pub const plugin_slice_ms = 30_000;
 
 pub const MemUsage = struct { used: usize = 0, peak: usize = 0, cap: usize = 0 };
+
+/// Armed timers one plugin may hold.
+pub const max_timers = 10_000;
+
+pub const Timer = struct {
+    id: u32,
+    /// Monotonic ms.
+    due_ms: i64,
+    /// 0 = setTimeout.
+    every_ms: i64,
+    /// Retained callback.
+    f: js.Value,
+};
 
 // ---- bounded allocator ------------------------------------------------------------
 
@@ -211,10 +232,14 @@ pub fn destroy(inst: *Isolate) usize {
     const ctx = inst.ctx;
     for (inst.fns.items) |f| js.free(ctx, f);
     inst.fns.deinit(gpa);
+    for (inst.timers.items) |t| js.free(ctx, t.f);
+    inst.timers.deinit(gpa);
     for (inst.resolvers.items) |r| {
         js.free(ctx, r.resolve);
         js.free(ctx, r.reject);
         r.inst = null;
+        // stop work nobody waits for any more (a plugin's model call)
+        if (r.cancel) |c| c.set();
     }
     inst.resolvers.deinit(gpa);
     js.c.JS_FreeContext(ctx);
@@ -353,6 +378,8 @@ pub const Resolver = struct {
     resolve: js.Value,
     reject: js.Value,
     arena: std.heap.ArenaAllocator,
+    /// Set when the isolate is destroyed before the operation settles.
+    cancel: ?*Scope.Cancel = null,
 
     fn done(r: *Resolver, k: *Kernel, res: Result) void {
         defer {
@@ -514,6 +541,81 @@ pub fn jobPending(inst: *const Isolate) bool {
     return js.c.JS_IsJobPending(inst.rt);
 }
 
+// ---- timers ---------------------------------------------------------------------
+
+/// Fires every timer due at `now` (timers armed meanwhile wait for a later
+/// tick, so a callback that re-arms itself cannot starve the pump).
+pub fn fireTimers(inst: *Isolate, now: i64) void {
+    while (true) {
+        const i = for (inst.timers.items, 0..) |t, i| {
+            if (t.due_ms <= now) break i;
+        } else return;
+        const t = &inst.timers.items[i];
+        const f = js.dup(inst.ctx, t.f);
+        if (t.every_ms > 0) {
+            t.due_ms = now + t.every_ms;
+        } else {
+            js.free(inst.ctx, t.f);
+            _ = inst.timers.orderedRemove(i);
+        }
+        defer js.free(inst.ctx, f);
+        inst.beginSlice();
+        var none: [0]js.Value = .{};
+        const ret = js.call(inst.ctx, f, &none);
+        inst.endSlice();
+        if (js.isException(ret)) {
+            var scratch: std.heap.ArenaAllocator = .init(inst.k.gpa);
+            defer scratch.deinit();
+            const err = inst.takeException(scratch.allocator());
+            inst.k.notice("", "{s}: timer callback threw: {s}", .{ inst.name, util.firstLine(err, 300) });
+        } else js.free(inst.ctx, ret);
+    }
+}
+
+/// Monotonic ms of the earliest armed timer, or null.
+pub fn nextDue(inst: *const Isolate) ?i64 {
+    var best: ?i64 = null;
+    for (inst.timers.items) |t| {
+        if (best == null or t.due_ms < best.?) best = t.due_ms;
+    }
+    return best;
+}
+
+/// True while a setTimeout is armed: something will still happen, so a
+/// caller awaiting the plugin keeps waiting. Intervals don't count; they
+/// never finish on their own.
+pub fn oneShotArmed(inst: *const Isolate) bool {
+    for (inst.timers.items) |t| if (t.every_ms == 0) return true;
+    return false;
+}
+
+fn armTimer(inst: *Isolate, ctx: *js.Context, spec: json.Value, f: js.Value) js.Value {
+    if (inst.timers.items.len >= max_timers) return js.throwFmt(ctx, "too many timers (at most {d} per plugin)", .{max_timers});
+    const repeat = json.boolean(spec, "repeat");
+    const ms: i64 = @intFromFloat(std.math.clamp(json.float(spec, "ms"), 0, 24 * 3600 * 1000));
+    // a later tick at the earliest, and intervals no tighter than 10 ms
+    const delay = if (repeat) @max(ms, 10) else @max(ms, 1);
+    inst.next_timer +%= 1;
+    if (inst.next_timer == 0) inst.next_timer = 1;
+    const id = inst.next_timer;
+    inst.timers.append(inst.k.gpa, .{
+        .id = id,
+        .due_ms = util.monoMs(inst.k.io) + delay,
+        .every_ms = if (repeat) delay else 0,
+        .f = js.dup(ctx, f),
+    }) catch return js.c.JS_ThrowOutOfMemory(ctx);
+    var buf: [16]u8 = undefined;
+    return js.newString(ctx, std.fmt.bufPrint(&buf, "{d}", .{id}) catch "0");
+}
+
+fn clearTimer(inst: *Isolate, id: u32) void {
+    for (inst.timers.items, 0..) |t, i| if (t.id == id) {
+        js.free(inst.ctx, t.f);
+        _ = inst.timers.orderedRemove(i);
+        return;
+    };
+}
+
 // ---- host functions ------------------------------------------------------------
 
 fn argString(ctx: *js.Context, a: Allocator, args: []const js.Value, i: usize) []const u8 {
@@ -559,10 +661,22 @@ fn hostSync(inst: *Isolate, ctx: *js.Context, args: []const js.Value, _: c_int) 
         return js.undefined_value;
     }
     if (eql(u8, op, "config")) {
-        const s = std.fmt.allocPrint(a, "{{\"cwd\":{f},\"model\":{f},\"mode\":{f},\"plugin\":{f}}}", .{
-            json.fmtString(k.cfg.cwd), json.fmtString(k.cfg.model), json.fmtString(k.cfg.mode.name()), json.fmtString(inst.name),
+        const ps = config.pluginSettings(&k.cfg, inst.name);
+        const options: json.Value = if (ps) |x| (if (x.options == .object) x.options else json.emptyObject()) else json.emptyObject();
+        const s = std.fmt.allocPrint(a, "{{\"cwd\":{f},\"model\":{f},\"mode\":{f},\"plugin\":{f},\"options\":{f}}}", .{
+            json.fmtString(k.cfg.cwd), json.fmtString(k.cfg.model), json.fmtString(k.cfg.mode.name()), json.fmtString(inst.name), json.fmtValue(options),
         }) catch return js.throwError(ctx, "out of memory");
         return js.newString(ctx, s);
+    }
+    if (eql(u8, op, "secret") and inst.kind == .plugin) {
+        const declared = if (config.pluginSettings(&k.cfg, inst.name)) |ps| ps.secret(payload) != null else false;
+        if (!declared) return js.throwFmt(ctx, "plugin {s} has no secret \"{s}\" (set plugins.{s}.secrets.{s} in your config.json)", .{ inst.name, payload, inst.name, payload });
+        const marker = std.mem.concat(a, u8, &.{ host.secret_open, payload, host.secret_close }) catch return js.throwError(ctx, "out of memory");
+        return js.newString(ctx, marker);
+    }
+    if (eql(u8, op, "timer.clear") and inst.kind == .plugin) {
+        inst.clearTimer(std.fmt.parseInt(u32, payload, 10) catch return js.undefined_value);
+        return js.undefined_value;
     }
     if (eql(u8, op, "version")) return js.newString(ctx, "oi/" ++ @import("build_options").version);
     return js.throwFmt(ctx, "unknown host op \"{s}\"", .{op});
@@ -574,24 +688,42 @@ fn hostCall(inst: *Isolate, ctx: *js.Context, args: []const js.Value, _: c_int) 
     var scratch: std.heap.ArenaAllocator = .init(k.gpa);
     defer scratch.deinit();
     const op = argString(ctx, scratch.allocator(), args, 0);
-    if (!std.mem.eql(u8, op, "tool.call")) return js.throwFmt(ctx, "unknown host op \"{s}\"", .{op});
+    const Op = enum { @"tool.call", fetch, llm };
+    const which = std.meta.stringToEnum(Op, op) orelse return js.throwFmt(ctx, "unknown host op \"{s}\"", .{op});
+    if (which != .@"tool.call" and inst.kind != .plugin) return js.throwFmt(ctx, "unknown host op \"{s}\"", .{op});
 
     const p, const r = inst.newPromise() orelse return js.c.JS_ThrowOutOfMemory(ctx);
     const ra = r.arena.allocator();
     const fail = struct {
         // Undo the promise (the call never starts) and throw instead.
         fn f(i: *Isolate, cx: *js.Context, promise: js.Value, res: *Resolver, msg: []const u8) js.Value {
+            // `msg` may live in the arena freed below
+            const thrown = js.throwError(cx, msg);
             _ = i.resolvers.pop();
             js.free(cx, promise);
             js.free(cx, res.resolve);
             js.free(cx, res.reject);
             res.arena.deinit();
             i.k.gpa.destroy(res);
-            return js.throwError(cx, msg);
+            return thrown;
         }
     }.f;
     const payload = argString(ctx, ra, args, 1);
-    const v = json.parseOrNull(ra, payload) orelse return fail(inst, ctx, p, r, "tool.call: payload must be JSON");
+    const v = json.parseOrNull(ra, payload) orelse return fail(inst, ctx, p, r, "host call: payload must be JSON");
+    switch (which) {
+        .@"tool.call" => {},
+        .fetch => {
+            if (host.fetchDenied(k, ra, inst.name, json.str(v, "url"))) |why| return fail(inst, ctx, p, r, why);
+            if (host.startFetch(k, ra, inst.name, v, .init(r, Resolver.done))) |why| return fail(inst, ctx, p, r, why);
+            return p;
+        },
+        .llm => {
+            var cancel: *Scope.Cancel = undefined;
+            if (host.startLlm(k, ra, v, .init(r, Resolver.done), &cancel)) |why| return fail(inst, ctx, p, r, why);
+            r.cancel = cancel;
+            return p;
+        },
+    }
     const name = json.str(v, "name");
     if (name.len == 0) return fail(inst, ctx, p, r, "tool.call: name is required");
     if (inst.kind == .codemode and std.mem.eql(u8, name, "codemode")) return fail(inst, ctx, p, r, "codemode cannot call itself");
@@ -618,6 +750,8 @@ fn hostRegister(inst: *Isolate, ctx: *js.Context, args: []const js.Value, _: c_i
     if (args.len < 3 or !js.isFunction(ctx, args[2])) return js.throwError(ctx, "register: a function is required");
     const v = json.parseOrNull(a, spec) orelse return js.throwError(ctx, "register: spec must be JSON");
     const p = inst.plane orelse return js.throwError(ctx, "register: not a plugin");
+    // timers have their own list: one-shots come and go
+    if (std.mem.eql(u8, kind, "timer")) return inst.armTimer(ctx, v, args[2]);
     const fn_ref: u32 = @intCast(inst.fns.items.len);
     inst.fns.append(k.gpa, js.dup(ctx, args[2])) catch return js.c.JS_ThrowOutOfMemory(ctx);
     const err: ?[]const u8 = if (std.mem.eql(u8, kind, "tool"))
@@ -641,15 +775,28 @@ const plugin_prelude =
     \\  }).join(" ");
     \\  const log = (...a) => sync("log", fmt(a));
     \\  globalThis.console = Object.freeze({ log, info: log, warn: log, error: log, debug: log });
+    \\  // Timers belong to the plugin: unloading it drops them.
+    \\  const timer = (repeat) => (fn, ms, ...args) => {
+    \\    if (typeof fn !== "function") throw new TypeError("the callback must be a function");
+    \\    return Number(register("timer", JSON.stringify({ ms: Number(ms) || 0, repeat }), args.length ? () => fn(...args) : fn));
+    \\  };
+    \\  const clear = (id) => { if (id != null) sync("timer.clear", String(id)); };
+    \\  globalThis.setTimeout = timer(false);
+    \\  globalThis.setInterval = timer(true);
+    \\  globalThis.clearTimeout = clear;
+    \\  globalThis.clearInterval = clear;
     \\  globalThis.oi = Object.freeze({
     \\    version: sync("version", ""),
+    \\    // {cwd, model, mode, plugin, options}: options from plugins.<name>.options
     \\    config: JSON.parse(sync("config", "")),
     \\    log,
     \\    // Every registration is tagged with this plugin's handle in the kernel and
     \\    // swept when the plugin is unloaded or reloaded.
+    \\    // handler(input, {session_id, agent, call_id})
     \\    registerTool(spec, handler) {
     \\      if (!spec || typeof spec.name !== "string") throw new TypeError("registerTool: spec.name is required");
-    \\      register("tool", JSON.stringify(spec), handler);
+    \\      if (typeof handler !== "function") throw new TypeError("registerTool: a handler function is required");
+    \\      register("tool", JSON.stringify(spec), (p) => handler(p.input, p.ctx));
     \\    },
     \\    on(hook, fn) { register("hook", JSON.stringify({ hook }), fn); },
     \\    registerPrompt(id, text) { sync("prompt", JSON.stringify({ id: String(id), text: String(text) })); },
@@ -667,6 +814,37 @@ const plugin_prelude =
     \\      // -> Promise<{content: string, is_error: boolean}>; gated like any other call.
     \\      // opts.session_id: the session to act for (its agent's permissions apply).
     \\      call: (name, input, opts) => call("tool.call", JSON.stringify({ name, input: input ?? {}, session_id: opts?.session_id ?? "" })),
+    \\    }),
+    \\    // A placeholder for a credential in plugins.<name>.secrets: oi.fetch sends the
+    \\    // value in its place; the plugin never sees it.
+    \\    secret: (name) => sync("secret", String(name)),
+    \\    // HTTP to the hosts in plugins.<name>.net -> {url, status, ok, headers, body, encoding?, json()}
+    \\    async fetch(url, opts) {
+    \\      opts = opts ?? {};
+    \\      const headers = {};
+    \\      for (const [k, v] of Object.entries(opts.headers ?? {})) headers[String(k)] = String(v);
+    \\      let body = opts.body ?? null;
+    \\      if (body !== null && typeof body !== "string") {
+    \\        body = JSON.stringify(body);
+    \\        if (!Object.keys(headers).some((h) => h.toLowerCase() === "content-type")) headers["content-type"] = "application/json";
+    \\      }
+    \\      const r = await call("fetch", JSON.stringify({ url: String(url), method: String(opts.method ?? "GET").toUpperCase(), headers, body, timeout_ms: Number(opts.timeout_ms) || 0 }));
+    \\      r.json = () => JSON.parse(r.body);
+    \\      return Object.freeze(r);
+    \\    },
+    \\    llm: Object.freeze({
+    \\      // {prompt | messages, system?, model? ("provider/model" | "small"), max_tokens?, effort?, session_id?}
+    \\      // -> {text, stop_reason, model, usage}
+    \\      complete: async (req) => call("llm", JSON.stringify(req ?? {})),
+    \\    }),
+    \\    agents: Object.freeze({
+    \\      // {task, type?, description?, background?, isolation?, output_schema?} for a running session
+    \\      // -> {report, is_error, child, usage}; throws when the agent could not start
+    \\      async spawn(spec, opts) {
+    \\        const r = await call("tool.call", JSON.stringify({ name: "agent", input: spec ?? {}, session_id: opts?.session_id ?? "" }));
+    \\        if (r.is_error && !r.child) throw new Error(r.content);
+    \\        return { report: r.content, is_error: r.is_error, child: r.child ?? "", usage: r.usage ?? {} };
+    \\      },
     \\    }),
     \\  });
     \\})(__host_sync, __host_call, __host_register);

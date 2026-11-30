@@ -253,7 +253,7 @@ fn startGated(k: *Kernel, dc: Ctx, name: []const u8, input: json.Value, cont: Co
 
     if (k.replay) |st| {
         // recorded results only (with --deep, sub-agents run from their recordings)
-        if (!(st.deep and tool.kind == .agent and deny_reason.len == 0)) {
+        if (!(st.deep and tool.kind == .agent and dc.origin == .loop and deny_reason.len == 0)) {
             const r = replay.tool(k, sa, dc, name, deny_reason);
             return k.complete(pc, r);
         }
@@ -629,6 +629,8 @@ fn deliver(p: *Pending, k: *Kernel) void {
         const source = if (post.meta) |v| (std.fmt.allocPrint(sa, "agent:{s}", .{json.str(v, "agent")}) catch name) else name;
         content = gate.taintWrap(sa, source, content) catch content;
     }
+    // the caller's copy: plugins get the report alone (its usage is a field)
+    const for_caller = content;
     if (post.footer.len > 0) content = std.mem.concat(sa, u8, &.{ content, "\n", post.footer }) catch content;
     const is_error = post.is_error;
     const s = p.dc.scope;
@@ -647,7 +649,7 @@ fn deliver(p: *Pending, k: *Kernel) void {
         _ = k.store.append(sa, s.sid, "inner_tool_call", payload.items, .{ .tainted = p.tool.taint }) catch {};
     }
     var out: std.ArrayList(u8) = .empty;
-    out.print(sa, "{{\"content\":{f},\"is_error\":{}", .{ json.fmtString(content), is_error }) catch {};
+    out.print(sa, "{{\"content\":{f},\"is_error\":{}", .{ json.fmtString(if (p.dc.origin == .plugin) for_caller else content), is_error }) catch {};
     if (post.images != .null and p.dc.origin == .loop) out.print(sa, ",\"images\":{f}", .{json.fmtValue(post.images)}) catch {};
     if (post.files != .null) out.print(sa, ",\"files\":{f}", .{json.fmtValue(post.files)}) catch {};
     // a sub-agent's result names its session and usage (recorded on the

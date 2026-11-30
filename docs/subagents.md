@@ -51,7 +51,7 @@ You review; you never edit. Quote the lines you rely on.
 | `context`, `isolation`, `background` | `fresh`, `none`, `false` | defaults for the `agent` tool inputs |
 | `network` | `true` | `false` turns network off |
 
-The body is added to the sub-agent's instructions. Plugins can add profiles with `oi.registerAgent`.
+The body is added to the sub-agent's instructions. Plugins can add profiles with `oi.registerAgent`, and start sub-agents for a running session with [`oi.agents.spawn`](plugins.md#sub-agents).
 
 Two profiles are built in:
 

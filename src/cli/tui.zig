@@ -2265,6 +2265,10 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
         if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.asks.items.len > 0 or ui.s.mcp_state == .fetching or ui.s.login_pending != null) {
             k.pumpFor(20);
             timeout = 30;
+        } else if (k.timerDueIn()) |ms| {
+            // plugin timers fire while the prompt is idle
+            if (ms == 0) k.pumpFor(0);
+            timeout = @min(timeout, @as(i32, @intCast(@max(@min(ms, timeout), 10))));
         }
         ui.onKey(ui.keys.next(timeout));
     }

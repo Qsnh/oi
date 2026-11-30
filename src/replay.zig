@@ -97,6 +97,13 @@ pub fn complete(k: *Kernel, a: Allocator, req: llm.Request) llm.Result {
     if (m.api == .unsupported) m.api = .anthropic_messages;
     const body = (llm.buildRequest(a, k, m, .{ .value = "replay" }, req) catch return .{ .err = "out of memory" }).body;
     res.request_bytes = body.len;
+    if (req.purpose == .plugin) {
+        // plugin model calls are not recorded: the variant gets a stand-in
+        res.content = json.emptyArray(a);
+        json.push(&res.content, llm.textBlock(a, "[replay: plugin model call]") catch return .{ .err = "out of memory" }) catch {};
+        res.stop_reason = "end_turn";
+        return res;
+    }
     if (req.purpose == .compaction) {
         st.compactions += 1;
         res.content = json.emptyArray(a);

@@ -351,6 +351,8 @@ pub const Extension = struct {
         pump: *const fn (ptr: *anyopaque) void,
         /// True while JS jobs can still make progress.
         pending: *const fn (ptr: *anyopaque) bool,
+        /// Monotonic ms when the next plugin timer is due, or null.
+        next_timer: *const fn (ptr: *anyopaque) ?i64,
         /// Records which plugins are loaded on a session (once per process).
         announce: *const fn (ptr: *anyopaque, sid: []const u8) void,
         shutdown: *const fn (ptr: *anyopaque) void,
@@ -859,6 +861,15 @@ pub fn pumpFor(k: *Kernel, ms: i64) void {
         c.cont.run(k, c.result);
         k.gpa.free(c.result.text);
     }
+}
+
+/// Milliseconds until the next plugin timer is due (0 when one is due
+/// now), or null when none is armed. A client that pumps only while work
+/// is running pumps again by then, so plugin timers fire while it idles.
+pub fn timerDueIn(k: *Kernel) ?i64 {
+    const e = k.ext orelse return null;
+    const due = e.vtable.next_timer(e.ptr) orelse return null;
+    return @max(due - util.monoMs(k.io), 0);
 }
 
 /// Wakes a thread blocked in `pumpFor` / `pumpUntil`. Safe from any thread.

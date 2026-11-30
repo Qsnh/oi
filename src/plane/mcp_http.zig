@@ -43,6 +43,8 @@ pub const Request = struct {
     /// into `Reply.body`.
     events: ?Events = null,
     max_body: usize = 16 << 20,
+    /// Copy every response header to `Reply.headers`.
+    keep_headers: bool = false,
 };
 
 /// Everything is allocated in the caller's arena.
@@ -52,6 +54,8 @@ pub const Reply = struct {
     session_id: []const u8 = "",
     www_authenticate: []const u8 = "",
     location: []const u8 = "",
+    /// Every response header, when `Request.keep_headers` is set.
+    headers: []const Header = &.{},
     body: []const u8 = "",
     /// The body was an event stream, given to `Request.events`.
     stream: bool = false,
@@ -143,8 +147,10 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
     out.status = @backingInt(response.head.status);
     // head strings die once the body is read
     out.content_type = try a.dupe(u8, response.head.content_type orelse "");
+    var kept: std.ArrayList(Header) = .empty;
     var it = response.head.iterateHeaders();
     while (it.next()) |h| {
+        if (req.keep_headers) try kept.append(a, .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) });
         if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
             out.session_id = try a.dupe(u8, std.mem.trim(u8, h.value, " \t"));
         } else if (std.ascii.eqlIgnoreCase(h.name, "www-authenticate")) {
@@ -153,6 +159,7 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
             out.location = try a.dupe(u8, h.value);
         }
     }
+    out.headers = kept.items;
     if (req.method == .HEAD or out.status == 204 or out.status == 304) return;
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {

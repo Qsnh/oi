@@ -30,6 +30,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(302, "text/plain", b"", [("location", "/page")])
         if u.path == "/logo.png":
             return self.send(200, "image/png", PNG)
+        if u.path == "/echo-auth":
+            return self.send(200, "text/plain", ("auth=" + self.headers.get("authorization", "")).encode())
         if u.path == "/long.txt":
             return self.send(200, "text/plain", ("line\n" * 20000).encode())
         if u.path == "/search":

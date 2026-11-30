@@ -26,7 +26,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `providers` | custom providers and keys; see [Providers](providers.md) | |
 | `prompt_cache` | `5m`, `1h` or `off` | `5m` |
 | `sandbox` | `off`, `on` (run shell, hooks and stdio MCP servers in the OS sandbox) or `require` (refuse to run them without one); see [Security model](security.md) | `off` |
-| `network` | allow outbound network for shell, MCP and web tools | `true` |
+| `network` | allow outbound network for shell, MCP, web tools and plugins | `true` |
 | `write_roots` | extra writable directories | |
 | `max_tokens` | output token cap per request | `64000` |
 | `max_steps` | steps per turn | `200` |
@@ -35,6 +35,8 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `auto_update` | install new releases in the background | `true` |
 | `titles` | name new sessions with a small model: `true`, `false`, or the `provider/model` to use | `true` |
 | `codemode_mem_mb`, `codemode_timeout_ms` | Codemode memory and time limits | `64`, `60000` |
+| `plugin_mem_mb` | memory cap per plugin | `128` |
+| `plugins` | per-plugin `enabled`, `options`, `net` (hosts `oi.fetch` may reach) and `secrets` (credentials it sends); `net` and `secrets` come only from your own config. See [Plugins](plugins.md#settings) | |
 | `subagents` | `true`, `false`, or `"explicit"` (delegate only when asked) | `true` |
 | `subagent_max_parallel` | sub-agents running at once | `6` |
 | `subagent_max_depth` | how deep sub-agents nest | `1` |

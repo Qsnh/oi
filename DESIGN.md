@@ -86,7 +86,7 @@ pub const VTable = struct {
 
 `invoke` is asynchronous and reports through a continuation (`Kernel.Cont`), so a plugin call can await tools without blocking the kernel.
 
-The kernel works with no JS at all. The QuickJS plane (`Plane`: registries, plugin runtime, MCP supervisor) attaches through one interface on the kernel, `Kernel.Extension`: `resolve`, `start`, `before_tool`, `transform_messages`, `extra_prompt`, `extra_tools`, plus `pump` and `pending` for the event loop. Every entry that can run JS reports through a continuation, so a hook chain never blocks a turn.
+The kernel works with no JS at all. The QuickJS plane (`Plane`: registries, plugin runtime, MCP supervisor) attaches through one interface on the kernel, `Kernel.Extension`: `resolve`, `start`, `before_tool`, `transform_messages`, `extra_prompt`, `extra_tools`, plus `pump`, `pending` and `next_timer` for the event loop. Every entry that can run JS reports through a continuation, so a hook chain never blocks a turn.
 
 The agent loop is native Zig ([`Turn.zig`](src/Turn.zig), with its building blocks in [`agent.zig`](src/agent.zig)). Plugins shape it through `before_model` and `before_tool` hooks, prompt sections and tools, but cannot replace it. That keeps the hot path, provider streaming and recording out of the JS heap, and the loop runs when no plugin loads.
 
@@ -132,8 +132,8 @@ The `agent` tool ([`subagent.zig`](src/subagent.zig)) starts a child Turn in a c
 Clean unloading of hooks and tools keeps debris from building up as models change ([Cordis](https://www.mindstudio.ai/blog/deepseek-harness-plugin-architecture) showed why). `oi` gets the guarantee in a few hundred lines ([`plane.zig`](src/plane/plane.zig), [`Isolate.zig`](src/plane/Isolate.zig)):
 
 1. **Bounded memory.** Each plugin gets its own `JSRuntime`, created with `JS_NewRuntime2` and a byte-counting allocator. The allocator refuses an allocation that would pass the cap before QuickJS sees it, so the script gets a catchable out-of-memory error. The cap is 128 MB per plugin and 64 MB per Codemode call (`codemode_mem_mb`).
-2. **Every registration is tagged with its owner.** `host_register` reads the calling `Instance` from the C function's opaque pointer and records its `Plugin_Handle` on each tool, hook, prompt and agent profile.
-3. **Unloading is deterministic.** `plane_unload` sweeps that handle's tools, hooks, prompts and agent profiles, then frees the runtime. The unit tests check that 0 bytes are still charged to it afterwards. `/reload` reloads every plugin this way.
+2. **Every registration is tagged with its owner.** `host_register` reads the calling `Instance` from the C function's opaque pointer and records its `Plugin_Handle` on each tool, hook, prompt, agent profile and command. Timers live in the plugin's own isolate.
+3. **Unloading is deterministic.** `plane_unload` sweeps that handle's tools, hooks, prompts, agent profiles and commands, then frees the runtime, which drops its timers and cancels the model calls its pending promises wait on. The unit tests check that 0 bytes are still charged to it afterwards. `/reload` reloads every plugin this way.
 
 ```zig
 pub fn unload(p: *Plane, h: Handle) void {
@@ -151,7 +151,10 @@ pub fn unload(p: *Plane, h: Handle) void {
 - When a script awaits a tool call or another host operation, the host creates a Promise with `JS_NewPromiseCapability` and runs the work as a job (`Kernel.spawn`, a task in an `std.Io.Group`).
 - The finished job goes on a completion queue. The main-thread pump runs its continuation, resolves the Promise and drains `JS_ExecutePendingJob`.
 - Only the main thread touches SQLite or a JS runtime.
-- A Codemode isolate runs under the scope of the call that created it, so its inner calls get that agent's policy. A plugin names the session it acts for (`oi.tools.call(name, input, {session_id})`) and runs under that session's live agent, or the kernel's sessionless base scope.
+- A Codemode isolate runs under the scope of the call that created it, so its inner calls get that agent's policy. A plugin names the session it acts for (`oi.tools.call(name, input, {session_id})`, with the id from a tool handler's `ctx` or a hook payload) and runs under that session's live agent, or the kernel's sessionless base scope. `oi.agents.spawn` is the `agent` tool called this way, so a plugin's sub-agents get the session's limits.
+- Plugin timers fire from the pump. A pending `setTimeout` counts as work that can still settle a promise; an interval does not.
+- `oi.fetch` and `oi.llm.complete` are host calls too ([`host.zig`](src/plane/host.zig)). `oi.fetch` reaches only the hosts the user's own config lists for that plugin (`plugins.<name>.net`); a model call made for a session is charged to its running turn.
+- A plugin's credentials (`plugins.<name>.secrets`, keychain or env refs) never enter its isolate. `oi.secret(name)` is a placeholder; the fetch worker resolves it while building the request, after the host check, and refuses a value that would change the URL's host. The value is redacted from the reply and tracked for tool-output redaction, so a granted host that echoes it back can't hand it to the plugin.
 
 **Deadlines and cancellation.** One synchronous plugin slice may run 30 s. A Codemode call has a 60 s wall clock that includes time spent awaiting tools. The `JS_SetInterruptHandler` callback checks the isolate's cancel token along with the deadlines ([Query.Farm](https://query.farm/blog/quickjs-for-duckdb-2/)), and the pump cancels a cancelled scope's model stream, which interrupts its blocking read.
 
@@ -243,7 +246,7 @@ Open:
 
 - a Windows sandbox,
 - a Wasm or out-of-process plugin backend,
-- sub-agents started from Codemode or plugins (the `agent` tool is loop-only),
+- sub-agents started from Codemode (the loop and plugins start them),
 - live testing against provider APIs (the adapters are tested against `tests/fixtures/fake_llm.py`).
 
 > Keep the kernel small enough to audit in an afternoon, keep the plugins malleable enough to rewrite in a minute, and never trust the plugin layer to enforce OS security.

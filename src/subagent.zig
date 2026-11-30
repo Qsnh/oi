@@ -593,7 +593,10 @@ pub fn start(k: *Kernel, dc: dispatch.Ctx, input: json.Value, cont: Cont) void {
     const to = json.str(input, "to");
     if (to.len > 0) return followUp(k, a, parent, to, input, cont);
 
-    if (dc.origin != .loop) return k.complete(cont, .failure("sub-agents can only be started by the agent loop, not from codemode or plugins"));
+    // A plugin starts agents for a running session (oi.agents.spawn); a
+    // Codemode script cannot.
+    if (dc.origin == .codemode) return k.complete(cont, .failure("sub-agents can only be started by the agent loop or a plugin, not from codemode"));
+    if (dc.origin == .plugin and parent.sid.len == 0) return k.complete(cont, .failure("oi.agents.spawn needs the session_id of a running session"));
     if (k.cfg.subagents == .off) return k.complete(cont, .failure("sub-agents are turned off (config: subagents)"));
     if (!parent.canSpawn()) {
         return k.complete(cont, .failure(if (parent.depth >= k.cfg.subagent_max_depth)
@@ -610,8 +613,13 @@ pub fn start(k: *Kernel, dc: dispatch.Ctx, input: json.Value, cont: Cont) void {
         return k.complete(cont, .failure(std.fmt.allocPrint(a, "unknown agent type \"{s}\" (known: {s})", .{ type_name, names.items }) catch "unknown agent type"));
     };
     const ctx_name = json.str(input, "context");
-    const context: Context = if (ctx_name.len > 0) (std.meta.stringToEnum(Context, ctx_name) orelse
+    var context: Context = if (ctx_name.len > 0) (std.meta.stringToEnum(Context, ctx_name) orelse
         return k.complete(cont, .failure("context must be fresh or fork"))) else prof.context;
+    if (context == .fork and dc.origin != .loop) {
+        // a fork continues the parent's own tool call; a plugin has none
+        if (ctx_name.len > 0) return k.complete(cont, .failure("context \"fork\" is only for agents the model starts"));
+        context = .fresh;
+    }
     const iso = json.str(input, "isolation");
     const worktree = if (iso.len > 0) std.mem.eql(u8, iso, "worktree") else prof.worktree;
     const background = if (json.get(input, "background")) |b| (b == .bool and b.bool) else prof.background;
