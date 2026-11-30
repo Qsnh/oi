@@ -33,6 +33,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `compact_threshold` | input tokens that trigger compaction | `400000` |
 | `bash_timeout_ms` | shell command timeout | `120000` |
 | `auto_update` | install new releases in the background | `true` |
+| `titles` | name new sessions with a small model: `true`, `false`, or the `provider/model` to use | `true` |
 | `codemode_mem_mb`, `codemode_timeout_ms` | Codemode memory and time limits | `64`, `60000` |
 | `subagents` | `true`, `false`, or `"explicit"` (delegate only when asked) | `true` |
 | `subagent_max_parallel` | sub-agents running at once | `6` |

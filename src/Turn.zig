@@ -29,6 +29,7 @@ const Scope = @import("Scope.zig");
 const subagent = @import("subagent.zig");
 const hooks = @import("hooks.zig");
 const expand = @import("expand.zig");
+const title = @import("title.zig");
 const TurnResult = agent.TurnResult;
 
 k: *Kernel,
@@ -140,7 +141,7 @@ pub fn start(k: *Kernel, scope: *Scope, opts: Options) Error!*Turn {
             t.user_text = ka.dupe(u8, exp.text) catch "";
             t.notes = ka.dupe(u8, exp.notes) catch "";
             if (exp.mcp_prompt) |mp| t.mcp_prompt = .{ .name = ka.dupe(u8, mp.name) catch "", .args = ka.dupe(u8, mp.args) catch "" };
-            k.store.setTitle(scope.sid, util.firstLine(if (exp.command.len > 0) exp.command else text, 80));
+            if (scope.isRoot()) title.name(k, scope, text, exp.command);
         }
     }
     scope.retain();

@@ -1043,6 +1043,7 @@ pub const Ui = struct {
                 ui.turn_error = true;
             },
             .turn_end => ui.open = null,
+            .title => if (std.mem.eql(u8, u.session_id, ui.s.sid)) ui.setTitle(util.firstLine(u.text, 60)),
             .agent_start, .agent_end, .agent_status, .turn_start => {},
         }
         ui.tick(ui.k);

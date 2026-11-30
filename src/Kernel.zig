@@ -31,6 +31,7 @@ const scrubbedEnv = @import("secrets.zig").scrubbedEnv;
 const ReplayState = @import("replay.zig").State;
 pub const Scope = @import("Scope.zig");
 const subagent = @import("subagent.zig");
+const title = @import("title.zig");
 const Shells = @import("shells.zig");
 const Commands = @import("commands.zig");
 const Skills = @import("skills.zig");
@@ -80,6 +81,8 @@ shells: Shells.Registry = .{},
 /// Custom slash commands (commands.zig) and skills (skills.zig).
 commands: Commands.Registry = .{},
 skills: Skills.Registry = .{},
+/// Title requests in flight (title.zig).
+titles: title.Registry = .{},
 /// Sessions whose session_start hooks ran in this process (gpa keys).
 started: std.StringHashMapUnmanaged(void) = .empty,
 
@@ -148,6 +151,9 @@ pub const Update = struct {
         /// A root agent's turn started (text: the user message event id,
         /// or "" for a turn the kernel started on its own).
         turn_start = 10,
+        /// A root session was named (text: the title): first after its
+        /// first message, then again when the generated title replaces it.
+        title = 11,
 
         pub fn name(k: Kind) []const u8 {
             return @tagName(k);
@@ -434,6 +440,8 @@ pub fn reloadLibrary(k: *Kernel) void {
 }
 
 pub fn close(k: *Kernel) void {
+    // title requests may still be streaming: they need a working kernel
+    k.titles.drain(k);
     // the plane unloads plugins (and their agent profiles) first
     if (k.ext) |e| e.vtable.shutdown(e.ptr);
     k.ext = null;

@@ -29,6 +29,7 @@ enum oi_event_kind {
     OI_AGENT_END = 8,    /* a sub-agent finished (text: stop reason) */
     OI_AGENT_STATUS = 9, /* a sub-agent progress line */
     OI_TURN_START = 10,  /* a root turn started */
+    OI_TITLE = 11,       /* a root session was named (text: the title) */
 };
 
 /* One event. Strings are valid for the duration of the callback; empty

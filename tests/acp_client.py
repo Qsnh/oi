@@ -56,6 +56,7 @@ print("updates:", sorted(set(kinds)), "chunks:", kinds.count("agent_message_chun
 print("tool statuses:", [u.get("status") for u in ups if u["sessionUpdate"] == "tool_call_update"])
 print("user_message:", any(u["sessionUpdate"] == "user_message" and u["messageId"] == mid for u in ups))
 print("usage:", [("cost" in u and "size" in u) for u in ups if u["sessionUpdate"] == "usage_update"])
+print("titles:", [u.get("title") for u in ups if u["sessionUpdate"] == "session_info_update"])
 r = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "write a file"}], "idempotencyKey": "k-1"})
 print("idempotent retry:", r["result"]["messageId"] == mid)
 
@@ -86,6 +87,7 @@ print("resume unknown:", r["error"]["code"])
 r = call("session/list", {})
 ids = [s["sessionId"] for s in r["result"]["sessions"]]
 print("list:", sid in ids and child not in ids)
+print("listed title:", [x.get("title") for x in r["result"]["sessions"] if x["sessionId"] == sid])
 r = call("_oi/tree", {"sessionId": sid})
 print(r["result"]["tree"].strip().splitlines()[-1])
 r = call("session/set_config_option", {"sessionId": sid, "configId": "model", "type": "id", "value": "openai/gpt-6.2-sol"})

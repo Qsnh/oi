@@ -110,6 +110,11 @@ pub const Config = struct {
     no_plugins: bool = false,
     /// Install new releases in the background.
     auto_update: bool = true,
+    /// Name new sessions with a small model (title.zig).
+    titles: bool = true,
+    /// "provider/model" for titles ("" = a small model on the session's
+    /// provider).
+    title_model: []const u8 = "",
     /// The `agent` tool: on, explicit (only when the user asks), or off.
     subagents: Subagents = .on,
     /// Running sub-agents across the whole kernel; more wait in a queue.
@@ -320,6 +325,14 @@ fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, bas
         else => return diag.set("subagents must be true, false or \"explicit\"", .{}),
     };
     if (json.get(v, "auto_update") != null) cfg.auto_update = json.boolean(v, "auto_update");
+    if (json.get(v, "titles")) |tv| switch (tv) {
+        .bool => |on| cfg.titles = on,
+        .string => |str| {
+            cfg.titles = true;
+            cfg.title_model = str;
+        },
+        else => return diag.set("titles must be true, false or a \"provider/model\"", .{}),
+    };
     if (json.str(v, "permission_mode").len > 0) {
         const s = json.str(v, "permission_mode");
         cfg.mode = PermissionMode.parse(s) orelse return diag.set("unknown permission_mode \"{s}\"", .{s});

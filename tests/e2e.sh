@@ -343,6 +343,7 @@ section "M3 · ACP over stdio"
 W="$T/w4"; mkdir -p "$W"
 mock s5 <<'EOF'
 {"text":"Writing it.","tool":"write","input":{"path":"acp.txt","content":"from acp\n"}}
+{"agent":"title","text":"**Title:** \"Write acp.txt.\"\n"}
 {"text":"Done."}
 {"tool":"agent","input":{"description":"read the file","task":"Read acp.txt and report its content.","type":"explore"}}
 {"agent":"explore","tool":"read","input":{"path":"acp.txt"}}
@@ -355,6 +356,7 @@ check "prompt -> messageId, running -> idle" 'grep -q "messageId: True | states:
 check "session/request_permission round-trip" 'grep -q "permission asked: write acp.txt | subject: tool_call" <<<"$out" && [ -f "$W/acp.txt" ]'
 check "tool_call_update lifecycle" "grep -q \"tool statuses: \\['in_progress', 'completed'\\]\" <<<\"\$out\""
 check "usage_update with cost" 'grep -q "usage: \[True\]" <<<"$out"'
+check "session_info_update: first line, then the generated title" "grep -q \"titles: \\['write a file', 'Write acp.txt'\\]\" <<<\"\$out\" && grep -q \"listed title: \\['Write acp.txt'\\]\" <<<\"\$out\"" "$out"
 check "idempotencyKey retry is not inserted twice" 'grep -q "idempotent retry: True" <<<"$out"'
 check "sub-agent is a child session (announced first, linked)" 'grep -q "subagent announced first: True" <<<"$out" && grep -q "parent links child: True" <<<"$out" && grep -q "child updates: .*tool_call_update" <<<"$out"' "$out"
 check "a child session refuses prompts" 'grep -q "prompt to child: -32602" <<<"$out"'
@@ -513,6 +515,26 @@ rm -rf "$W/.oi/plugins"
 check "worktree isolation keeps the checkout clean" '[ ! -e "$WG/wt.txt" ] && ls "$XDG_DATA_HOME"/oi/worktrees/wgit/*/wt.txt >/dev/null 2>&1 && grep -q "\[worktree " "$T/sa6.rec"' "$out"
 
 # ---------------------------------------------------------------------------
+section "Session titles"
+W="$T/wti"; mkdir -p "$W"
+mock ti <<'EOF'
+{"agent":"title","text":"Fix login crash on empty email"}
+{"text":"Looking into it."}
+EOF
+SCRIPT=ti; out=$(run "$W" -p "$(printf 'the login page crashes\nwhen the email is empty')" 2>&1)
+check "a small model names the session" '[ "$(sq "select title from sessions where cwd='"'"'$W'"'"'")" = "Fix login crash on empty email" ]' "$out"
+python3 - "$T/ti.rec" <<'EOF' && ok "title request: small model, first message only, no tools" || bad "title request shape"
+import json,sys
+r=json.loads(open(sys.argv[1]).readline())
+assert r["model"]=="claude-haiku-5-5" and r["max_tokens"]==4096 and "tools" not in r, r
+assert r["output_config"]["effort"]=="low"
+assert "You name conversations" in r["system"][0]["text"]
+assert len(r["messages"])==1 and "<message>\nthe login page crashes\nwhen the email is empty\n</message>" in r["messages"][0]["content"][0]["text"]
+EOF
+W="$T/wti2"; mkdir -p "$W/.oi"; echo '{"titles": false}' > "$W/.oi/config.json"
+SCRIPT=ti; rm -f "$T/ti.rec"; out=$(run "$W" -p "$(printf 'the login page crashes\nwhen the email is empty')" 2>&1)
+check "titles: false keeps the first line" '[ "$(sq "select title from sessions where cwd='"'"'$W'"'"'")" = "the login page crashes" ] && [ "$(wc -l < "$T/ti.rec")" -eq 1 ]' "$out"
+
 section "M4 · sandbox helper, replay"
 check "Landlock blocks writes outside roots" '! "$OI" __sandbox --write "$T" --net on -- /bin/sh -c "echo x > $HOME/oi-e2e-sb" 2>/dev/null && [ ! -e "$HOME/oi-e2e-sb" ]'
 check "writes inside roots allowed" '"$OI" __sandbox --write "$T" --net on -- /bin/sh -c "echo x > $T/inside" && [ -f "$T/inside" ]'

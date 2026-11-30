@@ -815,6 +815,7 @@ fn sink(r: *Rpc, u: Kernel.Update) void {
         },
         .notice => update(r, sid, "{{\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":{f}}}", .{json.fmtString(util.firstLine(u.text, 300))}),
         .@"error" => update(r, sid, "{{\"sessionUpdate\":\"notice\",\"severity\":\"error\",\"title\":{f}}}", .{json.fmtString(util.firstLine(u.text, 300))}),
+        .title => update(r, sid, "{{\"sessionUpdate\":\"session_info_update\",\"title\":{f}}}", .{json.fmtString(u.text)}),
         .turn_start => {
             // root work: running (a turn started by this connection, or one
             // the kernel started on its own after a background report)

@@ -238,9 +238,18 @@ fn collect(s: *Store, a: Allocator, sid: []const u8, out: *std.ArrayList(Session
     }
 }
 
-/// Sets the title once (the first prompt names the session).
-pub fn setTitle(s: *Store, sid: []const u8, title: []const u8) void {
-    s.db.run("UPDATE sessions SET title = ? WHERE id = ? AND title = ''", .{ title, sid }) catch {};
+/// Sets the title of an untitled session (the first prompt names it).
+/// False when it already had one.
+pub fn setTitle(s: *Store, sid: []const u8, title: []const u8) bool {
+    s.db.run("UPDATE sessions SET title = ? WHERE id = ? AND title = ''", .{ title, sid }) catch return false;
+    return s.db.changes() > 0;
+}
+
+/// Replaces the title only while it is still `old` (a generated title
+/// never overwrites one that changed meanwhile).
+pub fn replaceTitle(s: *Store, sid: []const u8, old: []const u8, title: []const u8) bool {
+    s.db.run("UPDATE sessions SET title = ? WHERE id = ? AND title = ?", .{ title, sid, old }) catch return false;
+    return s.db.changes() > 0;
 }
 
 pub const SetHeadError = Error || error{NotInSession};

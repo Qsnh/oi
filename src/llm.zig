@@ -21,7 +21,7 @@ pub const responses = @import("wire/responses.zig");
 pub const completions = @import("wire/completions.zig");
 pub const gemini = @import("wire/gemini.zig");
 
-pub const Purpose = enum { turn, compaction, review };
+pub const Purpose = enum { turn, compaction, review, title };
 
 /// Canonical request. `messages` are Anthropic-shaped canonical messages
 /// (agent.buildMessages); assistant messages carry "_src" provenance so each
@@ -603,6 +603,12 @@ pub const Mock = struct {
         @memset(used, false);
         m.* = .{ .lines = lines.items, .agents = agents.items, .used = used, .record = util.getenv(env, "OI_MOCK_RECORD") };
         return m;
+    }
+
+    /// True when some line answers the agent profile `agent`.
+    pub fn answers(m: *const Mock, agent: []const u8) bool {
+        for (m.agents) |x| if (std.mem.eql(u8, x, agent)) return true;
+        return false;
     }
 
     /// The `delay_ms` of the line the last `complete` consumed.
