@@ -107,6 +107,12 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         .openrouter => try body.object.put(a, "reasoning", try json.object(a, .{ .effort = effort })),
         .none => {},
     };
+    // fast mode, in each API's own words (the catalog says which tier)
+    if (req.fastOf(k)) switch (m.fastMode()) {
+        .service_tier => try body.object.put(a, "service_tier", .{ .string = m.fastTier() }),
+        .gateway => try body.object.put(a, "providerOptions", try json.object(a, .{ .gateway = .{ .serviceTier = m.fastTier() } })),
+        .speed, .none => {},
+    };
     var w: llm.WireRequest = .{
         .url = try std.fmt.allocPrint(a, "{s}/chat/completions", .{m.base_url}),
         .body = try json.stringify(a, body),
@@ -260,6 +266,7 @@ pub const State = struct {
         if (json.str(v, "id").len > 0 and res.id.len == 0) res.id = json.str(v, "id");
         if (json.str(v, "model").len > 0 and res.model.len == 0) res.model = json.str(v, "model");
         if (json.get(v, "usage")) |u| usage(res, u);
+        if (servedFast(v)) |fast| res.fast = fast;
         for (json.arr(v, "choices")) |ch| {
             if (json.get(ch, "usage")) |u| usage(res, u); // Moonshot
             const d = json.get(ch, "delta") orelse .null;
@@ -292,6 +299,19 @@ pub const State = struct {
         }
         // usage may still follow in a final chunk; [DONE] or EOF ends it
         if (st.finish_reason.len > 0 and res.stop_reason.len == 0) call.done = true;
+    }
+
+    /// Whether a chunk says the call ran fast: `service_tier` (OpenAI,
+    /// OpenRouter) or Vercel's `provider_metadata.gateway` (`routing.speed`,
+    /// `serviceTier`). Null when the chunk does not say.
+    fn servedFast(v: json.Value) ?bool {
+        const tier = json.str(v, "service_tier");
+        if (tier.len > 0) return eql(u8, tier, "priority") or eql(u8, tier, "fast") or eql(u8, tier, "ultrafast");
+        const meta = json.get(v, "provider_metadata") orelse return null;
+        const gw = json.get(meta, "gateway") orelse return null;
+        if (json.str(json.get(gw, "routing") orelse .null, "speed").len > 0) return eql(u8, json.str(json.get(gw, "routing").?, "speed"), "fast");
+        if (json.str(gw, "serviceTier").len > 0) return eql(u8, json.str(gw, "serviceTier"), "priority");
+        return null;
     }
 
     fn usage(res: *llm.Result, u: json.Value) void {

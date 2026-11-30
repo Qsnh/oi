@@ -63,6 +63,7 @@ const Sess = struct {
     cwd: []const u8,
     model: catalog.Model,
     effort: []const u8,
+    fast: bool = false,
     /// The turn this connection started (null: idle, or a turn the kernel
     /// started on its own, which the sink reports).
     turn: ?*Turn = null,
@@ -406,6 +407,9 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
                     if (std.mem.eql(u8, l, value)) break;
                 } else return q.fail(Code.invalid_params, "unknown effort level");
                 s.effort = try s.arena.allocator().dupe(u8, value);
+            } else if (std.mem.eql(u8, id, "fast")) {
+                if (!std.mem.eql(u8, value, "on") and !std.mem.eql(u8, value, "off")) return q.fail(Code.invalid_params, "fast must be on or off");
+                s.fast = std.mem.eql(u8, value, "on");
             } else return q.fail(Code.invalid_params, "unknown configId");
             q.reply("{{\"configOptions\":{s}}}", .{try configOptions(r, a, s)});
         },
@@ -483,6 +487,7 @@ fn activate(r: *Rpc, sid: []const u8, cwd: []const u8, model: catalog.Model) All
     s.id = try sa.dupe(u8, sid);
     s.cwd = try sa.dupe(u8, cwd);
     s.effort = try sa.dupe(u8, r.k.cfg.effort);
+    s.fast = r.k.cfg.fast;
     try r.sessions.put(gpa, s.id, s);
     return s;
 }
@@ -549,7 +554,7 @@ fn startTurn(r: *Rpc, s: *Sess, id_json: []const u8, text: []const u8, blocks_js
     const images = promptImages(sa, json.parseOrNull(sa, blocks_json) orelse .null, &why) catch |e| {
         return failRaw(r, id_json, Code.invalid_params, if (e == error.Invalid) why else "out of memory");
     };
-    const t = agent.startPrompt(k, .{ .sid = s.id, .text = text, .model = s.model, .effort = s.effort, .key = key, .blocks = images }, .init(s, turnDone)) catch |e| {
+    const t = agent.startPrompt(k, .{ .sid = s.id, .text = text, .model = s.model, .effort = s.effort, .fast = s.fast, .key = key, .blocks = images }, .init(s, turnDone)) catch |e| {
         return failRaw(r, id_json, Code.internal, switch (e) {
             error.Busy => "the session is busy",
             error.OutOfMemory => "out of memory",
@@ -771,7 +776,10 @@ fn configOptions(r: *Rpc, a: Allocator, s: *Sess) Allocator.Error![]const u8 {
     try b.print(a, "]}},{{\"configId\":\"mode\",\"name\":\"Permissions\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"{s}\",\"options\":[{{\"value\":\"ask\",\"name\":\"Ask\",\"description\":\"Reads run; writes, shell and MCP ask\"}},{{\"value\":\"auto\",\"name\":\"Auto\",\"description\":\"A reviewer model checks shell, MCP and web calls first\"}},{{\"value\":\"yolo\",\"name\":\"Yolo\",\"description\":\"Every call runs, unreviewed\"}},{{\"value\":\"read-only\",\"name\":\"Read-only\",\"description\":\"Writes, shell and MCP are denied\"}}]}}", .{k.cfg.mode.name()});
     try b.print(a, ",{{\"configId\":\"effort\",\"name\":\"Effort\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":{f},\"options\":[", .{json.fmtString(s.effort)});
     for (config.effort_levels, 0..) |l, i| try b.print(a, "{s}{{\"value\":\"{s}\",\"name\":\"{s}\"}}", .{ if (i > 0) "," else "", l, l });
-    try b.appendSlice(a, "]}]");
+    try b.appendSlice(a, "]}");
+    // only where the model has it
+    if (s.model.fastMode() != .none) try b.print(a, ",{{\"configId\":\"fast\",\"name\":\"Fast mode\",\"description\":\"Faster output at premium pricing\",\"type\":\"select\",\"currentValue\":\"{s}\",\"options\":[{{\"value\":\"off\",\"name\":\"Off\"}},{{\"value\":\"on\",\"name\":\"On\"}}]}}", .{if (s.fast) "on" else "off"});
+    try b.append(a, ']');
     return b.items;
 }
 

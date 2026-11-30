@@ -58,6 +58,7 @@ pub const list = [_]Command{
     .{ .name = "usage", .args = "[codex]", .desc = "Show your subscription's usage limits" },
     .{ .name = "model", .args = "[provider/model]", .desc = "Choose a model, or pass provider/model", .noun = "Models", .choices = modelChoices },
     .{ .name = "effort", .args = "[level]", .desc = "Set the reasoning effort for the current model", .noun = "Effort levels", .choices = effortChoices },
+    .{ .name = "fast", .args = "[on|off]", .desc = "Toggle fast mode: faster output at premium pricing, where the model has it" },
     .{ .name = "mode", .args = "[ask|auto|yolo|read-only]", .desc = "Set the permission mode", .noun = "Permission modes", .choices = modeChoices },
     .{ .name = "status", .aliases = &.{"session"}, .desc = "Show the session, model, permissions and sandbox" },
     .{ .name = "tree", .desc = "Show this session's event tree" },
@@ -339,6 +340,7 @@ pub const Session = struct {
             try w.print("model     {s} · {s} · context {s} · max out {s}{s}\n", .{ k.cfg.model, m.api.name(), util.humanTokens(&b1, m.context_window), util.humanTokens(&b2, m.max_output), if (m.reasoning) " · reasoning" else "" });
             const eff = m.effort(k.cfg.effort);
             if (eff.len > 0) try w.print("effort    {s}\n", .{eff});
+            if (k.cfg.fast) try w.print("fast      {s}\n", .{if (m.fastMode() != .none) "on" else "on (this model has no fast mode)"});
             try w.print("mode      {s}\n", .{k.cfg.mode.name()});
             try w.print("sandbox   {s}{s}\n", .{ if (k.cfg.sandbox == .off) "off" else oi.sandbox.describe(&sb), if (k.cfg.network) "" else " · no network" });
             try w.print("cwd       {s}\n", .{k.cfg.cwd});
@@ -401,6 +403,18 @@ pub const Session = struct {
             } else if (!eql(u8, eff, arg)) {
                 try w.print("effort → {s} ({s} accepts {s}){s}\n", .{ arg, k.cfg.model, eff, saved });
             } else try w.print("effort → {s}{s}\n", .{ eff, saved });
+        } else if (eql(u8, name, "fast")) {
+            const on = if (arg.len == 0) !k.cfg.fast else if (eql(u8, arg, "on")) true else if (eql(u8, arg, "off")) false else {
+                try w.writeAll("usage: /fast [on|off]\n");
+                return false;
+            };
+            k.cfg.fast = on;
+            const saved = s.saveSetting(a, "fast", if (on) "on" else "off");
+            if (!on) {
+                try w.print("fast mode off{s}\n", .{saved});
+            } else if (k.model.fastMode() == .none) {
+                try w.print("fast mode on ({s} has none; applies to models that do){s}\n", .{ k.cfg.model, saved });
+            } else try w.print("fast mode on: faster output at premium pricing{s}\n", .{saved});
         } else if (eql(u8, name, "mode")) {
             if (arg.len == 0) {
                 try w.print("permission mode: {s}\n", .{k.cfg.mode.name()});

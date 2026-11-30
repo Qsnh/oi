@@ -33,6 +33,7 @@ const agent = @import("agent.zig");
 const checkpoint = @import("checkpoint.zig");
 const rewind = @import("rewind.zig");
 const commands = @import("commands.zig");
+const config = @import("config.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
 const build_options = @import("build_options");
@@ -56,7 +57,7 @@ pub const Options = struct {
     /// Also serve the web UI.
     web: bool = false,
     /// GET /models: the models a client may pick from, as JSON
-    /// ({current, models: [{id, name, provider, provider_name, connected}]}); runs on the
+    /// ({current, effort, fast, models: [{id, name, provider, provider_name, connected, efforts, fast}]}); runs on the
     /// main thread. Null lists every model in the catalog.
     models: ?*const fn (k: *Kernel, a: Allocator) Allocator.Error![]const u8 = null,
 };
@@ -286,6 +287,21 @@ fn writePrivate(io: Io, dir: []const u8, path: []const u8, data: []const u8) !vo
     try f.writeStreamingAll(io, data);
 }
 
+/// A model's knobs for clients: the effort levels it accepts (empty: it
+/// does not reason; null: any level) and whether it has fast mode.
+pub fn modelCaps(b: *std.ArrayList(u8), a: Allocator, m: @import("catalog.zig").Model) Allocator.Error!void {
+    if (!m.reasoning) {
+        try b.appendSlice(a, "\"efforts\":[]");
+    } else if (m.efforts.len == 0) {
+        try b.appendSlice(a, "\"efforts\":null");
+    } else {
+        try b.appendSlice(a, "\"efforts\":[");
+        for (m.efforts, 0..) |e, i| try b.print(a, "{s}{f}", .{ if (i > 0) "," else "", json.fmtString(e) });
+        try b.append(a, ']');
+    }
+    try b.print(a, ",\"fast\":{}", .{m.fastMode() != .none});
+}
+
 /// Runs a command on the main thread. Returns true when the command's
 /// `done` is set later (a prompt that waits for its turn).
 fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
@@ -347,10 +363,20 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
                 cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(if (e == error.Invalid) why else "out of memory")});
                 return false;
             };
+            // per-turn effort and fast mode (default: the configured ones)
+            const effort = json.str(v, "effort");
+            if (effort.len > 0) for (config.effort_levels) |l| {
+                if (std.mem.eql(u8, l, effort)) break;
+            } else {
+                cmd.status = 400;
+                cmd.result = try gpa.dupe(u8, "{\"error\":\"effort must be none, minimal, low, medium, high, xhigh or max\"}");
+                return false;
+            };
+            const fast: ?bool = if (json.get(v, "fast")) |f| (if (f == .bool) f.bool else null) else null;
             const wait = json.boolean(v, "wait");
             const run_state = try gpa.create(Running);
             run_state.* = .{ .srv = srv, .cmd = if (wait) cmd else null, .sid = try gpa.dupe(u8, info.id), .model = try model.ref(gpa) };
-            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model, .blocks = blocks }, .init(run_state, Running.done)) catch |e| {
+            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model, .effort = if (effort.len > 0) effort else null, .fast = fast, .blocks = blocks }, .init(run_state, Running.done)) catch |e| {
                 gpa.free(run_state.sid);
                 gpa.free(run_state.model);
                 gpa.destroy(run_state);
@@ -381,11 +407,13 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
                 return false;
             }
             var b: std.ArrayList(u8) = .empty;
-            try b.print(a, "{{\"current\":{f},\"models\":[", .{json.fmtString(try k.model.ref(a))});
+            try b.print(a, "{{\"current\":{f},\"effort\":{f},\"fast\":{},\"models\":[", .{ json.fmtString(try k.model.ref(a)), json.fmtString(k.cfg.effort), k.cfg.fast });
             var n: usize = 0;
             for (k.catalog.providers.values()) |p| for (p.models.values()) |m| {
                 if (m.api == .unsupported) continue;
-                try b.print(a, "{s}{{\"id\":{f},\"name\":{f},\"provider\":{f},\"provider_name\":{f},\"connected\":true}}", .{ if (n > 0) "," else "", json.fmtString(try m.ref(a)), json.fmtString(m.name), json.fmtString(p.id), json.fmtString(p.name) });
+                try b.print(a, "{s}{{\"id\":{f},\"name\":{f},\"provider\":{f},\"provider_name\":{f},\"connected\":true,", .{ if (n > 0) "," else "", json.fmtString(try m.ref(a)), json.fmtString(m.name), json.fmtString(p.id), json.fmtString(p.name) });
+                try modelCaps(&b, a, m);
+                try b.append(a, '}');
                 n += 1;
             };
             try b.appendSlice(a, "]}");
@@ -1233,7 +1261,7 @@ pub const openapi_spec =
     \\    },
     \\    "/session/{id}": {"get": {"summary": "Session with its current branch (root to head)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "session", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/Session"}, {"type": "object", "properties": {"path": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}}}}]}}}}, "404": {"description": "not found"}}}},
     \\    "/session/{id}/tree": {"get": {"summary": "Event tree (text)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "tree", "content": {"text/plain": {}}}}}},
-    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn (slash commands and @-mentions in the text are expanded). Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "wait": {"type": "boolean", "default": false}, "images": {"type": "array", "description": "images sent with the text (PNG, JPEG, GIF, WebP; at most 5 MB each)", "items": {"type": "object", "required": ["media_type", "data"], "properties": {"media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text, unknown model or invalid image"}, "409": {"description": "a turn is already running on this session"}}}},
+    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn (slash commands and @-mentions in the text are expanded). Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "reasoning effort for this turn, clamped to what the model accepts; defaults to the configured one"}, "fast": {"type": "boolean", "description": "fast mode (faster output at premium pricing) where the model has it; defaults to the configured setting"}, "wait": {"type": "boolean", "default": false}, "images": {"type": "array", "description": "images sent with the text (PNG, JPEG, GIF, WebP; at most 5 MB each)", "items": {"type": "object", "required": ["media_type", "data"], "properties": {"media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text, unknown model or invalid image"}, "409": {"description": "a turn is already running on this session"}}}},
     \\    "/session/{id}/cancel": {"post": {"summary": "Cancel this session's running turn and the sub-agents it waits on (background sub-agents keep running)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"202": {"description": "cancelling"}, "409": {"description": "no turn is running"}}}},
     \\    "/session/{id}/children": {"get": {"summary": "The sub-agent sessions this session started", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "children", "content": {"application/json": {"schema": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/components/schemas/Child"}}}}}}}}}},
     \\    "/session/{id}/rewind": {"post": {"summary": "Move the head to an earlier event and restore the files oi wrote since", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["event_id"], "properties": {"event_id": {"type": "string"}, "files": {"type": "boolean", "default": true, "description": "also restore the workspace files"}, "force": {"type": "boolean", "default": false, "description": "overwrite files changed since oi wrote them"}}}}}}, "responses": {"200": {"description": "moved; lists restored, conflicting and failed files"}, "409": {"description": "the session is busy"}}}},

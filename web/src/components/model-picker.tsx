@@ -1,8 +1,8 @@
 import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList, ComboboxTrigger } from "@ui-sdk/solid/combobox"
 import { createMemo, createSignal, For, Show } from "solid-js"
 import type { Model } from "../api"
-import { chooseModel, chosenModel, state } from "../state"
-import { CheckIcon, DownIcon, SearchIcon, StarIcon } from "./icons"
+import { chooseEffort, chooseFast, chooseModel, chosenEffort, chosenFast, chosenModel, clampEffort, state } from "../state"
+import { BoltIcon, CheckIcon, DownIcon, SearchIcon, StarIcon } from "./icons"
 
 // Favorite models, remembered in this browser.
 function readFavorites(): string[] {
@@ -79,6 +79,14 @@ export function ModelPicker(props: { sessionId: string }) {
   // open on favorites when there are any, else on the current model's provider
   const openTab = () => setTab(favorites().length ? FAVORITES : current()?.provider || providers()[0]?.id || "")
   const nameOf = (id: string) => state.models.find((m) => m.id === id)?.name ?? id
+  // effort and speed follow the chosen model (T3 Code shows them in the picker too)
+  const currentModel = () => state.models.find((m) => m.id === value())
+  const levels = () => {
+    const e = currentModel()?.efforts
+    return e === undefined || e === null ? ANY_EFFORT : e
+  }
+  const effort = () => (levels().length ? clampEffort(chosenEffort(props.sessionId), currentModel()?.efforts) : "")
+  const fastOn = () => !!currentModel()?.fast && chosenFast(props.sessionId)
   // keep focus in the search field while using the rail
   const keepFocus = (e: MouseEvent) => e.preventDefault()
 
@@ -104,11 +112,23 @@ export function ModelPicker(props: { sessionId: string }) {
       filter={false}
       autoHighlight="selected"
     >
-      <ComboboxTrigger ref={setButton} class="btn model-btn" aria-label="Model" title={value()}>
-        <span>{value() ? nameOf(value()) : "Model"}</span>
+      <ComboboxTrigger
+        ref={setButton}
+        class="btn model-btn"
+        aria-label={`Model: ${value() ? nameOf(value()) : "none"}${effort() ? `, ${EFFORT_LABELS[effort()] ?? effort()} effort` : ""}${fastOn() ? ", fast" : ""}`}
+        title={value()}
+      >
+        <span class="model-btn-name">{value() ? nameOf(value()) : "Model"}</span>
+        <Show when={effort()}>
+          <span class="model-btn-effort">{EFFORT_LABELS[effort()] ?? effort()}</span>
+        </Show>
+        <Show when={fastOn()}>
+          <BoltIcon class="icon model-btn-fast" />
+        </Show>
         <DownIcon />
       </ComboboxTrigger>
       <ComboboxContent class="popup model-popup" anchor={button()} side="top" align="start">
+        <div class="model-body">
         <div class="model-rail" role="toolbar" aria-label="Providers" aria-orientation="vertical">
           <button
             type="button"
@@ -160,6 +180,11 @@ export function ModelPicker(props: { sessionId: string }) {
                   <Show when={mixed()}>
                     <span class="popup-sub model-provider">{tabName(m.provider)}</span>
                   </Show>
+                  <Show when={m.fast}>
+                    <span title="Has fast mode" style={{ display: "inline-flex" }}>
+                      <BoltIcon class="icon model-fast" />
+                    </span>
+                  </Show>
                   <Show when={m.id === value()}>
                     <CheckIcon class="icon model-check" />
                   </Show>
@@ -191,7 +216,92 @@ export function ModelPicker(props: { sessionId: string }) {
           </ComboboxEmpty>
           </div>
         </div>
+        {/* the chosen model's effort levels, beside its list (T3 Code's column) */}
+        <div class="model-effort" role="radiogroup" aria-label="Effort">
+          <p class="model-heading">Effort</p>
+          <Show when={levels().length} fallback={<p class="model-effort-none">This model does not reason</p>}>
+            <For each={levels()}>
+              {(l) => (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={l === effort() ? "true" : "false"}
+                  class="model-effort-row"
+                  onMouseDown={keepFocus}
+                  onClick={() => chooseEffort(props.sessionId, l)}
+                >
+                  <span>{EFFORT_LABELS[l] ?? l}</span>
+                  <Show when={l === effort()}>
+                    <CheckIcon class="icon model-check" />
+                  </Show>
+                </button>
+              )}
+            </For>
+          </Show>
+        </div>
+        </div>
+        <div class="model-foot">
+          {/* phones: no room for the column, so the levels sit here */}
+          <Show when={levels().length}>
+            <div class="model-effort-chips" role="radiogroup" aria-label="Effort">
+              <For each={levels()}>
+                {(l) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={l === effort() ? "true" : "false"}
+                    class="segment"
+                    onMouseDown={keepFocus}
+                    onClick={() => chooseEffort(props.sessionId, l)}
+                  >
+                    {EFFORT_SHORT[l] ?? l}
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show
+            when={currentModel()?.fast}
+            fallback={<span class="model-foot-note">{currentModel() ? "Standard speed only" : ""}</span>}
+          >
+            <div class="segments" role="radiogroup" aria-label="Speed">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!fastOn() ? "true" : "false"}
+                class="segment"
+                onMouseDown={keepFocus}
+                onClick={() => chooseFast(props.sessionId, false)}
+              >
+                Standard
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={fastOn() ? "true" : "false"}
+                class="segment"
+                title="Faster output at premium pricing (about 2×)"
+                onMouseDown={keepFocus}
+                onClick={() => chooseFast(props.sessionId, true)}
+              >
+                <BoltIcon class="icon" /> Fast
+              </button>
+            </div>
+          </Show>
+        </div>
       </ComboboxContent>
     </Combobox>
   )
 }
+
+const EFFORT_LABELS: Record<string, string> = {
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+}
+const EFFORT_SHORT: Record<string, string> = { none: "None", minimal: "Min", low: "Low", medium: "Med", high: "High", xhigh: "XHigh", max: "Max" }
+const ANY_EFFORT = ["low", "medium", "high", "xhigh", "max"]

@@ -373,6 +373,7 @@ fn sendModel(t: *Turn) void {
         .tools = agent.activeTools(k, a, s, t.path) catch return t.finish("error", "out of memory"),
         .model = s.model,
         .effort = s.effort,
+        .fast = s.fast,
         .cache_key = s.cache_key,
         .agent = s.agent,
         .session_id = s.sid,

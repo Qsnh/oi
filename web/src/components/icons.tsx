@@ -28,6 +28,7 @@ export const StarIcon = svg("m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-
 export const FileIcon = svg("M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5")
 export const PaperclipIcon = svg("m21 11-8.6 8.6a5 5 0 0 1-7-7l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9")
 export const UploadIcon = svg("M12 15V4M7 9l5-5 5 5M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3")
+export const BoltIcon = svg("M13 2 4 14h7l-1 8 9-12h-7z")
 export const SearchIcon = svg("m21 21-4.3-4.3M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14")
 
 export function StopIcon(p: P) {

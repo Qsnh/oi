@@ -80,6 +80,8 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         const effort = m.effort(req.effortOf(k));
         if (effort.len > 0) try body.object.put(a, "output_config", try json.object(a, .{ .effort = effort }));
     }
+    // fast mode: only where the model has it (anything else is a 400)
+    if (req.fastOf(k) and m.fastMode() == .speed) try body.object.put(a, "speed", .{ .string = "fast" });
     // Automatic breakpoint for the growing conversation tail.
     if (caching) try body.object.put(a, "cache_control", try cacheMarker(a, k.cfg.prompt_cache));
     var betas: std.ArrayList([]const u8) = .empty;
@@ -231,6 +233,7 @@ pub const State = struct {
                 res.cache_write = json.int(u, "cache_creation_input_tokens");
                 res.tokens_in = json.int(u, "input_tokens") + res.cache_read + res.cache_write;
                 res.tokens_out = json.int(u, "output_tokens");
+                res.fast = std.mem.eql(u8, json.str(u, "speed"), "fast");
             }
         } else if (std.mem.eql(u8, typ, "content_block_start")) {
             const idx: usize = @intCast(@max(json.int(v, "index"), 0));
@@ -284,6 +287,7 @@ pub const State = struct {
                 if (json.str(d, "stop_reason").len > 0) res.stop_reason = json.str(d, "stop_reason");
             }
             if (json.get(v, "usage")) |u| {
+                if (json.str(u, "speed").len > 0) res.fast = std.mem.eql(u8, json.str(u, "speed"), "fast");
                 const out_n = json.int(u, "output_tokens");
                 if (out_n > 0) res.tokens_out = out_n;
                 const in_n = json.int(u, "input_tokens");

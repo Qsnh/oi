@@ -1,14 +1,23 @@
 //! Model catalog. Three layers, later ones override earlier ones:
 //!   1. a built-in snapshot (works offline, covers the main providers);
-//!   2. the models.dev registry, cached at ~/.cache/oi/models.json
-//!      (`oi models --refresh`, or fetched on first use of an unknown model);
+//!   2. oi's catalog (https://oi.egoist.dev/v1/models.json, built from
+//!      models.dev by website/scripts/models.ts), cached at
+//!      ~/.cache/oi/catalog.json (`oi models --refresh`, or fetched on first
+//!      use of an unknown model);
 //!   3. user `providers` in config.json (custom/self-hosted endpoints).
+//! All three share one shape, config.json's `providers`:
+//!   {"<provider>": {"name", "api", "base_url", "env": [...], "models": {
+//!     "<model>": {"name", "context", "max_output", "reasoning", "efforts": [...],
+//!                 "temperature", "images", "cost": {"input", "output", "cache_read",
+//!                 "cache_write"}, "fast": {"tier", "factor"}, "api", "base_url"}}}}
+//! (a model's `api`/`base_url` override its provider's: gateways like OpenCode
+//! Zen serve some models over another API).
 //! A model is addressed as "provider/model"; a bare id is looked up across
 //! providers, preferring the model's first-party provider.
 //!
 //! All catalog memory lives in the kernel arena. Registry documents are
-//! parsed into a throwaway arena and copied out: the models.dev JSON is
-//! several MB and its parsed tree several times that.
+//! parsed into a throwaway arena and copied out: the catalog JSON is
+//! a few MB and its parsed tree several times that.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -56,29 +65,6 @@ pub const WireApi = enum {
         inline for (aliases) |al| if (std.mem.eql(u8, s, al[0])) return al[1];
         return .unsupported;
     }
-
-    /// models.dev records the AI SDK package each provider needs; that tells
-    /// us which wire protocol it speaks.
-    pub fn fromNpm(npm: []const u8, has_url: bool) WireApi {
-        const map = std.StaticStringMap(WireApi).initComptime(.{
-            .{ "@ai-sdk/anthropic", .anthropic_messages },
-            .{ "@ai-sdk/openai", .openai_responses },
-            .{ "@ai-sdk/google", .google_generative },
-            .{ "@ai-sdk/openai-compatible", .openai_completions },
-            .{ "@ai-sdk/mistral", .openai_completions },
-            .{ "@ai-sdk/deepinfra", .openai_completions },
-            .{ "@openrouter/ai-sdk-provider", .openai_completions },
-            .{ "@ai-sdk/xai", .openai_completions },
-            .{ "@ai-sdk/groq", .openai_completions },
-            .{ "@ai-sdk/cerebras", .openai_completions },
-            .{ "@ai-sdk/togetherai", .openai_completions },
-            .{ "@ai-sdk/deepseek", .openai_completions },
-            .{ "@ai-sdk/fireworks", .openai_completions },
-        });
-        if (map.get(npm)) |api| return api;
-        // unknown SDK packages with a plain base URL are almost always OpenAI-compatible
-        return if (has_url) .openai_completions else .unsupported;
-    }
 };
 
 /// USD per million tokens.
@@ -107,6 +93,11 @@ pub const Model = struct {
     temperature: bool = true,
     images: bool = false,
     cost: Cost = .{},
+    /// The service tier that runs it faster on this provider ("fast",
+    /// "priority"; "" = none).
+    fast_tier: []const u8 = "",
+    /// That tier's price over the standard one.
+    fast_factor: f64 = 2,
 
     /// "provider/model".
     pub fn ref(m: Model, a: Allocator) Allocator.Error![]u8 {
@@ -127,6 +118,27 @@ pub const Model = struct {
             }
         }.f;
         return (f(input_uncached) * c.input + f(cache_read) * c.cache_read + f(cache_write) * c.cache_write + f(output) * c.output) / 1_000_000;
+    }
+
+    /// How to ask for this model's fast tier (as opencode does): on the
+    /// Messages API the "fast" tier is `speed`;
+    /// elsewhere it is `service_tier`; Vercel AI Gateway takes it in
+    /// `providerOptions.gateway`. ChatGPT plans (Codex) always offer priority.
+    pub fn fastMode(m: Model) FastMode {
+        const eql = std.mem.eql;
+        if (eql(u8, m.provider, "codex") and m.api == .openai_responses) return .service_tier;
+        if (m.fast_tier.len == 0) return .none;
+        if (eql(u8, m.provider, "vercel")) return .gateway;
+        return switch (m.api) {
+            .anthropic_messages => if (eql(u8, m.fast_tier, "fast")) .speed else .none,
+            .openai_responses, .openai_completions => .service_tier,
+            else => .none,
+        };
+    }
+
+    /// The tier value to send ("priority" for a ChatGPT plan).
+    pub fn fastTier(m: Model) []const u8 {
+        return if (m.fast_tier.len > 0) m.fast_tier else "priority";
     }
 
     /// Clamps the configured effort to what the model accepts ("" = don't send).
@@ -155,6 +167,24 @@ pub const Model = struct {
     }
 };
 
+pub const FastMode = enum {
+    none,
+    /// Anthropic Messages: `"speed": "fast"`, reported back as `usage.speed`.
+    speed,
+    /// OpenAI-style APIs: `"service_tier": <tier>`, reported back as `service_tier`.
+    service_tier,
+    /// Vercel AI Gateway: `"providerOptions": {"gateway": {"serviceTier": <tier>}}`,
+    /// reported back in `provider_metadata.gateway`.
+    gateway,
+};
+
+/// The tier oi's fast mode means among a model's service tiers: "fast", or
+/// else "priority" (the tier people know as fast). Slower tiers don't count.
+fn pickFastTier(tier: []const u8) []const u8 {
+    for ([_][]const u8{ "fast", "priority" }) |want| if (std.mem.eql(u8, tier, want)) return want;
+    return "";
+}
+
 /// A credential reference from config: `{"env": "VAR"}` or `{"keychain": "name"}`.
 pub const KeyRef = struct {
     env: []const u8 = "",
@@ -175,16 +205,29 @@ pub const Provider = struct {
     /// Send Anthropic-style cache_control markers over chat completions
     /// (proxies to Claude).
     cache_control: bool = false,
+    /// Its endpoint comes from config or the environment: catalogs don't move it.
+    configured: bool = false,
     models: std.array_hash_map.String(Model) = .empty,
+
+    /// Adds (or replaces) the models of a provider entry: `pv.models`.
+    fn putModels(p: *Provider, a: Allocator, pv: json.Value) Allocator.Error!void {
+        const models = json.get(pv, "models") orelse return;
+        if (models != .object) return;
+        var it = models.object.iterator();
+        while (it.next()) |me| {
+            const m = try modelFromJson(a, p, me.key_ptr.*, me.value_ptr.*);
+            try p.models.put(a, m.id, m);
+        }
+    }
 };
 
 pub const Catalog = struct {
     providers: std.array_hash_map.String(*Provider) = .empty,
-    /// The models.dev cache has been merged.
+    /// oi's cached catalog has been merged.
     loaded: bool = false,
 
     pub fn init(cat: *Catalog, a: Allocator) void {
-        cat.mergeModelsDevText(a, builtin_snapshot) catch {}; // a valid literal: only OOM fails
+        cat.mergeText(a, builtin_snapshot) catch {}; // a valid literal: only OOM fails
     }
 
     /// The provider entry for `pid`, created on first use.
@@ -201,40 +244,33 @@ pub const Catalog = struct {
         return cat.providers.get(pid);
     }
 
-    /// Merges a models.dev-shaped document: {provider: {name, npm, api, env, models: {id: {...}}}}.
-    pub fn mergeModelsDev(cat: *Catalog, a: Allocator, doc: json.Value) Allocator.Error!void {
+    /// Merges a catalog document (see the top of this file): later ones win,
+    /// except over endpoints set in config or the environment.
+    pub fn merge(cat: *Catalog, a: Allocator, doc: json.Value) Allocator.Error!void {
         if (doc != .object) return;
         var it = doc.object.iterator();
         while (it.next()) |e| {
             const pid = e.key_ptr.*;
             const pv = e.value_ptr.*;
-            const npm = json.str(pv, "npm");
-            var url = json.str(pv, "api");
-            const api = WireApi.fromNpm(npm, url.len > 0);
-            if (url.len == 0) url = defaultBaseUrl(pid);
             const p = try cat.provider(a, pid);
             if (json.str(pv, "name").len > 0) p.name = try a.dupe(u8, json.str(pv, "name"));
-            if (api != .unsupported and p.api == .unsupported) p.api = api;
-            if (p.base_url.len == 0) p.base_url = try a.dupe(u8, url);
-            if (json.arr(pv, "env").len > 0 and p.env.len == 0) p.env = try strings(a, json.arr(pv, "env"));
-            const models = json.get(pv, "models") orelse continue;
-            if (models != .object) continue;
-            var mit = models.object.iterator();
-            while (mit.next()) |me| {
-                if (std.mem.eql(u8, json.str(me.value_ptr.*, "status"), "deprecated")) continue;
-                const m = try modelFromJson(a, p, me.key_ptr.*, me.value_ptr.*);
-                try p.models.put(a, m.id, m);
+            if (!p.configured) {
+                if (json.str(pv, "api").len > 0) p.api = WireApi.fromName(json.str(pv, "api"));
+                if (json.str(pv, "base_url").len > 0) p.base_url = try a.dupe(u8, std.mem.trimEnd(u8, json.str(pv, "base_url"), "/"));
+                if (json.arr(pv, "env").len > 0) p.env = try strings(a, json.arr(pv, "env"));
             }
+            if (p.base_url.len == 0) p.base_url = defaultBaseUrl(pid);
+            try p.putModels(a, pv);
         }
     }
 
     /// Parses `text` into a scratch arena, merges it, and frees the parse.
     /// The catalog copies every string it keeps into `a`.
-    pub fn mergeModelsDevText(cat: *Catalog, a: Allocator, text: []const u8) (Allocator.Error || error{InvalidRegistry})!void {
+    pub fn mergeText(cat: *Catalog, a: Allocator, text: []const u8) (Allocator.Error || error{InvalidRegistry})!void {
         var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer scratch.deinit();
         const v = json.parseOrNull(scratch.allocator(), text) orelse return error.InvalidRegistry;
-        try cat.mergeModelsDev(a, v);
+        try cat.merge(a, v);
     }
 
     /// User providers from config.json:
@@ -248,6 +284,7 @@ pub const Catalog = struct {
             const pid = e.key_ptr.*;
             const pv = e.value_ptr.*;
             const p = try cat.provider(a, pid);
+            p.configured = true;
             if (json.str(pv, "name").len > 0) p.name = try a.dupe(u8, json.str(pv, "name"));
             var api_set = false;
             if (json.str(pv, "api").len > 0) {
@@ -276,26 +313,7 @@ pub const Catalog = struct {
                 if (api_set) m.api = p.api;
                 if (std.mem.eql(u8, m.base_url, old_url) or api_set) m.base_url = p.base_url;
             }
-            const models = json.get(pv, "models") orelse continue;
-            if (models != .object) continue;
-            var mit = models.object.iterator();
-            while (mit.next()) |me| {
-                const mv = me.value_ptr.*;
-                const mid = try a.dupe(u8, me.key_ptr.*);
-                const m: Model = .{
-                    .provider = p.id,
-                    .id = mid,
-                    .name = try a.dupe(u8, json.strOr(mv, "name", mid)),
-                    .api = p.api,
-                    .base_url = p.base_url,
-                    .context_window = @intCast(std.math.clamp(json.intOr(mv, "context", 128000), 0, std.math.maxInt(u32))),
-                    .max_output = @intCast(std.math.clamp(json.intOr(mv, "max_output", 16384), 0, std.math.maxInt(u32))),
-                    .reasoning = json.boolean(mv, "reasoning"),
-                    .images = json.boolean(mv, "images"),
-                    .cost = if (json.get(mv, "cost")) |c| Cost.fromJson(c) else .{},
-                };
-                try p.models.put(a, mid, m);
-            }
+            try p.putModels(a, pv);
         }
     }
 
@@ -312,20 +330,21 @@ pub const Catalog = struct {
                 var url = std.mem.trimEnd(u8, v, "/");
                 if (o[2].len > 0 and !std.mem.endsWith(u8, url, o[2])) url = try std.mem.concat(a, u8, &.{ url, o[2] });
                 const p = try cat.provider(a, o[0]);
+                p.configured = true;
                 p.base_url = try a.dupe(u8, url);
                 for (p.models.values()) |*m| m.base_url = p.base_url;
             }
         }
     }
 
-    /// Merges the cached models.dev registry if present.
+    /// Merges oi's cached catalog if present.
     pub fn loadCache(cat: *Catalog, a: Allocator, io: Io, env: *const std.process.Environ.Map) void {
         if (cat.loaded) return;
         var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer scratch.deinit();
         const p = cachePath(scratch.allocator(), env) catch return;
         const data = util.readFile(scratch.allocator(), io, p, 64 << 20) orelse return;
-        cat.mergeModelsDevText(a, data) catch return;
+        cat.mergeText(a, data) catch return;
         cat.loaded = true;
     }
 
@@ -377,36 +396,37 @@ fn strings(a: Allocator, xs: []const json.Value) Allocator.Error![]const []const
     return out.toOwnedSlice(a);
 }
 
+/// One model of a catalog or config provider. Unknown limits get
+/// conservative defaults.
 fn modelFromJson(a: Allocator, p: *Provider, mid_in: []const u8, mv: json.Value) Allocator.Error!Model {
     const mid = try a.dupe(u8, mid_in);
-    var m: Model = .{ .provider = p.id, .id = mid, .api = p.api, .base_url = p.base_url };
-    m.name = try a.dupe(u8, json.strOr(mv, "name", mid));
-    if (json.get(mv, "limit")) |lim| {
-        m.context_window = @intCast(std.math.clamp(json.int(lim, "context"), 0, std.math.maxInt(u32)));
-        m.max_output = @intCast(std.math.clamp(json.int(lim, "output"), 0, std.math.maxInt(u32)));
-    }
-    m.reasoning = json.boolean(mv, "reasoning");
-    m.temperature = json.boolOr(mv, "temperature", true);
-    for (json.arr(mv, "reasoning_options")) |opt| {
-        if (!std.mem.eql(u8, json.str(opt, "type"), "effort")) continue;
-        m.efforts = try strings(a, json.arr(opt, "values"));
-    }
-    if (json.get(mv, "modalities")) |mods| {
-        for (json.arr(mods, "input")) |x| if (json.asStr(x)) |s| if (std.mem.eql(u8, s, "image")) {
-            m.images = true;
-        };
-    }
-    if (json.get(mv, "cost")) |c| m.cost = Cost.fromJson(c);
-    // a gateway model may be served over a different wire API (OpenCode Zen)
-    if (json.get(mv, "provider")) |pov| {
-        const url = json.str(pov, "api");
-        const npm = json.str(pov, "npm");
-        if (npm.len > 0) {
-            const api = WireApi.fromNpm(npm, url.len > 0);
-            if (api != .unsupported) m.api = api;
+    const u32Of = struct {
+        fn f(v: json.Value, key: []const u8, default: i64) u32 {
+            return @intCast(std.math.clamp(json.intOr(v, key, default), 0, std.math.maxInt(u32)));
         }
-        if (url.len > 0) m.base_url = try a.dupe(u8, url);
-    }
+    }.f;
+    var m: Model = .{
+        .provider = p.id,
+        .id = mid,
+        .name = try a.dupe(u8, json.strOr(mv, "name", mid)),
+        .api = p.api,
+        .base_url = p.base_url,
+        .context_window = u32Of(mv, "context", 128000),
+        .max_output = u32Of(mv, "max_output", 16384),
+        .efforts = try strings(a, json.arr(mv, "efforts")),
+        .temperature = json.boolOr(mv, "temperature", true),
+        .images = json.boolean(mv, "images"),
+        .cost = if (json.get(mv, "cost")) |c| Cost.fromJson(c) else .{},
+    };
+    m.reasoning = json.boolean(mv, "reasoning") or m.efforts.len > 0;
+    if (json.get(mv, "fast")) |fast| if (fast == .object) {
+        m.fast_tier = pickFastTier(json.str(fast, "tier"));
+        const f = json.float(fast, "factor");
+        if (f > 0) m.fast_factor = f;
+    };
+    // a gateway may serve a model over another API (OpenCode Zen)
+    if (json.str(mv, "api").len > 0) m.api = WireApi.fromName(json.str(mv, "api"));
+    if (json.str(mv, "base_url").len > 0) m.base_url = try a.dupe(u8, std.mem.trimEnd(u8, json.str(mv, "base_url"), "/"));
     return m;
 }
 
@@ -421,18 +441,21 @@ pub fn defaultBaseUrl(pid: []const u8) []const u8 {
         .{ "deepseek", "https://api.deepseek.com" },
         .{ "cerebras", "https://api.cerebras.ai/v1" },
         .{ "codex", "https://chatgpt.com/backend-api/codex" },
+        .{ "vercel", "https://ai-gateway.vercel.sh/v1" },
         .{ "grok", "https://cli-chat-proxy.grok.com/v1" },
     });
     return map.get(pid) orelse "";
 }
 
-pub const models_dev_url = "https://models.dev/api.json";
+/// oi's catalog (website/scripts/models.ts). Unreachable, oi keeps its
+/// cache and the built-in snapshot.
+pub const catalog_url = "https://oi.egoist.dev/v1/models.json";
 
 pub fn cachePath(a: Allocator, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
-    return util.join(a, &.{ try util.cacheHome(a, env), "models.json" });
+    return util.join(a, &.{ try util.cacheHome(a, env), "catalog.json" });
 }
 
-/// Age of the models.dev cache in seconds, or null when there is none.
+/// Age of the catalog cache in seconds, or null when there is none.
 pub fn cacheAgeSeconds(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?i64 {
     const p = cachePath(a, env) catch return null;
     const st = Io.Dir.cwd().statFile(io, p, .{}) catch return null;
@@ -442,50 +465,50 @@ pub fn cacheAgeSeconds(a: Allocator, io: Io, env: *const std.process.Environ.Map
 
 pub const RefreshError = error{ Offline, FetchFailed, InvalidRegistry, WriteFailed, OutOfMemory };
 
-/// Downloads models.dev (OI_MODELS_URL overrides) into the cache and merges it.
+/// Downloads oi's catalog (OI_MODELS_URL overrides) into the cache and merges it.
 pub fn refresh(k: *Kernel) RefreshError!void {
     if (util.getenv(k.env, "OI_OFFLINE").len > 0) return error.Offline;
     const a = k.arena.allocator();
-    var url = util.getenv(k.env, "OI_MODELS_URL");
-    if (url.len == 0) url = models_dev_url;
     var scratch: std.heap.ArenaAllocator = .init(k.gpa);
     defer scratch.deinit();
+    var url = util.getenv(k.env, "OI_MODELS_URL");
+    if (url.len == 0) url = catalog_url;
     const data = transport.get(k, scratch.allocator(), url, 30) catch return error.FetchFailed;
     // the catalog copies what it keeps: the parse goes with `scratch`
     const v = json.parseOrNull(scratch.allocator(), data) orelse return error.InvalidRegistry;
     const p = try cachePath(scratch.allocator(), k.env);
     util.writeFile(k.io, p, data) catch return error.WriteFailed;
-    try k.catalog.mergeModelsDev(a, v);
+    try k.catalog.merge(a, v);
     k.catalog.loaded = true;
 }
 
 const builtin_snapshot =
     \\{
-    \\ "anthropic": {"name":"Anthropic","npm":"@ai-sdk/anthropic","env":["ANTHROPIC_API_KEY"],"models":{
-    \\   "claude-opus-5-5":   {"name":"Claude Opus 5.5","limit":{"context":1000000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]},"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5}},
-    \\   "claude-fable-5-2":  {"name":"Claude Fable 5.2","limit":{"context":1000000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]},"cost":{"input":8,"output":40,"cache_read":0.2,"cache_write":10}},
-    \\   "claude-sonnet-5-5": {"name":"Claude Sonnet 5.5","limit":{"context":1000000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]},"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5}},
-    \\   "claude-haiku-5-5":  {"name":"Claude Haiku 5.5","limit":{"context":1000000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]},"cost":{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125}}}},
-    \\ "openai": {"name":"OpenAI","npm":"@ai-sdk/openai","env":["OPENAI_API_KEY"],"models":{
-    \\   "gpt-6.2-sol":  {"name":"GPT-6.2 Sol","limit":{"context":1050000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["none","low","medium","high","xhigh","max"]}],"modalities":{"input":["text","image"]}},
-    \\   "gpt-6.1-terra":{"name":"GPT-6.1 Terra","limit":{"context":400000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["none","low","medium","high","xhigh"]}],"modalities":{"input":["text","image"]}}}},
-    \\ "google": {"name":"Google","npm":"@ai-sdk/google","env":["GEMINI_API_KEY","GOOGLE_API_KEY","GOOGLE_GENERATIVE_AI_API_KEY"],"models":{
-    \\   "gemini-pro-latest":   {"name":"Gemini Pro (latest)","limit":{"context":1048576,"output":65536},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high"]}],"modalities":{"input":["text","image"]}},
-    \\   "gemini-flash-latest": {"name":"Gemini Flash (latest)","limit":{"context":1048576,"output":65536},"reasoning":true,"reasoning_options":[{"type":"effort","values":["minimal","low","medium","high"]}],"modalities":{"input":["text","image"]}}}},
-    \\ "opencode": {"name":"OpenCode Zen","npm":"@ai-sdk/openai-compatible","api":"https://opencode.ai/inference/openai/v1","env":["OPENCODE_API_KEY"],"models":{
-    \\   "claude-opus-5-5": {"name":"Claude Opus 5.5","limit":{"context":1000000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"provider":{"npm":"@ai-sdk/anthropic","api":"https://opencode.ai/inference/anthropic/v1"},"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5}}}},
-    \\ "deepseek": {"name":"DeepSeek","npm":"@ai-sdk/deepseek","api":"https://api.deepseek.com","env":["DEEPSEEK_API_KEY"],"models":{
-    \\   "deepseek-flash":  {"name":"DeepSeek V4.1 Flash","limit":{"context":1000000,"output":384000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high","max"]}],"temperature":false,"modalities":{"input":["text","image"]},"cost":{"input":0.3,"output":1.2,"cache_read":0.006}},
-    \\   "deepseek-v4-pro": {"name":"DeepSeek V4 Pro","limit":{"context":1000000,"output":384000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high","max"]}],"temperature":false,"modalities":{"input":["text"]},"cost":{"input":1.32,"output":3.96,"cache_read":0.044}}}},
-    \\ "codex": {"name":"ChatGPT subscription (Codex)","npm":"@ai-sdk/openai","api":"https://chatgpt.com/backend-api/codex","models":{
-    \\   "gpt-6.2-sol":   {"name":"GPT-6.2-Sol","limit":{"context":500000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]}},
-    \\   "gpt-6.2-astra": {"name":"GPT-6.2-Astra","limit":{"context":272000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]}},
-    \\   "gpt-6.1-terra": {"name":"GPT-6.1 Terra","limit":{"context":500000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]}}}},
-    \\ "grok": {"name":"Grok subscription","npm":"@ai-sdk/openai","api":"https://cli-chat-proxy.grok.com/v1","models":{
-    \\   "grok-build": {"name":"Grok Build","limit":{"context":256000,"output":64000},"reasoning":true,"modalities":{"input":["text","image"]}}}},
-    \\ "openrouter": {"name":"OpenRouter","npm":"@openrouter/ai-sdk-provider","api":"https://openrouter.ai/api/v1","env":["OPENROUTER_API_KEY"],"models":{}},
-    \\ "ollama": {"name":"Ollama (local)","npm":"@ai-sdk/openai-compatible","api":"http://127.0.0.1:11434/v1","env":["OLLAMA_API_KEY"],"models":{}},
-    \\ "lmstudio": {"name":"LM Studio (local)","npm":"@ai-sdk/openai-compatible","api":"http://127.0.0.1:1234/v1","env":["LMSTUDIO_API_KEY"],"models":{}}
+    \\ "anthropic": {"name":"Anthropic","api":"anthropic-messages","base_url":"https://api.anthropic.com/v1","env":["ANTHROPIC_API_KEY"],"models":{
+    \\   "claude-opus-5-5":   {"name":"Claude Opus 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5},"fast":{"tier":"fast","factor":2}},
+    \\   "claude-fable-5-2":  {"name":"Claude Fable 5.2","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"cost":{"input":8,"output":40,"cache_read":0.2,"cache_write":10},"fast":{"tier":"fast","factor":2}},
+    \\   "claude-sonnet-5-5": {"name":"Claude Sonnet 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5}},
+    \\   "claude-haiku-5-5":  {"name":"Claude Haiku 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"cost":{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125}}}},
+    \\ "openai": {"name":"OpenAI","api":"openai-responses","base_url":"https://api.openai.com/v1","env":["OPENAI_API_KEY"],"models":{
+    \\   "gpt-6.2-sol":   {"name":"GPT-6.2 Sol","context":1050000,"max_output":128000,"efforts":["none","low","medium","high","xhigh","max"],"images":true,"fast":{"tier":"priority","factor":2}},
+    \\   "gpt-6.1-terra": {"name":"GPT-6.1 Terra","context":400000,"max_output":128000,"efforts":["none","low","medium","high","xhigh"],"images":true,"fast":{"tier":"priority","factor":2}}}},
+    \\ "google": {"name":"Google","api":"google-generative-ai","base_url":"https://generativelanguage.googleapis.com/v1beta","env":["GEMINI_API_KEY","GOOGLE_API_KEY","GOOGLE_GENERATIVE_AI_API_KEY"],"models":{
+    \\   "gemini-pro-latest":   {"name":"Gemini Pro (latest)","context":1048576,"max_output":65536,"efforts":["low","medium","high"],"images":true},
+    \\   "gemini-flash-latest": {"name":"Gemini Flash (latest)","context":1048576,"max_output":65536,"efforts":["minimal","low","medium","high"],"images":true}}},
+    \\ "opencode": {"name":"OpenCode Zen","api":"openai-responses","base_url":"https://opencode.ai/inference/openai/v1","env":["OPENCODE_API_KEY"],"models":{
+    \\   "claude-opus-5-5": {"name":"Claude Opus 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5},"fast":{"tier":"fast","factor":2},"api":"anthropic-messages","base_url":"https://opencode.ai/inference/anthropic/v1"}}},
+    \\ "deepseek": {"name":"DeepSeek","api":"openai-completions","base_url":"https://api.deepseek.com","env":["DEEPSEEK_API_KEY"],"models":{
+    \\   "deepseek-flash":  {"name":"DeepSeek V4.1 Flash","context":1000000,"max_output":384000,"efforts":["low","high","max"],"temperature":false,"images":true,"cost":{"input":0.3,"output":1.2,"cache_read":0.006}},
+    \\   "deepseek-v4-pro": {"name":"DeepSeek V4 Pro","context":1000000,"max_output":384000,"efforts":["low","high","max"],"temperature":false,"cost":{"input":1.32,"output":3.96,"cache_read":0.044}}}},
+    \\ "codex": {"name":"ChatGPT subscription (Codex)","api":"openai-responses","base_url":"https://chatgpt.com/backend-api/codex","models":{
+    \\   "gpt-6.2-sol":   {"name":"GPT-6.2-Sol","context":500000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true},
+    \\   "gpt-6.2-astra": {"name":"GPT-6.2-Astra","context":272000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true},
+    \\   "gpt-6.1-terra": {"name":"GPT-6.1 Terra","context":500000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true}}},
+    \\ "grok": {"name":"Grok subscription","api":"openai-responses","base_url":"https://cli-chat-proxy.grok.com/v1","models":{
+    \\   "grok-build": {"name":"Grok Build","context":256000,"max_output":64000,"reasoning":true,"images":true}}},
+    \\ "openrouter": {"name":"OpenRouter","api":"openai-completions","base_url":"https://openrouter.ai/api/v1","env":["OPENROUTER_API_KEY"],"models":{}},
+    \\ "ollama": {"name":"Ollama (local)","api":"openai-completions","base_url":"http://127.0.0.1:11434/v1","env":["OLLAMA_API_KEY"],"models":{}},
+    \\ "lmstudio": {"name":"LM Studio (local)","api":"openai-completions","base_url":"http://127.0.0.1:1234/v1","env":["LMSTUDIO_API_KEY"],"models":{}}
     \\}
 ;
 

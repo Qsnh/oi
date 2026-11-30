@@ -93,6 +93,8 @@ pub const Config = struct {
     model: []const u8 = default_model,
     /// none|minimal|low|medium|high|xhigh|max, clamped per model.
     effort: []const u8 = "high",
+    /// Fast mode (premium-priced faster output) where the model has it.
+    fast: bool = false,
     max_tokens: u32 = 64000,
     prompt_cache: PromptCache = .@"5m",
     /// User provider definitions (catalog.applyConfig).
@@ -337,6 +339,12 @@ fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, bas
         } else cfg.providers = pv;
     }
     if (json.str(v, "effort").len > 0) cfg.effort = json.str(v, "effort");
+    // true/false, or "on"/"off" as /fast saves it
+    if (json.get(v, "fast")) |f| switch (f) {
+        .bool => |b| cfg.fast = b,
+        .string => |s| cfg.fast = std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "true"),
+        else => {},
+    };
     if (json.str(v, "prompt_cache").len > 0) {
         const s = json.str(v, "prompt_cache");
         cfg.prompt_cache = std.meta.stringToEnum(PromptCache, s) orelse

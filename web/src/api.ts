@@ -52,9 +52,13 @@ export interface Model {
   id: string
   name: string
   provider: string
-  /** The provider's display name (models.dev's), when the server sends one. */
+  /** The provider's display name, when the server sends one. */
   provider_name?: string
   connected: boolean
+  /** Effort levels it accepts: [] = it does not reason, null = any level. */
+  efforts?: string[] | null
+  /** Fast mode: faster output at premium pricing. */
+  fast?: boolean
 }
 
 export interface Command {
@@ -167,10 +171,12 @@ export const api = {
     request<DirListing>("GET", `/fs?path=${encodeURIComponent(path)}${files ? "&files=1" : ""}`),
   session: (id: string) => request<SessionDetail>("GET", `/session/${encodeURIComponent(id)}`),
   createSession: (cwd?: string) => request<{ id: string }>("POST", "/session", cwd ? { cwd } : {}),
-  prompt: (id: string, text: string, opts: { model?: string; images?: ImageInput[] } = {}) =>
+  prompt: (id: string, text: string, opts: { model?: string; effort?: string; fast?: boolean; images?: ImageInput[] } = {}) =>
     request<{ session_id: string; model: string }>("POST", `/session/${encodeURIComponent(id)}/prompt`, {
       text,
       ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.effort ? { effort: opts.effort } : {}),
+      ...(opts.fast !== undefined ? { fast: opts.fast } : {}),
       ...(opts.images?.length ? { images: opts.images } : {}),
     }),
   cancel: (id: string) => request<unknown>("POST", `/session/${encodeURIComponent(id)}/cancel`),
@@ -181,7 +187,8 @@ export const api = {
       { event_id: eventId, files },
     ),
   checkpoint: (id: string) => request<unknown>("GET", `/session/${encodeURIComponent(id)}/checkpoint`),
-  models: () => request<{ current: string; models: Model[] }>("GET", "/models"),
+  /** `effort` and `fast`: the configured defaults. */
+  models: () => request<{ current: string; effort?: string; fast?: boolean; models: Model[] }>("GET", "/models"),
   commands: () => request<{ commands: Command[] }>("GET", "/commands").then((r) => r.commands),
   permissions: () => request<{ permissions: Update[] }>("GET", "/permission").then((r) => r.permissions.map((u) => ({ ...u, kind: "notice" }))),
   answer: (permissionId: string, decision: "allow" | "always" | "reject") =>

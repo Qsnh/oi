@@ -174,12 +174,14 @@ pub fn serve(c: Ctx) !u8 {
 fn serveModels(k: *Kernel, a: Allocator) Allocator.Error![]const u8 {
     const rows = try modelRows(k, a, "", false, oi.secrets.keychainAccounts(a, k.io));
     var b: std.ArrayList(u8) = .empty;
-    try b.print(a, "{{\"current\":{f},\"models\":[", .{oi.json.fmtString(try k.model.ref(a))});
+    try b.print(a, "{{\"current\":{f},\"effort\":{f},\"fast\":{},\"models\":[", .{ oi.json.fmtString(try k.model.ref(a)), oi.json.fmtString(k.cfg.effort), k.cfg.fast });
     for (rows, 0..) |r, n| {
         const pname = if (k.catalog.providers.get(r.m.provider)) |p| p.name else r.m.provider;
-        try b.print(a, "{s}{{\"id\":{f},\"name\":{f},\"provider\":{f},\"provider_name\":{f},\"connected\":{}}}", .{
+        try b.print(a, "{s}{{\"id\":{f},\"name\":{f},\"provider\":{f},\"provider_name\":{f},\"connected\":{},", .{
             if (n > 0) "," else "", oi.json.fmtString(r.ref), oi.json.fmtString(r.m.name), oi.json.fmtString(r.m.provider), oi.json.fmtString(pname), r.cred,
         });
+        try oi.serve.modelCaps(&b, a, r.m);
+        try b.append(a, '}');
     }
     try b.appendSlice(a, "]}");
     return b.items;
@@ -254,9 +256,9 @@ pub fn doctor(c: Ctx) !u8 {
     for (k.catalog.providers.values()) |p| n += p.models.count();
     var ab: [32]u8 = undefined;
     const where = if (oi.catalog.cacheAgeSeconds(c.arena, c.io(), k.env)) |age|
-        try std.fmt.allocPrint(c.arena, "models.dev cache, {s} old", .{formatAge(&ab, age)})
+        try std.fmt.allocPrint(c.arena, "catalog cache, {s} old", .{formatAge(&ab, age)})
     else
-        "built-in only; `oi models --refresh` for models.dev";
+        "built-in only; `oi models --refresh` for the full catalog";
     try w.print("catalog     {d} models in {d} providers ({s})\n", .{ n, k.catalog.providers.count(), where });
     try w.writeAll("keys found ");
     var any_key = false;
@@ -406,7 +408,7 @@ pub fn models(c: Ctx) !u8 {
     }
     if (refresh or (!k.catalog.loaded and query.len > 0)) {
         if (oi.catalog.refresh(k)) |_| {
-            if (refresh) std.debug.print("refreshed from models.dev → {s}\n", .{try oi.catalog.cachePath(c.arena, k.env)});
+            if (refresh) std.debug.print("refreshed the model catalog → {s}\n", .{try oi.catalog.cachePath(c.arena, k.env)});
         } else |e| {
             std.debug.print("oi: could not refresh the model registry: {s}\n", .{refreshError(e)});
             if (refresh) return 1;

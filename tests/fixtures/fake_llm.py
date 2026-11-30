@@ -72,7 +72,10 @@ class H(BaseHTTPRequestHandler):
 
     # --- Anthropic -----------------------------------------------------------
     def anthropic(self, w, body, final):
-        w(sse({"type": "message_start", "message": {"id": "msg_a", "model": body["model"], "usage": {"input_tokens": 1200, "cache_read_input_tokens": 800, "output_tokens": 1}}}, "message_start"))
+        usage = {"input_tokens": 1200, "cache_read_input_tokens": 800, "output_tokens": 1}
+        if body.get("speed") == "fast":
+            usage["speed"] = "fast"  # as the Claude API reports fast mode
+        w(sse({"type": "message_start", "message": {"id": "msg_a", "model": body["model"], "usage": usage}}, "message_start"))
         if not final:
             w(sse({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}, "content_block_start"))
             for t in ["Need to look ", "at the file."]:

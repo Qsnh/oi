@@ -2,7 +2,7 @@
 
 Models are named `provider/model`, such as `anthropic/claude-opus-5-5` or `openai/gpt-6.2-sol`. A bare model id resolves to its first-party provider. Run `oi models [query]` to search the catalog.
 
-Anthropic, OpenAI, Google, DeepSeek, OpenCode Zen, OpenRouter, Ollama and LM Studio are built in and work offline. Every other provider on [models.dev](https://models.dev) works too: oi fetches the registry when needed and caches it. `oi models --refresh` updates the cache, and `OI_OFFLINE=1` turns fetching off.
+Anthropic, OpenAI, Google, DeepSeek, OpenCode Zen, OpenRouter, Ollama and LM Studio are built in and work offline. Every other provider on [models.dev](https://models.dev) works too, through oi's catalog at `https://oi.egoist.dev/v1/models.json`: models.dev's providers and models, with the API oi speaks to each and its fast tier. oi fetches it when needed and caches it. `oi models --refresh` updates the cache, `OI_MODELS_URL` points it elsewhere, and `OI_OFFLINE=1` turns fetching off. Providers that need an account-specific URL (Azure, Bedrock, Vertex, Cloudflare) aren't in the catalog: add them as custom providers.
 
 ## API keys
 
@@ -53,6 +53,7 @@ Add any OpenAI-, Anthropic- or Gemini-compatible server under `providers` in con
 ```
 
 - `api` is `anthropic-messages`, `openai-responses`, `openai-completions` or `google-generative-ai`.
+- A model takes `name`, `context`, `max_output`, `reasoning`, `efforts` (the levels it accepts), `temperature` (`false` if it rejects one), `images`, `cost` (USD per million tokens: `input`, `output`, `cache_read`, `cache_write`), `fast` (`{"tier": "priority", "factor": 2}`; see [Fast mode](#fast-mode)), and its own `api` and `base_url` when they differ from the provider's. oi's catalog has the same shape.
 - `api_key` is `{"env": "VAR"}` or `{"keychain": "name"}`. Plaintext keys are rejected.
 - `"cache_control": true` turns on prompt caching for a Claude proxy.
 
@@ -63,6 +64,19 @@ Add any OpenAI-, Anthropic- or Gemini-compatible server under `providers` in con
 Switch any time with `/model` or `-m`, even mid-session. History carries over; one model's hidden reasoning is never sent to another. `oi -c` resumes on the model the session last used.
 
 Effort (`/effort`, `--effort`) is clamped to the levels each model supports.
+
+## Fast mode
+
+Fast mode (`/fast`, `--fast`, `"fast": true`) runs the same model faster at premium pricing, where the provider serves it. oi's catalog lists each model's faster tier per provider, from models.dev, the way opencode reads it, and oi asks for it in the provider's own words:
+
+| Where | Request |
+|---|---|
+| Messages API (`anthropic`, OpenCode Zen's Claude), tier `fast` | `speed: "fast"` |
+| OpenAI-style APIs (`openai`, `xai`, OpenCode Zen's GPT, ...), tier `priority` | `service_tier: "priority"` |
+| `vercel` (AI Gateway) | `providerOptions.gateway.serviceTier: "priority"` |
+| `codex` (ChatGPT plans) | `service_tier: "priority"`: faster use of the plan's limits |
+
+OpenRouter lists no faster tiers, so oi sends nothing there; neither does it to any model the catalog lists none for. A custom provider's model gets fast mode from its `fast` entry. The premium (the tier's `factor`, 2× when none is listed) is charged only when the provider confirms the call ran fast (`usage.speed`, `service_tier`, or Vercel's `provider_metadata.gateway`); a request that falls back to standard is billed as standard.
 
 ## Prompt caching
 

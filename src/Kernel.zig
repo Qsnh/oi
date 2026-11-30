@@ -485,7 +485,7 @@ pub fn isOiBinary(path: []const u8) bool {
 }
 
 /// Switches the model the loop talks to. An unknown ref triggers a one-time
-/// refresh of the models.dev registry (unless OI_OFFLINE is set).
+/// refresh of oi's model catalog (unless OI_OFFLINE is set).
 pub fn setModel(k: *Kernel, ref: []const u8, diag: *Diagnostic) error{OpenFailed}!void {
     var m = k.catalog.resolve(ref);
     if (m == null and !k.catalog.loaded and util.getenv(k.env, "OI_OFFLINE").len == 0) {

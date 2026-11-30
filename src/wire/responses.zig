@@ -60,6 +60,8 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         }
         try body.object.put(a, "include", try json.from(a, @as([]const []const u8, &.{"reasoning.encrypted_content"})));
     }
+    // fast mode (what Codex calls `service_tier = "fast"`)
+    if (req.fastOf(k) and m.fastMode() == .service_tier) try body.object.put(a, "service_tier", .{ .string = m.fastTier() });
     var w: llm.WireRequest = .{
         .url = try std.fmt.allocPrint(a, "{s}/responses", .{m.base_url}),
         .body = try json.stringify(a, body),
@@ -264,6 +266,8 @@ pub const State = struct {
             const r = json.get(v, "response") orelse .null;
             st.status = json.str(r, "status");
             st.reason = json.str(json.get(r, "incomplete_details") orelse .null, "reason");
+            // the tier that actually ran (priority may fall back to default)
+            res.fast = std.mem.eql(u8, json.str(r, "service_tier"), "priority");
             if (json.get(r, "usage")) |u| {
                 res.tokens_in = json.int(u, "input_tokens");
                 res.tokens_out = json.int(u, "output_tokens");

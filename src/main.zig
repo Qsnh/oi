@@ -46,7 +46,7 @@ const usage =
     \\  oi login [codex|grok]           sign in with a ChatGPT or SuperGrok subscription
     \\  oi logout <codex|grok>          sign out of a subscription
     \\  oi usage [codex] [--json]       a subscription's usage limits
-    \\  oi models [query] [--refresh]   list models (built-in + models.dev); --refresh re-downloads
+    \\  oi models [query] [--refresh]   list models (built-in + oi's catalog); --refresh re-downloads
     \\  oi doctor                       report sandbox, runtime and config status
     \\  oi update [--check]             install the latest release (also automatic, daily)
     \\
@@ -58,6 +58,8 @@ const usage =
     \\  -m, --model <ref>    provider/model (default anthropic/claude-opus-5-5), e.g.
     \\                       openai/gpt-6.2-sol, google/gemini-pro-latest, opencode/claude-opus-5-5
     \\      --effort <lvl>   low|medium|high|xhigh|max (default high)
+    \\      --fast           fast mode where the model has it (Claude Opus 5.5, OpenAI):
+    \\                       faster output at premium pricing
     \\      --no-net         deny outbound network to shell / MCP children
     \\      --sandbox <m>    on|require|off (default off)
     \\      --write-root <d> extra writable root (repeatable)
@@ -176,6 +178,9 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
         } else if (eql(u8, a, "--effort")) {
             cfg.effort = value(args, &i) orelse return fail("{s} needs a value", .{a});
             try cli.keepFlag(arena, a, cfg.effort);
+        } else if (eql(u8, a, "--fast")) {
+            cfg.fast = true;
+            try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "--no-net")) {
             cfg.network = false;
             try cli.keepFlag(arena, a, null);

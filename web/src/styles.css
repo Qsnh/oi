@@ -1369,16 +1369,143 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* model · effort ⚡ */
+.model-btn-effort {
+  flex: none;
+  padding-left: 0.4rem;
+  border-left: 1px solid var(--line);
+  color: var(--faint);
+}
+.model-btn .model-btn-fast {
+  width: 13px;
+  height: 13px;
+  color: var(--warn);
+  fill: currentColor;
+}
+
+/* the effort column, right of the models */
+.model-effort {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: none;
+  width: 9.5rem;
+  padding: 0.3rem;
+  border-left: 1px solid var(--line);
+  overflow-y: auto;
+}
+.model-effort .model-heading {
+  padding-top: 0.55rem;
+}
+.model-effort-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.4rem 0.6rem;
+  border-radius: 6px;
+  text-align: left;
+  color: var(--text);
+}
+.model-effort-row:hover {
+  background: var(--bg-muted);
+}
+.model-effort-row[aria-checked="true"] {
+  background: var(--primary-bg);
+  color: var(--primary-text);
+  font-weight: 500;
+}
+.model-effort-none {
+  padding: 0.4rem 0.6rem;
+  font-size: 12.5px;
+  color: var(--faint);
+}
+
+/* speed (and on phones, effort): segmented controls in the footer */
+.model-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  min-height: 2.75rem;
+  padding: 0.4rem 0.6rem;
+  border-top: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+.model-foot-note {
+  font-size: 12px;
+  color: var(--faint);
+}
+.segments,
+.model-effort-chips {
+  display: flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+}
+.segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  height: 1.6rem;
+  padding: 0 0.6rem;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.segment:hover {
+  color: var(--heading);
+}
+.segment[aria-checked="true"] {
+  background: var(--bg);
+  box-shadow: var(--shadow-sm);
+  color: var(--heading);
+  font-weight: 500;
+}
+.segment .icon {
+  width: 12px;
+  height: 12px;
+}
+.segment[aria-checked="true"] .icon {
+  color: var(--warn);
+  fill: currentColor;
+}
+.model-effort-chips {
+  display: none;
+}
+@media (max-width: 640px) {
+  .model-effort {
+    display: none;
+  }
+  .model-effort-chips {
+    display: flex;
+    overflow-x: auto;
+  }
+  .model-foot {
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .model-rail {
+    width: 7.5rem;
+  }
+}
 
 /* the model picker: a rail of providers, their models beside it */
 /* one size whatever the tab holds: switching providers never moves it */
 .model-popup {
   display: flex;
-  width: min(33rem, calc(100vw - 2rem));
-  height: min(24rem, var(--available-height, 24rem));
+  flex-direction: column;
+  width: min(42rem, calc(100vw - 2rem));
+  height: min(25rem, var(--available-height, 25rem));
   max-width: none;
   padding: 0;
   overflow: hidden;
+}
+.model-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
 }
 .model-rail {
   display: flex;
@@ -1474,6 +1601,15 @@ button:disabled {
   color: var(--primary);
 }
 .popup-item[data-highlighted] .model-check {
+  color: inherit;
+}
+.model-fast {
+  width: 12px;
+  height: 12px;
+  color: var(--warn);
+  fill: currentColor;
+}
+.popup-item[data-highlighted] .model-fast {
   color: inherit;
 }
 .model-badge {

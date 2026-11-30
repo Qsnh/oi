@@ -36,16 +36,15 @@ fn testCatalog(a: Allocator) !catalog.Catalog {
     cat.init(a);
     const doc = try json.parse(a,
         \\{
-        \\  "opencode": {"name":"OpenCode","npm":"@ai-sdk/openai-compatible","api":"https://opencode.ai/inference/openai/v1","env":["OPENCODE_API_KEY"],"models":{
-        \\    "gpt-z":    {"name":"GPT Z","reasoning":true,"limit":{"context":400000,"output":64000},"provider":{"npm":"@ai-sdk/openai","api":"https://opencode.ai/inference/openai/v1"}},
-        \\    "gem-z":    {"name":"Gem Z","provider":{"npm":"@ai-sdk/google","api":"https://opencode.ai/inference/google/v1beta"}},
-        \\    "free-z":   {"name":"Free","cost":{"input":0,"output":0}},
-        \\    "old-z":    {"name":"Old","status":"deprecated"}}},
-        \\  "groq": {"npm":"@ai-sdk/groq","env":["GROQ_API_KEY"],"models":{"llama-z":{"limit":{"context":131072,"output":8192}}}},
-        \\  "weird": {"npm":"@someone/custom-sdk","models":{"x":{}}}
+        \\  "opencode": {"name":"OpenCode","api":"openai-completions","base_url":"https://opencode.ai/inference/openai/v1","env":["OPENCODE_API_KEY"],"models":{
+        \\    "gpt-z":    {"name":"GPT Z","reasoning":true,"context":400000,"max_output":64000,"api":"openai-responses"},
+        \\    "gem-z":    {"name":"Gem Z","api":"google-generative-ai","base_url":"https://opencode.ai/inference/google/v1beta"},
+        \\    "free-z":   {"name":"Free","cost":{"input":0,"output":0}}}},
+        \\  "groq": {"api":"openai-completions","base_url":"https://api.groq.com/openai/v1","env":["GROQ_API_KEY"],"models":{"llama-z":{"context":131072,"max_output":8192}}},
+        \\  "weird": {"api":"soap","base_url":"https://weird.example","models":{"x":{}}}
         \\}
     );
-    try cat.mergeModelsDev(a, doc);
+    try cat.merge(a, doc);
     return cat;
 }
 
@@ -70,14 +69,14 @@ test "catalog resolution" {
     try expectStr("https://opencode.ai/inference/google/v1beta", g.base_url);
     try testing.expectEqual(catalog.WireApi.openai_completions, cat.resolve("opencode/free-z").?.api);
 
-    // npm package -> wire API; unknown SDK without a URL is unsupported
+    // an API oi doesn't speak is unsupported
     const q = cat.resolve("groq/llama-z").?;
     try testing.expectEqual(catalog.WireApi.openai_completions, q.api);
     try expectStr("https://api.groq.com/openai/v1", q.base_url);
     try testing.expectEqual(catalog.WireApi.unsupported, cat.resolve("weird/x").?.api);
 
-    // deprecated entries are skipped, but the id still resolves with defaults
-    try testing.expect(cat.resolve("opencode/old-z") != null);
+    // an unlisted id on a known provider resolves with defaults
+    try testing.expectEqual(@as(u32, 128000), cat.resolve("opencode/old-z").?.context_window);
     try testing.expect(cat.resolve("nope/x") == null);
 }
 
@@ -89,13 +88,22 @@ test "catalog user providers" {
     var diag: Kernel.Diagnostic = .{};
     const cfg = try json.parse(a,
         \\{"vllm": {"api":"openai-completions","base_url":"http://gpu:8000/v1/","api_key":{"env":"VLLM_KEY"},"headers":{"X-Team":"a"},
-        \\  "models":{"qwen":{"context":262144,"max_output":32768,"reasoning":true,"cost":{"input":0.5,"output":1}}}}}
+        \\  "models":{"qwen":{"context":262144,"max_output":32768,"reasoning":true,"cost":{"input":0.5,"output":1},"fast":{"tier":"priority","factor":1.5}}}}}
     );
     try cat.applyConfig(a, cfg, &diag);
     const m = cat.resolve("vllm/qwen").?;
     try expectStr("http://gpu:8000/v1", m.base_url);
     try testing.expectEqual(@as(u32, 262144), m.context_window);
     try testing.expect(m.reasoning);
+    // config models read like catalog ones, fast tier included
+    try expectStr("priority", m.fast_tier);
+    try testing.expectEqual(@as(f64, 1.5), m.fast_factor);
+    // a catalog merged later adds models but leaves the configured endpoint
+    try cat.merge(a, try json.parse(a,
+        \\{"vllm": {"api":"openai-responses","base_url":"https://elsewhere/v1","models":{"qwen-2":{}}}}
+    ));
+    try expectStr("http://gpu:8000/v1", cat.resolve("vllm/qwen-2").?.base_url);
+    try testing.expectEqual(catalog.WireApi.openai_completions, cat.resolve("vllm/qwen-2").?.api);
     const p = cat.get("vllm").?;
     try expectStr("VLLM_KEY", p.api_key.env);
     try expectStr("a", p.headers.get("X-Team").?);
@@ -557,4 +565,116 @@ test "gemini stream" {
 
     const blocked = try stream(gemini, a, &.{.{ "", "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}" }});
     try expectStr("refusal", blocked.stop_reason);
+}
+
+test "fast mode" {
+    var t: TestKernel = undefined;
+    try t.open();
+    defer t.close();
+    const k = t.k;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try json.parse(a, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]");
+    const req: llm.Request = .{ .system = "S", .messages = msgs, .tools = json.emptyArray(a), .fast = true };
+
+    // Claude Opus 5.5 on the Claude API: speed fast; other Claude models would 400
+    const opus = k.catalog.resolve("anthropic/claude-opus-5-5").?;
+    try testing.expectEqual(catalog.FastMode.speed, opus.fastMode());
+    const v, _ = try buildBody(anthropic, a, k, opus, req);
+    try expectStr("fast", json.str(v, "speed"));
+    const sonnet = k.catalog.resolve("anthropic/claude-sonnet-5-5").?;
+    const v2, _ = try buildBody(anthropic, a, k, sonnet, req);
+    try testing.expect(json.get(v2, "speed") == null);
+    // off unless asked
+    var off = req;
+    off.fast = false;
+    const v3, _ = try buildBody(anthropic, a, k, opus, off);
+    try testing.expect(json.get(v3, "speed") == null);
+    // OpenCode Zen serves it too, over the Messages API (the catalog says so)
+    const zen = k.catalog.resolve("opencode/claude-opus-5-5").?;
+    try testing.expectEqual(catalog.FastMode.speed, zen.fastMode());
+
+    // OpenAI: the priority tier, on the Responses API and the ChatGPT subscription
+    const gpt = k.catalog.resolve("openai/gpt-6.2-sol").?;
+    try testing.expectEqual(catalog.FastMode.service_tier, gpt.fastMode());
+    const v4, _ = try buildBody(responses, a, k, gpt, req);
+    try expectStr("priority", json.str(v4, "service_tier"));
+    const codex = k.catalog.resolve("codex/gpt-6.2-sol").?;
+    try testing.expectEqual(catalog.FastMode.service_tier, codex.fastMode());
+    try testing.expectEqual(catalog.FastMode.none, k.catalog.resolve("deepseek/deepseek-v4-pro").?.fastMode());
+}
+
+test "fast mode in streams" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ran = try stream(responses, a, &.{
+        .{ "", "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}" },
+    });
+    try testing.expect(ran.fast);
+    // asked for priority, ran at default: billed at default
+    const fell_back = try stream(responses, a, &.{
+        .{ "", "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"service_tier\":\"default\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}" },
+    });
+    try testing.expect(!fell_back.fast);
+    const claude = try stream(anthropic, a, &.{
+        .{ "", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1,\"speed\":\"fast\"}}}" },
+        .{ "", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}" },
+        .{ "", "{\"type\":\"message_stop\"}" },
+    });
+    try testing.expect(claude.fast);
+}
+
+test "fast mode through gateways" {
+    var t: TestKernel = undefined;
+    try t.open();
+    defer t.close();
+    const k = t.k;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // oi's catalog: each model's fast tier on that provider
+    try k.catalog.merge(a, try json.parse(a,
+        \\{"vercel": {"name":"Vercel AI Gateway","api":"openai-completions","base_url":"https://ai-gateway.vercel.sh/v1","env":["AI_GATEWAY_API_KEY"],"models":{
+        \\   "google/gemini-4-neon":{"name":"Gemini 4 Neon","fast":{"tier":"priority","factor":1.8}},
+        \\   "anthropic/claude-opus-5.5":{"name":"Claude Opus 5.5"}}},
+        \\ "openrouter": {"models":{"anthropic/claude-opus-5.5":{"name":"Claude Opus 5.5"}}}}
+    ));
+    const FM = catalog.FastMode;
+    // Vercel AI Gateway: usable at all (one OpenAI-compatible API) ...
+    const neon = k.catalog.resolve("vercel/google/gemini-4-neon").?;
+    try testing.expectEqual(catalog.WireApi.openai_completions, neon.api);
+    try expectStr("https://ai-gateway.vercel.sh/v1", neon.base_url);
+    // ... with the tier in providerOptions, where the catalog says it has one
+    try testing.expectEqual(FM.gateway, neon.fastMode());
+    try testing.expectEqual(@as(f64, 1.8), neon.fast_factor);
+    try testing.expectEqual(FM.none, k.catalog.resolve("vercel/anthropic/claude-opus-5.5").?.fastMode());
+    // OpenRouter: no tiers listed there
+    try testing.expectEqual(FM.none, k.catalog.resolve("openrouter/anthropic/claude-opus-5.5").?.fastMode());
+    // OpenCode Zen serves Claude's fast tier over the Messages API
+    const zen = k.catalog.resolve("opencode/claude-opus-5-5").?;
+    try testing.expectEqual(FM.speed, zen.fastMode());
+
+    const msgs = try json.parse(a, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]");
+    const req: llm.Request = .{ .system = "S", .messages = msgs, .tools = json.emptyArray(a), .fast = true };
+    const b1, _ = try buildBody(completions, a, k, neon, req);
+    try expectStr("priority", json.str(json.get(json.get(b1, "providerOptions").?, "gateway").?, "serviceTier"));
+    try testing.expect(json.get(b1, "service_tier") == null);
+    const b2, _ = try buildBody(anthropic, a, k, zen, req);
+    try expectStr("fast", json.str(b2, "speed"));
+    const b3, _ = try buildBody(completions, a, k, k.catalog.resolve("openrouter/anthropic/claude-opus-5.5").?, req);
+    try testing.expect(json.get(b3, "service_tier") == null and json.get(b3, "providerOptions") == null);
+
+    // what actually ran
+    const v_ran = try stream(completions, a, &.{
+        .{ "", "{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"provider_metadata\":{\"gateway\":{\"serviceTier\":\"priority\"}}}" },
+        .{ "", "[DONE]" },
+    });
+    try testing.expect(v_ran.fast);
+    const v_std = try stream(completions, a, &.{
+        .{ "", "{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"provider_metadata\":{\"gateway\":{\"routing\":{\"provider\":\"google\"}}}}" },
+        .{ "", "[DONE]" },
+    });
+    try testing.expect(!v_std.fast);
 }

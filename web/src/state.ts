@@ -44,6 +44,11 @@ interface State {
   permissions: Permission[]
   models: Model[]
   defaultModel: string
+  defaultEffort: string
+  defaultFast: boolean
+  /** Effort and fast mode picked per session ("" = the home page's new session). */
+  effortChoice: Record<string, string>
+  fastChoice: Record<string, boolean>
   commands: Command[]
   /** Model picked per session ("" = the home page's new session). */
   modelChoice: Record<string, string>
@@ -65,6 +70,10 @@ export const [state, setState] = createStore<State>({
   permissions: [],
   models: [],
   defaultModel: "",
+  defaultEffort: "high",
+  defaultFast: false,
+  effortChoice: {},
+  fastChoice: {},
   commands: [],
   modelChoice: {},
   current: null,
@@ -176,6 +185,8 @@ export async function connect() {
       s.running = runningFrom(sessions)
       s.models = models.models
       s.defaultModel = models.current
+      if (models.effort) s.defaultEffort = models.effort
+      s.defaultFast = !!models.fast
     })
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) {
@@ -402,8 +413,43 @@ export function chooseModel(sessionId: string, model: string) {
   })
 }
 
+const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+/** The effort a model runs at: the wanted level, or the nearest one below it that the model accepts (as oi clamps it). */
+export function clampEffort(want: string, efforts: string[] | null | undefined): string {
+  if (!efforts) return want
+  if (efforts.length === 0 || efforts.includes(want)) return efforts.length ? want : ""
+  const w = EFFORT_ORDER.indexOf(want)
+  let best = ""
+  for (const e of efforts) if (EFFORT_ORDER.indexOf(e) <= w && EFFORT_ORDER.indexOf(e) > EFFORT_ORDER.indexOf(best)) best = e
+  return best || efforts[0]
+}
+
+export function chosenEffort(sessionId: string): string {
+  return state.effortChoice[sessionId] || state.defaultEffort
+}
+
+export function chooseEffort(sessionId: string, effort: string) {
+  setState((s) => {
+    s.effortChoice[sessionId] = effort
+  })
+}
+
+export function chosenFast(sessionId: string): boolean {
+  return state.fastChoice[sessionId] ?? state.defaultFast
+}
+
+export function chooseFast(sessionId: string, on: boolean) {
+  setState((s) => {
+    s.fastChoice[sessionId] = on
+  })
+}
+
 export async function sendPrompt(sessionId: string, text: string, images: ImageInput[] = []) {
   const model = state.modelChoice[sessionId]
+  // what the composer shows is what is sent (the server clamps effort per model)
+  const effort = state.effortChoice[sessionId]
+  const fast = state.fastChoice[sessionId]
   setState((s) => {
     s.running[sessionId] = true
     if (s.current?.id === sessionId) {
@@ -411,7 +457,7 @@ export async function sendPrompt(sessionId: string, text: string, images: ImageI
     }
   })
   try {
-    await api.prompt(sessionId, text, { model, images })
+    await api.prompt(sessionId, text, { model, effort, fast, images })
   } catch (e) {
     const busy = e instanceof ApiError && e.status === 409
     setState((s) => {
@@ -479,6 +525,8 @@ export async function startSession(text: string, images: ImageInput[], cwd = hom
     const { id } = await api.createSession(cwd)
     const model = state.modelChoice[""]
     if (model) chooseModel(id, model)
+    if (state.effortChoice[""]) chooseEffort(id, state.effortChoice[""])
+    if (state.fastChoice[""] !== undefined) chooseFast(id, state.fastChoice[""])
     await navigate(`/s/${encodeURIComponent(id)}`)
     refreshSessions()
     if (text) await sendPrompt(id, text, images)

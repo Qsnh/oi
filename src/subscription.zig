@@ -10,8 +10,8 @@
 //!    Model calls refresh them shortly before they expire, or once after a
 //!    401. Refresh tokens rotate, so a process mutex and a lock file keep
 //!    concurrent refreshes (sub-agents, other oi processes) from racing.
-//!  * Login fetches the plan's model list into ~/.cache/oi/<id>-models.json
-//!    (models.dev shape); the catalog merges it over the built-in snapshot.
+//!  * Login fetches the plan's model list into ~/.cache/oi/<id>-catalog.json
+//!    (catalog shape); the catalog merges it over the built-in snapshot.
 //!
 //! OI_CODEX_ISSUER and OI_GROK_ISSUER point the OAuth endpoints elsewhere
 //! (tests); `providers.<id>.base_url` in config moves the model endpoint.
@@ -594,7 +594,7 @@ pub fn logout(k: *Kernel, a: Allocator, kind: Kind) bool {
 // ---- model lists ------------------------------------------------------------------
 
 pub fn cachePath(a: Allocator, env: *const std.process.Environ.Map, kind: Kind) Allocator.Error![]u8 {
-    const name = try std.fmt.allocPrint(a, "{s}-models.json", .{kind.info().id});
+    const name = try std.fmt.allocPrint(a, "{s}-catalog.json", .{kind.info().id});
     return util.join(a, &.{ try util.cacheHome(a, env), name });
 }
 
@@ -640,8 +640,13 @@ pub fn fetchModels(k: *Kernel, a: Allocator, kind: Kind, l: Login) ?[]const u8 {
     return null;
 }
 
-/// A models.dev-shaped document for the provider, from the backend's model
-/// list; null when it lists none.
+fn hasImage(inputs: []const json.Value) bool {
+    for (inputs) |x| if (json.asStr(x)) |s| if (std.mem.startsWith(u8, s, "image")) return true;
+    return false;
+}
+
+/// A catalog document for the provider (see catalog.zig), from the
+/// backend's model list; null when it lists none.
 pub fn modelsDoc(a: Allocator, kind: Kind, v: json.Value) Allocator.Error!?[]const u8 {
     var models = json.emptyObject();
     switch (kind) {
@@ -653,16 +658,13 @@ pub fn modelsDoc(a: Allocator, kind: Kind, v: json.Value) Allocator.Error!?[]con
             for (json.arr(m, "supported_reasoning_levels")) |lvl| for (config.effort_levels) |known| {
                 if (eql(u8, json.str(lvl, "effort"), known)) try json.push(&efforts, .{ .string = known });
             };
-            var opts = json.emptyArray(a);
-            if (json.items(efforts).len > 0) try json.push(&opts, try json.object(a, .{ .type = "effort", .values = efforts }));
-            const inputs = json.get(m, "input_modalities") orelse try json.from(a, @as([]const []const u8, &.{"text"}));
             try json.put(a, &models, slug, try json.object(a, .{
                 .name = json.strOr(m, "display_name", slug),
-                .limit = try json.object(a, .{ .context = json.intOr(m, "context_window", 272000), .output = @as(i64, 128000) }),
-                .reasoning = json.items(efforts).len > 0,
-                .reasoning_options = opts,
+                .context = json.intOr(m, "context_window", 272000),
+                .max_output = @as(i64, 128000),
+                .efforts = efforts,
                 .temperature = false,
-                .modalities = try json.object(a, .{ .input = inputs }),
+                .images = hasImage(json.arr(m, "input_modalities")),
             }));
         },
         .grok => for (json.arr(v, "data")) |m| {
@@ -674,13 +676,12 @@ pub fn modelsDoc(a: Allocator, kind: Kind, v: json.Value) Allocator.Error!?[]con
             if (ctx == 0) ctx = 256000;
             var out = json.int(m, "max_output_tokens");
             if (out == 0) out = 64000;
-            var inputs = json.get(m, "input_modalities") orelse .null;
-            if (inputs != .array) inputs = try json.from(a, @as([]const []const u8, &.{"text"}));
             try json.put(a, &models, id, try json.object(a, .{
                 .name = json.strOr(m, "name", json.strOr(m, "display_name", id)),
-                .limit = try json.object(a, .{ .context = ctx, .output = out }),
+                .context = ctx,
+                .max_output = out,
                 .reasoning = true,
-                .modalities = try json.object(a, .{ .input = inputs }),
+                .images = hasImage(json.arr(m, "input_modalities")),
             }));
         },
     }
@@ -704,7 +705,7 @@ pub fn loadModels(cat: *catalog.Catalog, a: Allocator, io: Io, env: *const std.p
         const prov = cat.get(kind.info().id) orelse continue;
         // the plan's list replaces the snapshot
         prov.models.clearRetainingCapacity();
-        cat.mergeModelsDev(a, v) catch {};
+        cat.merge(a, v) catch {};
     }
 }
 
@@ -839,7 +840,7 @@ test "model lists" {
     );
     var cat: catalog.Catalog = .{};
     cat.init(a);
-    try cat.mergeModelsDev(a, try json.parse(a, (try modelsDoc(a, .codex, codex)).?));
+    try cat.merge(a, try json.parse(a, (try modelsDoc(a, .codex, codex)).?));
     const m = cat.resolve("codex/gpt-x").?;
     try std.testing.expectEqual(catalog.WireApi.openai_responses, m.api);
     try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex", m.base_url);
@@ -848,7 +849,7 @@ test "model lists" {
     try std.testing.expectEqualStrings("xhigh", m.effort("max"));
     try std.testing.expect(cat.get("codex").?.models.get("hidden") == null);
     const grok = try json.parse(a, "{\"data\":[{\"id\":\"grok-y\",\"context_window\":2000000}]}");
-    try cat.mergeModelsDev(a, try json.parse(a, (try modelsDoc(a, .grok, grok)).?));
+    try cat.merge(a, try json.parse(a, (try modelsDoc(a, .grok, grok)).?));
     try std.testing.expectEqual(@as(u32, 2000000), cat.resolve("grok/grok-y").?.context_window);
     try std.testing.expect(try modelsDoc(a, .grok, try json.parse(a, "{\"data\":[]}")) == null);
 }

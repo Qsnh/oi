@@ -60,6 +60,8 @@ pub const PromptOptions = struct {
     /// The model for this turn (default: the kernel's default model).
     model: ?Model = null,
     effort: ?[]const u8 = null,
+    /// Fast mode for this turn (default: the configured setting).
+    fast: ?bool = null,
     /// Idempotency key digest stored on the user event.
     key: []const u8 = "",
     /// Images sent with the text (canonical image blocks; see `imageBlocks`).
@@ -96,7 +98,7 @@ pub fn promptWith(k: *Kernel, a: Allocator, opts: PromptOptions) TurnResult {
     // a new prompt clears an earlier Ctrl+C (background agents it reached
     // have already seen it)
     k.cancel.reset();
-    const scope = Scope.create(k, .{ .sid = opts.sid, .model = opts.model }) catch return .{ .stop_reason = "error", .err = "out of memory" };
+    const scope = Scope.create(k, .{ .sid = opts.sid, .model = opts.model, .effort = opts.effort, .fast = opts.fast }) catch return .{ .stop_reason = "error", .err = "out of memory" };
     defer scope.release();
     const t = Turn.start(k, scope, .{ .text = opts.text, .blocks = opts.blocks, .expand = opts.expand }) catch |e| return .{ .stop_reason = "error", .err = switch (e) {
         error.OutOfMemory => "out of memory",
@@ -154,7 +156,7 @@ pub fn waitIdleAll(k: *Kernel, timeout_ms: i64) void {
 /// turn. The scope is released when the turn finishes.
 pub fn startPrompt(k: *Kernel, opts: PromptOptions, on_done: Kernel.Cont) Turn.Error!*Turn {
     if (k.scopeOf(opts.sid) != null) return error.Busy;
-    const scope = try Scope.create(k, .{ .sid = opts.sid, .model = opts.model, .effort = opts.effort });
+    const scope = try Scope.create(k, .{ .sid = opts.sid, .model = opts.model, .effort = opts.effort, .fast = opts.fast });
     defer scope.release();
     return Turn.start(k, scope, .{ .text = opts.text, .on_done = on_done, .key = opts.key, .blocks = opts.blocks, .expand = opts.expand });
 }
@@ -456,6 +458,7 @@ pub fn compactionRequest(k: *Kernel, a: Allocator, s: *Scope, path: []const Even
         .max_tokens = 16000,
         .model = s.model,
         .effort = s.effort,
+        .fast = s.fast,
         .cache_key = s.cache_key,
         .agent = s.agent,
         .session_id = s.sid,

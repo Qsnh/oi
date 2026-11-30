@@ -38,6 +38,8 @@ pub const Request = struct {
     model: ?catalog.Model = null,
     /// Reasoning effort (default: the configured effort).
     effort: []const u8 = "",
+    /// Fast mode (default: the configured setting); sent only to models that have it.
+    fast: ?bool = null,
     /// Prompt-cache routing key (the root session id), for APIs that take one.
     cache_key: []const u8 = "",
     /// Agent profile of the caller ("" = root); routes mock script lines.
@@ -53,6 +55,10 @@ pub const Request = struct {
 
     pub fn effortOf(r: Request, k: *const Kernel) []const u8 {
         return if (r.effort.len > 0) r.effort else k.cfg.effort;
+    }
+
+    pub fn fastOf(r: Request, k: *const Kernel) bool {
+        return r.fast orelse k.cfg.fast;
     }
 
     pub fn cancelOf(r: Request, k: *const Kernel) *const Scope.Cancel {
@@ -82,6 +88,8 @@ pub const Result = struct {
     cache_read: i64 = 0,
     cache_write: i64 = 0,
     cost_usd: f64 = 0,
+    /// The provider ran the call in fast mode (premium pricing).
+    fast: bool = false,
     /// tool_use id -> raw partial JSON that failed to parse.
     invalid_inputs: std.array_hash_map.String([]const u8) = .empty,
     err: []const u8 = "",
@@ -201,7 +209,7 @@ pub fn buildRequest(a: Allocator, k: *Kernel, m: catalog.Model, cred: Credential
 }
 
 // ---- credentials ------------------------------------------------------------------
-// Order: provider `api_key` ref from config -> provider env vars (models.dev
+// Order: provider `api_key` ref from config -> provider env vars (the catalog
 // list, e.g. GEMINI_API_KEY) -> OS keychain item named after the provider.
 // Keyless local servers (ollama, lmstudio, loopback URLs) need none.
 
@@ -514,12 +522,19 @@ fn Op(comptime A: type) type {
             if (res.err.len == 0 and res.cost_usd == 0) {
                 const uncached = res.tokens_in - res.cache_read - res.cache_write;
                 res.cost_usd = op.m.costUsd(@max(uncached, 0), res.cache_read, res.cache_write, res.tokens_out);
+                if (res.fast) res.cost_usd = fastCost(op.m, res);
             }
             if (res.err.len == 0 and res.model.len == 0) res.model = op.m.id;
             if (res.content == .null) res.content = json.emptyArray(op.a);
             op.cont.run(op.k, .success(""));
         }
     };
+}
+
+/// A call that ran fast: the tier's price over the standard one, as
+/// the catalog lists it (twice the standard rates when it lists none).
+fn fastCost(m: catalog.Model, res: *const Result) f64 {
+    return res.cost_usd * m.fast_factor;
 }
 
 const SleepJob = struct {

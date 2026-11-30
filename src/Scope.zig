@@ -30,6 +30,8 @@ sid: []const u8,
 cwd: []const u8,
 model: catalog.Model,
 effort: []const u8,
+/// Fast mode for this scope's model calls.
+fast: bool = false,
 /// Prompt-cache routing key: the root session's id, shared by its
 /// sub-agents so forked children land on the same cache.
 cache_key: []const u8,
@@ -105,6 +107,7 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     model: ?catalog.Model = null,
     effort: ?[]const u8 = null,
+    fast: ?bool = null,
     policy: Policy = .{},
     agent: []const u8 = "",
     label: []const u8 = "",
@@ -132,6 +135,7 @@ pub fn create(k: *Kernel, opts: Options) Allocator.Error!*Scope {
     s.cwd = try a.dupe(u8, opts.cwd orelse if (parent) |p| p.cwd else k.cfg.cwd);
     s.model = opts.model orelse if (parent) |p| p.model else k.model;
     s.effort = try a.dupe(u8, opts.effort orelse if (parent) |p| p.effort else k.cfg.effort);
+    s.fast = opts.fast orelse if (parent) |p| p.fast else k.cfg.fast;
     s.cache_key = try a.dupe(u8, if (parent) |p| p.cache_key else opts.sid);
     s.policy = opts.policy;
     if (opts.policy.tools) |list| {

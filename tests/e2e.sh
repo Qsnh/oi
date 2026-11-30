@@ -111,7 +111,7 @@ check "oi usage shows the plan's windows" '[ $rc -eq 0 ] && grep -q "ChatGPT pro
 out=$(srun login 2>&1)
 check "oi login lists both sign-ins" 'grep -q "^codex  signed in to ChatGPT · pro plan" <<<"$out" && grep -q "^grok   signed in to Grok · grok@example.com" <<<"$out"' "$out"
 out=$(srun logout grok 2>&1); rc=$?
-check "oi logout revokes, forgets the login and its model list" '[ $rc -eq 0 ] && grep -q "^revoke grok" "$SLOG" && ! grep -q "login:grok" "$SKC" && [ ! -e "$T/cache/oi/grok-models.json" ]' "$out"
+check "oi logout revokes, forgets the login and its model list" '[ $rc -eq 0 ] && grep -q "^revoke grok" "$SLOG" && ! grep -q "login:grok" "$SKC" && [ ! -e "$T/cache/oi/grok-catalog.json" ]' "$out"
 out=$(srun login grok --device 2>&1); rc=$?
 check "oi login grok --device: code shown, pending poll, then signed in" '[ $rc -eq 0 ] && grep -q "ABCD-1234" <<<"$out" && grep -q "Signed in to Grok" <<<"$out" && grep -q "login:grok" "$SKC"' "$out"
 python3 - "$SKC" <<'EOF'
@@ -142,6 +142,39 @@ out=$(cd "$WA" && ANTHROPIC_BASE_URL="http://127.0.0.1:$APORT" ANTHROPIC_API_KEY
 check "anthropic: streams, runs fragmented tool input, finishes" '[ $rc -eq 0 ] && grep -q "Let me check the file." <<<"$out" && grep -q "The file says hello." <<<"$out"' "$out"
 check "anthropic: 429 retried" 'grep -q "retrying model request" <<<"$out" && [ "$(grep -c "/v1/messages" "$T/fake.log")" -eq 3 ]'
 check "anthropic: usage summed over the turn, cache share + cost in footer" 'grep -q "4.0k in / 49 out · 40% cached · \$0.0" <<<"$out"' "$out"
+std_out=$out
+out=$(cd "$WA" && ANTHROPIC_BASE_URL="http://127.0.0.1:$APORT" ANTHROPIC_API_KEY=sk-test-fake-key-000000 OI_DB="$T/a-fast.db" OI_OFFLINE=1 timeout 60 "$OI" --yolo --fast -p "what does data.txt say" 2>&1); rc=$?
+python3 - "$T/fake.log" "$std_out" "$out" <<'PY' && ok "anthropic: --fast sends speed fast and bills at twice the rate" || bad "anthropic: --fast" "$out"
+import json, re, sys
+reqs = [json.loads(l) for l in open(sys.argv[1]) if "/messages" in json.loads(l)["path"]]
+assert reqs[-1]["body"].get("speed") == "fast", reqs[-1]["body"].keys()
+assert all("speed" not in r["body"] for r in reqs[:3]), "standard runs must not ask for fast mode"
+cost = lambda s: float(re.findall(r"\$([0-9.]+)", s)[-1])
+std, fast = cost(sys.argv[2]), cost(sys.argv[3])
+assert std > 0 and abs(fast - 2 * std) < 1e-3, (std, fast)
+PY
+# gateways: fast mode where the catalog says the gateway serves a tier, in its own words
+GW="$T/wgw"; mkdir -p "$GW/.oi"; echo hello > "$GW/data.txt"
+cat > "$GW/.oi/config.json" <<EOF2
+{"titles": false, "providers": {
+ "vercel": {"base_url":"http://127.0.0.1:$APORT/v1","api_key":{"env":"FAKE_KEY"},"models":{"google/gemini-4-neon":{"fast":{"tier":"priority","factor":1.8}},"anthropic/claude-sonnet-5.5":{}}},
+ "openrouter": {"base_url":"http://127.0.0.1:$APORT/v1","api_key":{"env":"FAKE_KEY"},"models":{"anthropic/claude-opus-5.5":{"reasoning":true}}}
+}}
+EOF2
+for m in vercel/google/gemini-4-neon openrouter/anthropic/claude-opus-5.5 vercel/anthropic/claude-sonnet-5.5; do
+  (cd "$GW" && FAKE_KEY=fk-e2e-123 OI_DB="$T/gw.db" OI_OFFLINE=1 timeout 60 "$OI" --yolo --fast -m $m -p "read data.txt" >/dev/null 2>&1)
+done
+python3 - "$T/fake.log" <<'PY' && ok "gateways: --fast becomes providerOptions.gateway.serviceTier where the catalog lists a tier, nothing elsewhere" || bad "gateways: --fast"
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1]) if json.loads(l)["path"].endswith("/chat/completions")]
+by = {}
+for r in reqs: by.setdefault(r["body"]["model"], []).append(r["body"])
+vercel, openrouter = by["google/gemini-4-neon"][0], by["anthropic/claude-opus-5.5"][-1]
+assert vercel.get("providerOptions") == {"gateway": {"serviceTier": "priority"}} and "service_tier" not in vercel, vercel
+assert "service_tier" not in openrouter and "providerOptions" not in openrouter, openrouter
+plain = by["anthropic/claude-sonnet-5.5"][0]
+assert "providerOptions" not in plain and "service_tier" not in plain, plain
+PY
 for m in fr/gpt-x fc/chat-x fg/gem-x; do
   out=$(cd "$WA" && FAKE_KEY=fk-e2e-123 OI_DB="$T/p.db" OI_OFFLINE=1 timeout 60 "$OI" --yolo -m $m -p "read data.txt" 2>&1); rc=$?
   check "$m: tool round trip" '[ $rc -eq 0 ] && grep -q "says hello." <<<"$out" && grep -q "● read data.txt" <<<"$out"' "$out"
@@ -225,9 +258,9 @@ out=$(OI_OFFLINE=1 "$OI" models opus-5-5 2>&1)
 check "oi models lists the built-in snapshot offline" 'grep -q "^anthropic/claude-opus-5-5 *anthropic-messages" <<<"$out" && grep -q "^opencode/claude-opus-5-5" <<<"$out"' "$out"
 out=$(OI_OFFLINE=1 "$OI" models deepseek 2>&1)
 check "DeepSeek models are built in (chat completions)" 'grep -q "^deepseek/deepseek-flash *openai-completions" <<<"$out" && grep -q "^deepseek/deepseek-v4-pro" <<<"$out"' "$out"
-mkdir -p "$T/cache/oi"; echo '{"acme":{"npm":"@ai-sdk/openai-compatible","api":"https://acme.example/v1","env":["ACME_KEY"],"models":{"acme-1":{"name":"Acme One","limit":{"context":64000,"output":4096}}}}}' > "$T/cache/oi/models.json"
+mkdir -p "$T/cache/oi"; echo '{"acme":{"api":"openai-completions","base_url":"https://acme.example/v1","env":["ACME_KEY"],"models":{"acme-1":{"name":"Acme One","context":64000,"max_output":4096}}}}' > "$T/cache/oi/catalog.json"
 out=$(OI_OFFLINE=1 "$OI" -m acme/acme-1 doctor 2>&1)
-check "models.dev cache merged (provider, URL, API)" 'grep -q "acme/acme-1 · openai-completions" <<<"$out" && grep -q "https://acme.example/v1" <<<"$out"' "$out"
+check "catalog cache merged (provider, URL, API)" 'grep -q "acme/acme-1 · openai-completions" <<<"$out" && grep -q "https://acme.example/v1" <<<"$out"' "$out"
 out=$(OI_OFFLINE=1 "$OI" -m nope/x doctor 2>&1)
 check "unknown model is a clear error" 'grep -q "unknown model \"nope/x\"" <<<"$out"' "$out"
 

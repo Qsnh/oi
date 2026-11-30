@@ -21,6 +21,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 |---|---|---|
 | `model` | `provider/model`; see [Providers](providers.md) | `anthropic/claude-opus-5-5` |
 | `effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `high` |
+| `fast` | `true`/`false` (or `"on"`/`"off"`): fast mode where the model has it; see [Fast mode](providers.md#fast-mode) | `false` |
 | `permission_mode` | `auto`, `ask`, `yolo` or `read-only`; see [Permission modes](permissions.md#permission-modes) | `auto` |
 | `auto_mode` | the auto-mode reviewer: `model`, and `environment`, `allow` and `deny` lists; see [Auto mode](permissions.md#auto-mode). Read only from your own config | |
 | `providers` | custom providers and keys; see [Providers](providers.md) | |
@@ -45,6 +46,6 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `hooks` | shell commands run during the loop; see [Hooks](hooks.md) | |
 | `web_search` | `{"provider": "brave" \| "tavily" \| "exa" \| "searxng" \| "duckduckgo", "url", "api_key"}` | auto |
 
-Picking a model, effort or permission mode in the UI saves it to config. It goes to `.oi/config.json` if that file already sets the key, otherwise to your user config.
+Picking a model, effort, fast mode or permission mode in the UI saves it to config. It goes to `.oi/config.json` if that file already sets the key, otherwise to your user config.
 
 A repository's `.oi/config.json` can't run commands on its own: its hooks need your approval. See [Hooks](hooks.md).
