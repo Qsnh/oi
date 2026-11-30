@@ -9,11 +9,13 @@
 | `yolo` | run | run | run |
 | `read-only` | run | denied | denied (shell runs in a read-only sandbox) |
 
-Set the mode with `permission_mode` in config, `-y` (auto), `--yolo` or `--read-only`, `/mode`, or Shift+Tab, which cycles ask → auto → yolo → read-only. Every mode keeps the OS sandbox, the write roots and your deny rules. A repository's `.oi/config.json` can't set `yolo`: it gets `auto` instead.
+Writes outside the workspace and `write_roots` count as risky: `auto` sends them to the reviewer and `ask` asks you, whether they come from `write`, `edit` or a `bash` command that lists the directory in `write_paths`.
+
+Set the mode with `permission_mode` in config, `-y` (auto), `--yolo` or `--read-only`, `/mode`, or Shift+Tab, which cycles ask → auto → yolo → read-only. Every mode keeps your deny rules, and the OS sandbox when it's on. A repository's `.oi/config.json` can't set `yolo`: it gets `auto` instead.
 
 ## Auto mode
 
-In auto mode, reads and edits inside the write roots run without asking. Everything else goes to a reviewer model before it runs: shell commands, MCP tools, `web_fetch` and `web_search`, and edits to files that change what oi, git or your shell runs (`.oi/`, `.git/`, `~/.config/oi/`, `~/.bashrc` and similar).
+In auto mode, reads and edits inside the write roots run without asking. Everything else goes to a reviewer model before it runs: shell commands, MCP tools, `web_fetch` and `web_search`, writes outside the write roots, and edits to files that change what oi, git or your shell runs (`.oi/`, `.git/`, `~/.config/oi/`, `~/.bashrc` and similar).
 
 The reviewer sees your messages, the agent's replies and tool calls, and how each call ended. It never sees tool output, so instructions planted in a file or web page can't talk it into anything. It blocks actions like these unless your own message asks for that specific action:
 
@@ -65,8 +67,8 @@ A rule is `tool` or `tool(pattern)`. The tool name may use `*`.
 - **Files:** `read(...)`, `write(...)` and `edit(...)` take path globs. `edit` covers `write`; `read` covers `grep` and `glob`.
 - **Web:** `web_fetch(domain:host)` matches the host and its subdomains.
 
-Deny beats ask, and ask beats allow. Rules never loosen `read-only` mode, the write roots or the sandbox.
+Deny beats ask, and ask beats allow. Rules never loosen `read-only` mode, a sub-agent's own write roots or the sandbox. A file rule outside the workspace, like `edit(~/Downloads/**)`, covers `write` and `edit` there and `bash` calls that list the directory in `write_paths`.
 
 In auto mode, rules apply before the reviewer: a deny rule blocks, an ask rule asks you, and an allow rule skips the review. Allow rules that would let any program run don't skip it: `bash`, `bash(*)`, an interpreter or wrapper with a wildcard (`bash(python *)`, `bash(timeout *)`), or a script runner (`bash(npm run *)`).
 
-**"Always allow"** in an approval prompt saves a rule for this project: the program and subcommand for shell commands, the directory for file tools, the host for `web_fetch`. It isn't offered for commands that a prefix rule can't safely cover, such as redirects to files, `python -c`, `sudo` or `xargs`.
+**"Always allow"** in an approval prompt saves a rule for this project: the program and subcommand for shell commands (plus an `edit(<dir>/**)` rule for each of its `write_paths`), the directory for file tools, the host for `web_fetch`. It isn't offered for commands that a prefix rule can't safely cover, such as redirects to files, `python -c`, `sudo` or `xargs`.

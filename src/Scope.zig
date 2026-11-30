@@ -276,12 +276,21 @@ pub fn writeRoots(s: *const Scope, a: Allocator) Allocator.Error![]const []const
     return out.items;
 }
 
+/// True when this agent or an ancestor was given its own write roots (a
+/// sub-agent narrowed to a worktree, say). Those roots are a hard limit;
+/// otherwise a write outside the roots goes to the permission mode.
+pub fn rootsNarrowed(s: *const Scope) bool {
+    var x: ?*const Scope = s;
+    while (x) |y| : (x = y.parent) if (y.policy.write_roots != null) return true;
+    return false;
+}
+
 /// A read-only agent may still run shell commands when the OS sandbox
 /// confines them to no write roots: read-only is then enforced by the
 /// kernel (Landlock / Seatbelt), whatever the command does.
 pub fn readOnlyShell(s: *const Scope, a: Allocator) Allocator.Error!bool {
     const k = s.k;
-    if (k.cfg.sandbox == .off or k.self_exe.len == 0 or !sandbox.available()) return false;
+    if (!sandbox.enabled(k, s) or !sandbox.available()) return false;
     const roots = try s.writeRoots(a);
     return roots.len == 0;
 }

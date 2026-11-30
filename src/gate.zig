@@ -47,10 +47,12 @@ pub const ToolClass = enum {
 const sensitive_dirs = [_][]const u8{ ".ssh", ".aws", ".gnupg", ".config/gh", ".docker", ".kube", ".password-store", ".local/share/keyrings" };
 
 /// Decides a call made in scope `s`: hard limits first (credential
-/// stores, write roots, read-only mode, the sandbox policy), then the
-/// permission rules (deny > ask > allow), then the scope's effective
-/// permission mode (the strictest of the live config and every ceiling up
-/// its agent chain).
+/// stores, read-only mode, a sub-agent's own write roots, the sandbox
+/// policy), then the permission rules (deny > ask > allow), then the
+/// scope's effective permission mode (the strictest of the live config and
+/// every ceiling up its agent chain). A write outside the write roots is
+/// never a silent auto-mode edit: the reviewer judges it in auto mode and
+/// the user in ask mode.
 pub fn check(k: *Kernel, a: Allocator, s: *const Scope, class: ToolClass, name: []const u8, input: json.Value) Allocator.Error!Verdict {
     const cfg = &k.cfg;
     const mode = s.mode();
@@ -70,21 +72,34 @@ pub fn check(k: *Kernel, a: Allocator, s: *const Scope, class: ToolClass, name: 
         .write => {
             const abs = try canonicalPath(a, k.io, k.env, s.cwd, json.str(input, "path"));
             if (mode == .read_only) return .{ .decision = .deny, .reason = read_only_reason };
-            if (!try inRoots(a, s, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "{s} is outside the workspace write roots", .{abs}) };
             if (isSensitive(a, k.env, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "writing {s} is blocked by policy", .{abs}) };
             const summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, relToCwd(s.cwd, abs) });
+            const call: rules.Call = .{ .tool = name, .kind = .path, .subject = abs, .cwd = s.cwd, .home = home };
+            if (!try inRoots(a, s, abs)) {
+                if (s.rootsNarrowed()) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "{s} is outside this agent's write roots", .{abs}) };
+                return byRules(k, a, call, byMode(mode), summary, false);
+            }
             // auto mode: edits in the write roots run, except to files that
             // change how oi, git or the shell behave
             const default: Decision = if (mode == .auto and !try isProtected(a, k.env, abs)) .allow else byMode(mode);
-            return byRules(k, a, .{ .tool = name, .kind = .path, .subject = abs, .cwd = s.cwd, .home = home }, default, summary, false);
+            return byRules(k, a, call, default, summary, false);
         },
         .shell => {
             if (cfg.sandbox == .require and (!sandbox.available() or k.self_exe.len == 0)) {
                 return .{ .decision = .deny, .reason = "sandbox=require but no OS sandbox (or sandbox helper) is available" };
             }
             const cmd = json.str(input, "command");
-            const summary = try std.fmt.allocPrint(a, "bash: {s}", .{util.firstLine(cmd, 160)});
             const call: rules.Call = .{ .tool = name, .kind = .shell, .subject = cmd, .cwd = s.cwd, .home = home };
+            const extra = try extraWriteRoots(k, a, s, input);
+            if (extra.len > 0) {
+                if (mode == .read_only) return .{ .decision = .deny, .reason = read_only_reason };
+                if (s.rootsNarrowed()) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "{s} is outside this agent's write roots", .{extra[0]}) };
+                for (extra) |p| if (try coversGuarded(a, k.env, p)) {
+                    return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "write_paths {s} would cover a credential store or oi's own config", .{p}) };
+                };
+                return shellWithWrites(k, a, s, call, extra, byMode(mode));
+            }
+            const summary = try std.fmt.allocPrint(a, "bash: {s}", .{util.firstLine(cmd, 160)});
             if (mode == .read_only) {
                 // The OS sandbox makes a shell with no write roots read-only
                 // whatever the command does: no approval needed (deny rules
@@ -130,6 +145,83 @@ fn byRules(k: *Kernel, a: Allocator, call: rules.Call, default: Decision, summar
     };
     if (v.decision == .ask) v.suggest = try rules.suggest(a, call);
     return v;
+}
+
+/// A shell command that asks the sandbox for `extra` write roots: the
+/// command's own verdict, made at least as strict as an edit to everything
+/// under each extra root would be. An "always allow" answer saves the
+/// command's rules and an `edit(<root>/**)` rule per root.
+fn shellWithWrites(k: *Kernel, a: Allocator, s: *const Scope, call: rules.Call, extra: []const []const u8, default: Decision) Allocator.Error!Verdict {
+    var summary: std.ArrayList(u8) = .empty;
+    try summary.print(a, "bash: {s} (writes ", .{util.firstLine(call.subject, 160)});
+    for (extra, 0..) |p, i| try summary.print(a, "{s}{s}", .{ if (i > 0) ", " else "", relToCwd(s.cwd, p) });
+    try summary.append(a, ')');
+
+    const sv = try byRules(k, a, call, default, summary.items, false);
+    if (sv.decision == .deny) return sv;
+    var decision = sv.decision;
+    var path_rules: std.ArrayList([]const u8) = .empty;
+    for (extra) |p| {
+        // a rule covers the root when it covers everything beneath it
+        const probe = try util.join(a, &.{ p, "**" });
+        const pv = try byRules(k, a, .{ .tool = "edit", .kind = .path, .subject = probe, .cwd = s.cwd, .home = call.home }, default, "", false);
+        if (pv.decision == .deny) return .{ .decision = .deny, .reason = pv.reason };
+        decision = strictest(decision, pv.decision);
+        try path_rules.append(a, try std.fmt.allocPrint(a, "edit({s}/**)", .{p}));
+    }
+    var v: Verdict = .{ .decision = decision, .summary = summary.items };
+    if (decision != .ask) return v;
+    if (sv.decision == .allow) {
+        v.suggest = path_rules.items;
+    } else {
+        const cmd_rules = try rules.suggest(a, call);
+        // no safe rule for the command: nothing to save
+        if (cmd_rules.len > 0) v.suggest = try std.mem.concat(a, []const u8, &.{ cmd_rules, path_rules.items });
+    }
+    return v;
+}
+
+fn strictest(x: Decision, y: Decision) Decision {
+    const rank = struct {
+        fn rank(d: Decision) u2 {
+            return switch (d) {
+                .allow => 0,
+                .review => 1,
+                .ask => 2,
+                .deny => 3,
+            };
+        }
+    }.rank;
+    return if (rank(y) > rank(x)) y else x;
+}
+
+/// The canonical `write_paths` of a bash call that lie outside the scope's
+/// write roots and the temp dir: the extra roots its sandbox needs, once
+/// approved.
+pub fn extraWriteRoots(k: *Kernel, a: Allocator, s: *const Scope, input: json.Value) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const tmp = try canonicalPath(a, k.io, k.env, "/", util.tempDir(k.env));
+    for (json.arr(input, "write_paths")) |v| {
+        const p = json.asStr(v) orelse continue;
+        if (p.len == 0) continue;
+        const abs = try canonicalPath(a, k.io, k.env, s.cwd, p);
+        if (hasPathPrefix(abs, tmp) or try inRoots(a, s, abs)) continue;
+        for (out.items) |x| {
+            if (std.mem.eql(u8, x, abs)) break;
+        } else try out.append(a, abs);
+    }
+    return out.items;
+}
+
+/// True when a write root at `p` would let a command write a credential
+/// store or oi's own config (`~`, `~/.config`, `/` and the like).
+fn coversGuarded(a: Allocator, env: *const std.process.Environ.Map, p: []const u8) Allocator.Error!bool {
+    if (isSensitive(a, env, p)) return true;
+    const home = util.homeDir(env);
+    if (home.len == 0) return false;
+    for (sensitive_dirs) |d| if (hasPathPrefix(try util.join(a, &.{ home, d }), p)) return true;
+    const oi_config = try util.configHome(a, env);
+    return hasPathPrefix(oi_config, p) or hasPathPrefix(p, oi_config);
 }
 
 fn byMode(mode: config.PermissionMode) Decision {

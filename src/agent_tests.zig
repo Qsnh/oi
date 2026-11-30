@@ -192,6 +192,51 @@ test "auto mode sends risky calls to the reviewer" {
     try testing.expectEqual(gate.Decision.ask, try decide(&t, root, .net, "web_fetch", "{\"url\":\"https://example.com\"}"));
 }
 
+test "writes outside the write roots follow the permission mode" {
+    var t: TestKernel = undefined;
+    try t.init("", .{ .mode = .auto });
+    defer t.deinit();
+    const k = t.k;
+    const gate = @import("gate.zig");
+    const root = try Scope.create(k, .{ .sid = "s_root" });
+    defer root.release();
+    const check = struct {
+        fn f(tk: *TestKernel, s: *const Scope, class: gate.ToolClass, name: []const u8, input: []const u8) !gate.Verdict {
+            return gate.check(tk.k, tk.a(), s, class, name, try json.parse(tk.a(), input));
+        }
+    }.f;
+    const out_write = "{\"path\":\"/opt/oi-test-out/x.txt\"}";
+    const out_bash = "{\"command\":\"cp a /opt/oi-test-out/\",\"write_paths\":[\"/opt/oi-test-out\"]}";
+    // auto: the reviewer judges, even when an allow rule covers the command
+    try testing.expectEqual(gate.Decision.review, (try check(&t, root, .write, "write", out_write)).decision);
+    try k.cfg.permissions.add(t.a(), try rules.parse(.allow, "bash(cp *)"));
+    try testing.expectEqual(gate.Decision.allow, (try check(&t, root, .shell, "bash", "{\"command\":\"cp a b\"}")).decision);
+    try testing.expectEqual(gate.Decision.review, (try check(&t, root, .shell, "bash", out_bash)).decision);
+    // write_paths inside the workspace or the temp dir add nothing
+    try testing.expectEqual(gate.Decision.allow, (try check(&t, root, .shell, "bash", "{\"command\":\"cp a b\",\"write_paths\":[\"sub\"]}")).decision);
+    // a root that would cover a credential store or oi's config is denied
+    try testing.expectEqual(gate.Decision.deny, (try check(&t, root, .shell, "bash", "{\"command\":\"cp a b\",\"write_paths\":[\"/\"]}")).decision);
+    // ask: the user decides; "always" saves the command and the directory
+    k.cfg.mode = .ask;
+    try testing.expectEqual(gate.Decision.ask, (try check(&t, root, .write, "write", out_write)).decision);
+    const v = try check(&t, root, .shell, "bash", out_bash);
+    try testing.expectEqual(gate.Decision.ask, v.decision);
+    try testing.expectEqual(@as(usize, 1), v.suggest.len);
+    try testing.expectEqualStrings("edit(/opt/oi-test-out/**)", v.suggest[0]);
+    try k.cfg.permissions.add(t.a(), try rules.parse(.allow, "edit(/opt/oi-test-out/**)"));
+    try testing.expectEqual(gate.Decision.allow, (try check(&t, root, .write, "write", out_write)).decision);
+    try testing.expectEqual(gate.Decision.allow, (try check(&t, root, .shell, "bash", out_bash)).decision);
+    // yolo runs it; read-only and a sub-agent's own roots stay hard limits
+    k.cfg.mode = .yolo;
+    try testing.expectEqual(gate.Decision.allow, (try check(&t, root, .write, "write", "{\"path\":\"/opt/oi-other/x\"}")).decision);
+    const wt = try Scope.create(k, .{ .sid = "s_wt", .parent = root, .policy = .{ .write_roots = &.{t.cwd} } });
+    defer wt.release();
+    try testing.expectEqual(gate.Decision.deny, (try check(&t, wt, .write, "write", out_write)).decision);
+    try testing.expectEqual(gate.Decision.deny, (try check(&t, wt, .shell, "bash", out_bash)).decision);
+    k.cfg.mode = .read_only;
+    try testing.expectEqual(gate.Decision.deny, (try check(&t, root, .shell, "bash", out_bash)).decision);
+}
+
 test "parallel sub-agents: results in request order, usage rolled up" {
     var t: TestKernel = undefined;
     try t.init(

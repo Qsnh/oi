@@ -25,7 +25,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `auto_mode` | the auto-mode reviewer: `model`, and `environment`, `allow` and `deny` lists; see [Auto mode](permissions.md#auto-mode). Read only from your own config | |
 | `providers` | custom providers and keys; see [Providers](providers.md) | |
 | `prompt_cache` | `5m`, `1h` or `off` | `5m` |
-| `sandbox` | `auto`, `require` or `off` | `auto` |
+| `sandbox` | `off`, `on` (run shell, hooks and stdio MCP servers in the OS sandbox) or `require` (refuse to run them without one); see [Security model](security.md) | `off` |
 | `network` | allow outbound network for shell, MCP and web tools | `true` |
 | `write_roots` | extra writable directories | |
 | `max_tokens` | output token cap per request | `64000` |

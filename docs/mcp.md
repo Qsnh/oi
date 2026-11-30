@@ -14,7 +14,7 @@ Configure servers in `.oi/mcp.json` or `~/.config/oi/mcp.json`. Use `command` fo
 
 - **Secrets** in `env` and `headers` must be `{"keychain": "name"}` (stored with `oi secret set name`) or `{"env": "VAR"}`, optionally with a `"prefix"` like `"Bearer "`. Plaintext is rejected, and secret values are redacted from output.
 - **Servers start lazily**, the first time one of their tools, resources or prompts is needed.
-- **Stdio servers run in the sandbox**, like `bash`. Remote servers must use `https` (plain `http` only for localhost) and are off with `--no-net`.
+- **Stdio servers run in the sandbox** when it's on, like `bash`. Remote servers must use `https` (plain `http` only for localhost) and are off with `--no-net`.
 - **Tool results** pass text and images to the model. Other content becomes a short placeholder.
 
 ## OAuth

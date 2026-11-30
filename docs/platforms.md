@@ -14,7 +14,7 @@ oi runs on Linux (x64, arm64), macOS (arm64) and Windows (x64, arm64). The Linux
 ## Limitations
 
 - **Network** is all or nothing; there is no per-host allowlist.
-- **Rewind** only tracks `write` and `edit`, not files changed by shell commands.
+- **Rewind** only tracks `write` and `edit`, not files changed by shell commands, and only restores files inside the write roots.
 - **Images** are sent as-is, up to 5 MB and 8000×8000 pixels. Pasting from the clipboard on Linux needs `wl-paste` or `xclip`.
 - **MCP:** no sampling, elicitation, resource templates or subscriptions. Ctrl+C doesn't interrupt an MCP request in flight.
 - **Sub-agents** can't be started from Codemode or plugins.

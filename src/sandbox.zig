@@ -22,20 +22,23 @@ pub const Policy = struct {
     require: bool,
 };
 
-/// The sandbox policy for a command run in scope `s`: its write roots plus
-/// the temp dir, and its network setting.
-pub fn policyFor(k: *Kernel, a: Allocator, s: *const Scope) Allocator.Error!Policy {
+/// The sandbox policy for a command run in scope `s`: its write roots, the
+/// temp dir and `extra` (canonical paths the gate approved for this one
+/// call), and its network setting.
+pub fn policyFor(k: *Kernel, a: Allocator, s: *const Scope, extra: []const []const u8) Allocator.Error!Policy {
     var roots: std.ArrayList([]const u8) = .empty;
     try roots.appendSlice(a, try s.writeRoots(a));
     try roots.append(a, try gate.canonicalPath(a, k.io, k.env, "/", util.tempDir(k.env)));
+    try roots.appendSlice(a, extra);
     return .{ .write_roots = roots.items, .network = s.network(), .require = k.cfg.sandbox == .require };
 }
 
 /// The argv that runs `argv` inside the sandbox (or `argv` itself when the
-/// sandbox is off or there is no helper).
-pub fn wrap(k: *Kernel, a: Allocator, s: *const Scope, argv: []const []const u8) Allocator.Error![]const []const u8 {
-    if (k.cfg.sandbox == .off or k.self_exe.len == 0 or (os_tag != .linux and !os_tag.isDarwin() and k.cfg.sandbox != .require)) return argv;
-    const pol = try policyFor(k, a, s);
+/// sandbox is off or there is no helper). `extra` widens the write roots
+/// for this command only.
+pub fn wrap(k: *Kernel, a: Allocator, s: *const Scope, argv: []const []const u8, extra: []const []const u8) Allocator.Error![]const []const u8 {
+    if (!enabled(k, s)) return argv;
+    const pol = try policyFor(k, a, s, extra);
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(a, &.{ k.self_exe, "__sandbox" });
     for (pol.write_roots) |r| try out.appendSlice(a, &.{ "--write", r });
@@ -44,6 +47,16 @@ pub fn wrap(k: *Kernel, a: Allocator, s: *const Scope, argv: []const []const u8)
     try out.append(a, "--");
     try out.appendSlice(a, argv);
     return out.items;
+}
+
+/// True when commands run in scope `s` go through the helper: always with
+/// `sandbox` on, and with it off whenever the scope is confined (network
+/// off, or a sub-agent with its own write roots, read-only included),
+/// since only the OS sandbox can hold a shell to those limits.
+pub fn enabled(k: *const Kernel, s: *const Scope) bool {
+    if (k.self_exe.len == 0) return false;
+    if (os_tag != .linux and !os_tag.isDarwin() and k.cfg.sandbox != .require) return false;
+    return k.cfg.sandbox != .off or !s.network() or s.rootsNarrowed();
 }
 
 pub fn available() bool {

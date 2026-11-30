@@ -219,7 +219,7 @@ const Run = struct {
         const k = r.k;
         const a = r.arena.allocator();
         const shell_argv = platform.shellArgv(a, k.io, k.env, h.command) catch return r.next();
-        const argv = sandbox.wrap(k, a, r.scope, shell_argv) catch return r.next();
+        const argv = sandbox.wrap(k, a, r.scope, shell_argv, &.{}) catch return r.next();
         var env = k.child_env.clone(a) catch return r.next();
         env.put("OI_HOOK_EVENT", @tagName(r.event)) catch {};
         env.put("OI_SESSION_ID", r.scope.sid) catch {};

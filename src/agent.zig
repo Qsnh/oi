@@ -518,7 +518,7 @@ fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
     const ymd = day.getEpochDay().calculateYearDay();
     const md = ymd.calculateMonthDay();
     var sb: [128]u8 = undefined;
-    const sandbox_desc = if (k.cfg.sandbox == .off) "off" else sandbox.describe(&sb);
+    const sandbox_desc = if (sandbox.enabled(k, s)) sandbox.describe(&sb) else "off";
     try w.print("\n\n<env>\ncwd: {s}\nplatform: {s}\ndate: {d:0>4}-{d:0>2}-{d:0>2}\nsandbox: {s}, network {s}\n", .{
         s.cwd,        osName(),                         ymd.year, md.month.numeric(), md.day_index + 1,
         sandbox_desc, if (s.network()) "on" else "off",

@@ -28,7 +28,7 @@ A hook gets the event as JSON on stdin, plus `OI_HOOK_EVENT`, `OI_SESSION_ID`, `
 - **Exit `2`:** stderr is the message. It denies the tool, blocks the prompt, appends to the tool result, or sends the agent back to work.
 - **Any other exit:** reported and ignored.
 
-Hooks run in the sandbox and time out after `timeout_ms` (default 60 s).
+Hooks run in the sandbox when it's on, and time out after `timeout_ms` (default 60 s).
 
 ## Trust
 

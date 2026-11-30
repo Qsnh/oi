@@ -688,7 +688,7 @@ fn modeChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![]C
     return a.dupe(Choice, &.{
         .{ .label = "ask", .desc = "Reads run; writes, shell and MCP ask first", .current = m == .ask },
         .{ .label = "auto", .desc = "A reviewer model checks shell, MCP and web calls first", .current = m == .auto },
-        .{ .label = "yolo", .desc = "Approve everything the sandbox policy allows", .current = m == .yolo },
+        .{ .label = "yolo", .desc = "Approve every call, unreviewed", .current = m == .yolo },
         .{ .label = "read-only", .desc = "Deny writes, shell and MCP", .current = m == .read_only },
     });
 }

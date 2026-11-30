@@ -16,7 +16,7 @@ function Home() {
           one tiny binary.
         </h1>
         <p class="lede">
-          A terminal coding agent. Every command sandboxed, every edit rewindable.
+          A terminal coding agent. Every risky call reviewed, every edit rewindable.
         </p>
         <Install />
         <p class="meta">

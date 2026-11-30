@@ -28,14 +28,14 @@ W="$T/w1"; mkdir -p "$W"
 mock s1 <<'EOF'
 {"text":"Creating.","tool":"write","input":{"path":"hello.txt","content":"hello\nline two\n"}}
 {"tools":[{"name":"read","input":{"path":"hello.txt"}},{"name":"bash","input":{"command":"echo token=$E2E_SECRET_TOKEN; echo leak sk-ant-api03-abcdefghijklmnop; echo x > $HOME/oi-e2e-escape || echo home-blocked"}},{"name":"edit","input":{"path":"hello.txt","old_string":"line two","new_string":"line 2"}}]}
-{"tool":"write","input":{"path":"/etc/oi-e2e","content":"x"}}
+{"tool":"write","input":{"path":"~/.ssh/oi-e2e","content":"x"}}
 {"tool":"read","input":{"path":"~/.ssh/id_ed25519"}}
 {"text":"Done."}
 EOF
-SCRIPT=s1; out=$(E2E_SECRET_TOKEN=supersecret-e2e-value run "$W" --yolo -p "make hello" 2>&1); rc=$?
+SCRIPT=s1; out=$(E2E_SECRET_TOKEN=supersecret-e2e-value run "$W" --yolo --sandbox on -p "make hello" 2>&1); rc=$?
 check "turn completes (exit 0)" '[ $rc -eq 0 ]' "$out"
 check "write + edit applied" '[ "$(cat "$W/hello.txt")" = "$(printf "hello\nline 2")" ]'
-check "write outside workspace denied" 'grep -q "outside the workspace write roots" <<<"$out"'
+check "credential store write denied, even in yolo" 'grep -q "writing .*/.ssh/oi-e2e is blocked by policy" <<<"$out" && [ ! -e "$HOME/.ssh/oi-e2e" ]'
 check "credential store read denied" 'grep -q "blocked by policy (credential store)" <<<"$out"'
 check "shell child cannot write \$HOME (Landlock)" '[ ! -e "$HOME/oi-e2e-escape" ] && grep -q home-blocked <<<"$out"'
 check "secret env stripped from shell" 'grep -q "token=$" <<<"$out" || grep -q "token=\[" <<<"$out"'
@@ -328,7 +328,7 @@ mock s4 <<'EOF'
 {"tool":"codemode","input":{"code":"return await tools.mcp__echo__echo({msg: 'from codemode'})"}}
 {"text":"done"}
 EOF
-SCRIPT=s4; out=$(E2E_ECHO_TOKEN=tok-e2e-0123456789 run "$W" --yolo -p "mcp" 2>&1)
+SCRIPT=s4; out=$(E2E_ECHO_TOKEN=tok-e2e-0123456789 run "$W" --yolo --sandbox on -p "mcp" 2>&1)
 check "catalog discovered via tool_search" 'grep -q "mcp__echo__whoami" <<<"$out"'
 check "MCP call works" 'grep -q "echo: hi" <<<"$out"'
 check "injected credential redacted" 'grep -q "token is \[REDACTED:E2E_ECHO_TOKEN\]" <<<"$out"'
@@ -892,6 +892,12 @@ SCRIPT=p1; out=$(XDG_CONFIG_HOME="$T/config-ask" run "$W" -p "rules" 2>&1 </dev/
 check "an allow rule runs a command without asking" 'sed -n 2p "$T/p1.rec" | grep -q "allowed-by-rule"' "$out"
 check "every part of a compound command must be allowed" 'sed -n 2p "$T/p1.rec" | grep -q "no interactive client is attached"'
 check "a deny rule blocks reads" 'sed -n 2p "$T/p1.rec" | grep -q "denied by permission rule read(secret.txt)"'
+mock po <<'EOF'
+{"tools":[{"name":"write","input":{"path":"/etc/oi-e2e","content":"x"}},{"name":"bash","input":{"command":"echo hi > /etc/oi-e2e","write_paths":["/etc"]}}]}
+{"text":"done"}
+EOF
+SCRIPT=po; out=$(XDG_CONFIG_HOME="$T/config-ask" run "$W" -p "outside" 2>&1 </dev/null)
+check "ask mode asks before writing outside the workspace" '[ "$(sed -n 2p "$T/po.rec" | grep -o "no interactive client is attached" | wc -l)" -eq 2 ] && [ ! -e /etc/oi-e2e ]' "$out"
 mock p3 <<'EOF'
 {"tools":[{"name":"grep","input":{"pattern":"^s$","output_mode":"files_with_matches"}},{"name":"glob","input":{"pattern":"*.txt"}}]}
 {"text":"done"}

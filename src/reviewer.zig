@@ -21,6 +21,7 @@ const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
 const Turn = @import("Turn.zig");
 const gate = @import("gate.zig");
+const sandbox = @import("sandbox.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const Model = @import("catalog.zig").Model;
 
@@ -330,7 +331,12 @@ fn systemPrompt(k: *Kernel, a: Allocator, s: *Scope) Allocator.Error![]const u8 
     try b.appendSlice(a, policy);
     try b.appendSlice(a, "\n## Environment\n");
     try b.print(a, "- Working directory (the trusted project): {s}\n", .{s.cwd});
-    try b.print(a, "- The agent's shell commands run in an OS sandbox that limits writes to the project; network access is {s}.\n", .{if (s.network()) "on" else "off"});
+    if (sandbox.enabled(k, s)) {
+        try b.print(a, "- The agent's shell commands run in an OS sandbox that limits writes to the project, plus any `write_paths` a bash call lists; network access is {s}.\n", .{if (s.network()) "on" else "off"});
+    } else {
+        try b.print(a, "- The agent's shell commands are not sandboxed: they can write anywhere the user can; network access is {s}.\n", .{if (s.network()) "on" else "off"});
+    }
+    try b.appendSlice(a, "- Writes outside the project (a `write` or `edit` there, or a bash call's `write_paths`) come to you: allow them when the user asked for that location or the task plainly needs it.\n");
     for (k.cfg.auto_mode.environment.items) |x| try b.print(a, "- {s}\n", .{x});
     if (k.cfg.auto_mode.deny.items.len > 0) {
         try b.appendSlice(a, "\n## User BLOCK rules (hard: no user message clears these)\n");

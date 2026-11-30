@@ -4,7 +4,7 @@
 | --- | --- |
 | `read` | read a text file, a directory listing, or an image |
 | `write`, `edit` | create or overwrite a file; replace an exact string. Both can be [rewound](rewind.md) |
-| `bash` | run a command in the sandbox; `run_in_background` for dev servers and watchers |
+| `bash` | run a command (in the sandbox when it's on; `write_paths` names other directories it writes to); `run_in_background` for dev servers and watchers |
 | `bash_output`, `bash_kill` | read a background shell's output; stop it |
 | `grep` | regex search over file contents, respecting `.gitignore` |
 | `glob` | find files by glob, newest first, respecting `.gitignore` |

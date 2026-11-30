@@ -50,13 +50,13 @@ const usage =
     \\flags:
     \\  -s, --session <id>   resume a session          -c, --continue   resume the latest session
     \\  -y, --yes            auto mode: a reviewer model approves or blocks risky calls
-    \\      --yolo           approve every call the sandbox allows, unreviewed
+    \\      --yolo           approve every call, unreviewed
     \\      --read-only      deny writes, shell and MCP
     \\  -m, --model <ref>    provider/model (default anthropic/claude-opus-5-5), e.g.
     \\                       openai/gpt-6.2-sol, google/gemini-pro-latest, opencode/claude-opus-5-5
     \\      --effort <lvl>   low|medium|high|xhigh|max (default high)
     \\      --no-net         deny outbound network to shell / MCP children
-    \\      --sandbox <m>    auto|require|off
+    \\      --sandbox <m>    on|require|off (default off)
     \\      --write-root <d> extra writable root (repeatable)
     \\      --plugin <file>  load a plugin (repeatable); --no-plugins disables all
     \\      --db <path>      event store (default ~/.local/share/oi/oi.db)
@@ -192,7 +192,7 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
             try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "--sandbox")) {
             const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
-            cfg.sandbox = oi.config.SandboxMode.parse(v) orelse return fail("--sandbox must be auto|require|off", .{});
+            cfg.sandbox = oi.config.SandboxMode.parse(v) orelse return fail("--sandbox must be on|require|off", .{});
             try cli.keepFlag(arena, a, v);
         } else if (cli.cmd.len == 0 and !std.mem.startsWith(u8, a, "-") and cli.prompt.len == 0) {
             cli.cmd = a;

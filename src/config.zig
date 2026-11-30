@@ -25,7 +25,8 @@ pub const PermissionMode = enum {
     /// Reads and in-workspace edits run; shell, MCP, web and other risky
     /// calls are judged by a reviewer model (reviewer.zig) first.
     auto,
-    /// Everything inside the sandbox policy is approved, unreviewed.
+    /// Every call is approved, unreviewed (hard limits and deny rules
+    /// still apply).
     yolo,
     /// Writes, shell and MCP are denied.
     read_only,
@@ -59,13 +60,16 @@ pub const PermissionMode = enum {
 };
 
 pub const SandboxMode = enum {
+    /// Shell, hooks and stdio MCP children run unconfined; the permission
+    /// mode alone decides what they may do.
+    off,
     /// Use the OS sandbox when the kernel supports it, warn otherwise.
-    auto,
+    on,
     /// Refuse to run shell/MCP without an OS sandbox.
     require,
-    off,
 
     pub fn parse(s: []const u8) ?SandboxMode {
+        if (std.mem.eql(u8, s, "auto")) return .on;
         return std.meta.stringToEnum(SandboxMode, s);
     }
 };
@@ -94,7 +98,7 @@ pub const Config = struct {
     /// User provider definitions (catalog.applyConfig).
     providers: ?json.Value = null,
     mode: PermissionMode = .auto,
-    sandbox: SandboxMode = .auto,
+    sandbox: SandboxMode = .off,
     /// Outbound TCP from shell/MCP children.
     network: bool = true,
     write_roots: std.ArrayList([]const u8) = .empty,

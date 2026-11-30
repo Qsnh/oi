@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="oi">
 
-A coding agent in one native binary. It works with any model, runs shell commands in an OS sandbox, and can rewind any change, files included.
+A coding agent in one native binary. It works with any model, reviews risky actions before they run, and can rewind any change, files included.
 
 ## Install
 
@@ -30,7 +30,7 @@ oi -m openai/gpt-6.2-sol        # any provider/model
 
 - **Any model.** Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter, Ollama, LM Studio, and every provider on [models.dev](https://models.dev). Switch mid-session.
 - **Subscriptions.** Sign in with a ChatGPT or Grok plan (`oi login codex`, `oi login grok`) instead of an API key.
-- **Sandboxed shell.** Commands run under Landlock (Linux) or Seatbelt (macOS): writes stay in the workspace, and credential stores are unreadable.
+- **Optional sandbox.** With `--sandbox on`, commands run under Landlock (Linux) or Seatbelt (macOS): writes stay in the workspace unless a command names another directory, which is approved like any write there.
 - **Approvals.** File changes show their diff first; permission rules allow, ask or deny ahead of time.
 - **Rewind.** Move back to any point in a session and the files follow. The next prompt starts a new branch.
 - **Sub-agents.** Delegate tasks to agents that run in parallel, in the background, or in their own git worktree.

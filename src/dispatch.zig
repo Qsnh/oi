@@ -401,7 +401,7 @@ fn startCore(k: *Kernel, p: *Pending, pc: Cont) void {
     // background shells and their readers live on the main thread
     if (eql(u8, name, "bash") and json.boolean(input, "run_in_background")) {
         const cmd = json.str(input, "command");
-        const argv = sandbox.wrap(k, pa, s, platform.shellArgv(pa, k.io, k.env, cmd) catch return k.complete(pc, .failure("out of memory"))) catch return k.complete(pc, .failure("out of memory"));
+        const argv = shellArgv(k, pa, s, input, cmd) catch return k.complete(pc, .failure("out of memory"));
         const out = shells.start(k, pa, owner, cmd, argv, s.cwd);
         // bash_output and bash_kill become callable on the next step
         if (!out.is_error and s.sid.len > 0) _ = k.store.append(pa, s.sid, "tools_activated", "{\"names\":[\"bash_kill\",\"bash_output\"]}", .{}) catch {};
@@ -430,13 +430,20 @@ fn startCore(k: *Kernel, p: *Pending, pc: Cont) void {
     k.spawn(pc, runCore, job);
 }
 
+/// The sandbox-wrapped argv for a bash call, its approved `write_paths`
+/// added to the write roots.
+fn shellArgv(k: *Kernel, a: Allocator, s: *Scope, input: json.Value, cmd: []const u8) Allocator.Error![]const []const u8 {
+    const extra = try gate.extraWriteRoots(k, a, s, input);
+    return sandbox.wrap(k, a, s, try platform.shellArgv(a, k.io, k.env, cmd), extra);
+}
+
 fn bashParams(k: *Kernel, a: Allocator, s: *Scope, input: json.Value) !tools.BashParams {
     const cmd = try a.dupe(u8, json.str(input, "command"));
     const timeout = std.math.clamp(json.intOr(input, "timeout_ms", k.cfg.bash_timeout_ms), 1000, 30 * 60 * 1000);
     return .{
         .io = k.io,
         .cwd = s.cwd,
-        .argv = try sandbox.wrap(k, a, s, try platform.shellArgv(a, k.io, k.env, cmd)),
+        .argv = try shellArgv(k, a, s, input, cmd),
         .env = &k.child_env,
         .timeout_ms = @intCast(timeout),
         .cancel = &s.cancel,

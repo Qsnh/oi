@@ -56,7 +56,7 @@ The body is added to the sub-agent's instructions. Plugins can add profiles with
 Two profiles are built in:
 
 - **`general`:** the parent's tools, permissions and model.
-- **`explore`:** read-only search with `read`, `grep`, `glob`, web tools and a shell that can't write outside `$TMPDIR`. On Windows, or with `sandbox` off, it has no shell.
+- **`explore`:** read-only search with `read`, `grep`, `glob`, web tools and a shell that can't write outside `$TMPDIR`. It uses the OS sandbox even when `sandbox` is off; on Windows, or without Landlock, it has no shell.
 
 ## Background and worktrees
 
