@@ -8,6 +8,7 @@ const Io = std.Io;
 const json = @import("json.zig");
 const agent = @import("agent.zig");
 const config = @import("config.zig");
+const rules = @import("rules.zig");
 const dispatch = @import("dispatch.zig");
 const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
@@ -50,7 +51,7 @@ const TestKernel = struct {
         };
     }
 
-    const Opts = struct { mode: config.PermissionMode = .auto, max_parallel: u32 = 6 };
+    const Opts = struct { mode: config.PermissionMode = .yolo, max_parallel: u32 = 6 };
 
     fn deinit(t: *TestKernel) void {
         t.k.close();
@@ -156,6 +157,39 @@ test "scope policy only narrows" {
     defer ro.release();
     const v = try @import("gate.zig").check(k, t.a(), ro, .write, "write", try json.parse(t.a(), "{\"path\":\"x.txt\"}"));
     try testing.expectEqual(@import("gate.zig").Decision.deny, v.decision);
+}
+
+test "auto mode sends risky calls to the reviewer" {
+    var t: TestKernel = undefined;
+    try t.init("", .{ .mode = .auto });
+    defer t.deinit();
+    const k = t.k;
+    const gate = @import("gate.zig");
+    const root = try Scope.create(k, .{ .sid = "s_root" });
+    defer root.release();
+    const decide = struct {
+        fn f(tk: *TestKernel, s: *const Scope, class: gate.ToolClass, name: []const u8, input: []const u8) !gate.Decision {
+            return (try gate.check(tk.k, tk.a(), s, class, name, try json.parse(tk.a(), input))).decision;
+        }
+    }.f;
+    try testing.expectEqual(gate.Decision.allow, try decide(&t, root, .read, "read", "{\"path\":\"x.txt\"}"));
+    try testing.expectEqual(gate.Decision.allow, try decide(&t, root, .write, "write", "{\"path\":\"x.txt\"}"));
+    try testing.expectEqual(gate.Decision.review, try decide(&t, root, .write, "write", "{\"path\":\".oi/config.json\"}"));
+    try testing.expectEqual(gate.Decision.review, try decide(&t, root, .shell, "bash", "{\"command\":\"ls\"}"));
+    try testing.expectEqual(gate.Decision.review, try decide(&t, root, .net, "web_fetch", "{\"url\":\"https://example.com\"}"));
+    // a broad allow rule doesn't skip the review; a narrow one does; deny still wins
+    try k.cfg.permissions.add(t.a(), try rules.parse(.allow, "bash(*)"));
+    try testing.expectEqual(gate.Decision.review, try decide(&t, root, .shell, "bash", "{\"command\":\"ls\"}"));
+    try k.cfg.permissions.add(t.a(), try rules.parse(.allow, "bash(zig build *)"));
+    try testing.expectEqual(gate.Decision.allow, try decide(&t, root, .shell, "bash", "{\"command\":\"zig build test\"}"));
+    try k.cfg.permissions.add(t.a(), try rules.parse(.deny, "bash(rm *)"));
+    try testing.expectEqual(gate.Decision.deny, try decide(&t, root, .shell, "bash", "{\"command\":\"rm x\"}"));
+    // yolo runs it all; in ask mode the broad rule allows as written
+    k.cfg.mode = .yolo;
+    try testing.expectEqual(gate.Decision.allow, try decide(&t, root, .shell, "bash", "{\"command\":\"ls\"}"));
+    k.cfg.mode = .ask;
+    try testing.expectEqual(gate.Decision.allow, try decide(&t, root, .shell, "bash", "{\"command\":\"ls\"}"));
+    try testing.expectEqual(gate.Decision.ask, try decide(&t, root, .net, "web_fetch", "{\"url\":\"https://example.com\"}"));
 }
 
 test "parallel sub-agents: results in request order, usage rolled up" {

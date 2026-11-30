@@ -137,7 +137,7 @@ fn applyKey(a: Allocator, p: *Profile, key: []const u8, val: []const u8, diag: *
     } else if (eql(u8, key, "mode") or eql(u8, key, "permission_mode")) {
         if (eql(u8, val, "inherit")) return;
         p.mode = config.PermissionMode.parse(val) orelse {
-            diag.* = try std.fmt.allocPrint(a, "mode must be inherit, ask, auto or read-only (got \"{s}\")", .{val});
+            diag.* = try std.fmt.allocPrint(a, "mode must be inherit, ask, auto, yolo or read-only (got \"{s}\")", .{val});
             return error.Invalid;
         };
     } else if (eql(u8, key, "model")) {
@@ -720,7 +720,7 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
 
     // the child's policy: the profile narrows the parent's
     var policy: Scope.Policy = .{
-        .ceiling = prof.mode orelse .auto,
+        .ceiling = prof.mode orelse .yolo,
         .tools = prof.tools,
         .network = prof.network,
         .can_spawn = prof.spawn,
@@ -850,7 +850,7 @@ fn followUp(k: *Kernel, a: Allocator, parent: *Scope, to: []const u8, input: jso
     if (!std.mem.eql(u8, info.parent_session, parent.sid)) return k.complete(cont, .failure("that agent was not started by this session"));
     const prof = k.agents.find(info.agent) orelse return k.complete(cont, .failure("the agent's profile is no longer defined"));
     const model = if (prof.model.len > 0) (k.catalog.resolve(prof.model) orelse parent.model) else parent.model;
-    var policy: Scope.Policy = .{ .ceiling = prof.mode orelse .auto, .tools = prof.tools, .network = prof.network, .can_spawn = prof.spawn };
+    var policy: Scope.Policy = .{ .ceiling = prof.mode orelse .yolo, .tools = prof.tools, .network = prof.network, .can_spawn = prof.spawn };
     if (prof.mode == .read_only) policy.write_roots = &.{};
     const scope = Scope.create(k, .{
         .sid = info.id,

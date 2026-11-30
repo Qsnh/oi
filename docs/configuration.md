@@ -21,7 +21,8 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 |---|---|---|
 | `model` | `provider/model`; see [Providers](providers.md) | `anthropic/claude-opus-5-5` |
 | `effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `high` |
-| `permission_mode` | `auto` (approve everything), `ask` or `read-only` | `auto` |
+| `permission_mode` | `auto`, `ask`, `yolo` or `read-only`; see [Permission modes](permissions.md#permission-modes) | `auto` |
+| `auto_mode` | the auto-mode reviewer: `model`, and `environment`, `allow` and `deny` lists; see [Auto mode](permissions.md#auto-mode). Read only from your own config | |
 | `providers` | custom providers and keys; see [Providers](providers.md) | |
 | `prompt_cache` | `5m`, `1h` or `off` | `5m` |
 | `sandbox` | `auto`, `require` or `off` | `auto` |
@@ -37,7 +38,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `subagent_max_parallel` | sub-agents running at once | `6` |
 | `subagent_max_depth` | how deep sub-agents nest | `1` |
 | `budget_usd` | stop a turn once its estimated cost passes this | none |
-| `permissions` | allow, ask and deny rules; see [Permission rules](permissions.md) | |
+| `permissions` | allow, ask and deny rules; see [Permission rules](permissions.md#permission-rules) | |
 | `hooks` | shell commands run during the loop; see [Hooks](hooks.md) | |
 | `web_search` | `{"provider": "brave" \| "tavily" \| "exa" \| "searxng" \| "duckduckgo", "url", "api_key"}` | auto |
 

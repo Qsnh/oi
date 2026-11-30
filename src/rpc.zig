@@ -399,7 +399,7 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
             if (std.mem.eql(u8, id, "model")) {
                 s.model = k.catalog.resolve(value) orelse return q.fail(Code.invalid_params, try std.fmt.allocPrint(a, "unknown model \"{s}\"", .{value}));
             } else if (std.mem.eql(u8, id, "mode")) {
-                k.cfg.mode = config.PermissionMode.parse(value) orelse return q.fail(Code.invalid_params, "mode must be ask, auto or read-only");
+                k.cfg.mode = config.PermissionMode.parse(value) orelse return q.fail(Code.invalid_params, "mode must be ask, auto, yolo or read-only");
                 k.cfg.mode_by_user = true;
             } else if (std.mem.eql(u8, id, "effort")) {
                 for (config.effort_levels) |l| {
@@ -768,7 +768,7 @@ fn configOptions(r: *Rpc, a: Allocator, s: *Sess) Allocator.Error![]const u8 {
         try b.print(a, ",{{\"value\":{f},\"name\":{f}}}", .{ json.fmtString(try m.ref(a)), json.fmtString(if (m.name.len > 0) m.name else m.id) });
         n += 1;
     };
-    try b.print(a, "]}},{{\"configId\":\"mode\",\"name\":\"Permissions\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"{s}\",\"options\":[{{\"value\":\"ask\",\"name\":\"Ask\",\"description\":\"Reads run; writes, shell and MCP ask\"}},{{\"value\":\"auto\",\"name\":\"Auto\",\"description\":\"Everything inside the sandbox policy runs\"}},{{\"value\":\"read-only\",\"name\":\"Read-only\",\"description\":\"Writes, shell and MCP are denied\"}}]}}", .{k.cfg.mode.name()});
+    try b.print(a, "]}},{{\"configId\":\"mode\",\"name\":\"Permissions\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"{s}\",\"options\":[{{\"value\":\"ask\",\"name\":\"Ask\",\"description\":\"Reads run; writes, shell and MCP ask\"}},{{\"value\":\"auto\",\"name\":\"Auto\",\"description\":\"A reviewer model checks shell, MCP and web calls first\"}},{{\"value\":\"yolo\",\"name\":\"Yolo\",\"description\":\"Everything inside the sandbox policy runs\"}},{{\"value\":\"read-only\",\"name\":\"Read-only\",\"description\":\"Writes, shell and MCP are denied\"}}]}}", .{k.cfg.mode.name()});
     try b.print(a, ",{{\"configId\":\"effort\",\"name\":\"Effort\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":{f},\"options\":[", .{json.fmtString(s.effort)});
     for (config.effort_levels, 0..) |l, i| try b.print(a, "{s}{{\"value\":\"{s}\",\"name\":\"{s}\"}}", .{ if (i > 0) "," else "", l, l });
     try b.appendSlice(a, "]}]");

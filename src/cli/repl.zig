@@ -56,7 +56,7 @@ pub const list = [_]Command{
     .{ .name = "logout", .args = "[provider]", .desc = "Remove a provider's key from the OS keychain", .noun = "Stored keys", .choices = logoutChoices },
     .{ .name = "model", .args = "[provider/model]", .desc = "Choose a model, or pass provider/model", .noun = "Models", .choices = modelChoices },
     .{ .name = "effort", .args = "[level]", .desc = "Set the reasoning effort for the current model", .noun = "Effort levels", .choices = effortChoices },
-    .{ .name = "mode", .args = "[ask|auto|read-only]", .desc = "Set the permission mode", .noun = "Permission modes", .choices = modeChoices },
+    .{ .name = "mode", .args = "[ask|auto|yolo|read-only]", .desc = "Set the permission mode", .noun = "Permission modes", .choices = modeChoices },
     .{ .name = "status", .aliases = &.{"session"}, .desc = "Show the session, model, permissions and sandbox" },
     .{ .name = "tree", .desc = "Show this session's event tree" },
     .{ .name = "rewind", .args = "<event>", .desc = "Move the head back; the next message branches from there", .noun = "Events", .choices = eventChoices },
@@ -386,7 +386,7 @@ pub const Session = struct {
                 return false;
             }
             const m = PermissionMode.parse(arg) orelse {
-                try w.writeAll("usage: /mode ask|auto|read-only\n");
+                try w.writeAll("usage: /mode ask|auto|yolo|read-only\n");
                 return false;
             };
             k.cfg.mode = m;
@@ -596,7 +596,8 @@ fn modeChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![]C
     const m = s.k.cfg.mode;
     return a.dupe(Choice, &.{
         .{ .label = "ask", .desc = "Reads run; writes, shell and MCP ask first", .current = m == .ask },
-        .{ .label = "auto", .desc = "Approve everything the sandbox policy allows", .current = m == .auto },
+        .{ .label = "auto", .desc = "A reviewer model checks shell, MCP and web calls first", .current = m == .auto },
+        .{ .label = "yolo", .desc = "Approve everything the sandbox policy allows", .current = m == .yolo },
         .{ .label = "read-only", .desc = "Deny writes, shell and MCP", .current = m == .read_only },
     });
 }

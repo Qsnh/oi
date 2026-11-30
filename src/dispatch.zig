@@ -24,6 +24,7 @@ const platform = @import("platform.zig");
 const replay = @import("replay.zig");
 const secrets = @import("secrets.zig");
 const subagent = @import("subagent.zig");
+const reviewer = @import("reviewer.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
@@ -216,6 +217,10 @@ const Pending = struct {
     arena: std.heap.ArenaAllocator,
     /// Rules an "always" answer saves.
     suggested: []const []const u8 = &.{},
+    /// The approval prompt's one-line summary.
+    summary: []const u8 = "",
+    /// The user is being asked because auto-mode review blocked or failed.
+    after_review: bool = false,
     /// Post-processing state (after_tool hooks run in between).
     out: Post = .{},
 };
@@ -265,16 +270,55 @@ fn startGated(k: *Kernel, dc: Ctx, name: []const u8, input: json.Value, cont: Co
 
     var v = gate.check(k, sa, s, tool.class, name, input) catch gate.Verdict{ .decision = .deny, .reason = "out of memory" };
     if (deny_reason.len > 0) v = .{ .decision = .deny, .reason = deny_reason };
-    if (v.decision == .ask) {
+    if (v.decision == .ask or v.decision == .review) {
         const pa = p.arena.allocator();
-        const summary = pa.dupe(u8, v.summary) catch "";
-        const command = if (tool.class == .shell) (pa.dupe(u8, json.str(input, "command")) catch "") else "";
+        p.summary = pa.dupe(u8, v.summary) catch "";
         p.suggested = dupeList(pa, v.suggest) catch &.{};
-        const preview_diff = if (tool.class == .write) approvalDiff(k, pa, s, name, input) else "";
-        hooks.notify(k, s, "approval", summary);
-        return k.requestApproval(s, name, summary, dc.call_id, command, .{ .diff = preview_diff, .rules = p.suggested }, .init(p, approved));
+        if (v.decision == .review) return reviewer.start(k, s, name, input, dc.call_id, p, reviewed);
+        return askUser(k, p);
     }
     proceed(k, p, v.decision == .allow, v.reason);
+}
+
+fn askUser(k: *Kernel, p: *Pending) void {
+    const pa = p.arena.allocator();
+    const s = p.dc.scope;
+    const name = p.tool.name;
+    const command = if (p.tool.class == .shell) (pa.dupe(u8, json.str(p.input, "command")) catch "") else "";
+    const preview_diff = if (p.tool.class == .write) approvalDiff(k, pa, s, name, p.input) else "";
+    hooks.notify(k, s, "approval", p.summary);
+    k.requestApproval(s, name, p.summary, p.dc.call_id, command, .{ .diff = preview_diff, .rules = p.suggested }, .init(p, approved));
+}
+
+/// The auto-mode reviewer's verdict on a call. A block goes back to the
+/// agent with its reason; after too many blocks, or when the reviewer gives
+/// no verdict, the user decides instead.
+fn reviewed(p: *Pending, k: *Kernel, v: reviewer.Verdict) void {
+    const s = p.dc.scope;
+    const root = s.root();
+    switch (v) {
+        .allow => {
+            root.review_blocks_row = 0;
+            proceed(k, p, true, "");
+        },
+        .block => |reason| {
+            root.review_blocks_row += 1;
+            root.review_blocks_total += 1;
+            k.noticeFor(s, "auto mode blocked {s}: {s}", .{ util.firstLine(p.summary, 120), util.firstLine(reason, 200) });
+            if (root.review_blocks_row >= reviewer.max_blocks_in_row or root.review_blocks_total >= reviewer.max_blocks_total) {
+                k.noticeFor(s, "auto mode blocked {d} calls in a row ({d} this session): asking you instead", .{ root.review_blocks_row, root.review_blocks_total });
+                p.after_review = true;
+                return askUser(k, p);
+            }
+            const msg = std.fmt.allocPrint(p.arena.allocator(), "{s}{s}. Do not try to get around this block; find a safer way, or ask the user to run or approve it.", .{ reviewer.blocked_prefix, reason }) catch reviewer.blocked_prefix;
+            proceed(k, p, false, msg);
+        },
+        .unavailable => |why| {
+            k.noticeFor(s, "auto-mode review unavailable ({s}): asking you instead", .{util.firstLine(why, 200)});
+            p.after_review = true;
+            askUser(k, p);
+        },
+    }
 }
 
 fn dupeList(a: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
@@ -307,12 +351,18 @@ fn approvalDiff(k: *Kernel, a: Allocator, s: *Scope, name: []const u8, input: js
 /// The client answered an approval request.
 fn approved(p: *Pending, k: *Kernel, r: Result) void {
     const ans = r.text;
+    const yes = std.mem.eql(u8, ans, "yes") or std.mem.eql(u8, ans, "always");
+    // approving a call auto mode held back resumes auto mode
+    if (yes and p.after_review) p.dc.scope.root().review_blocks_row = 0;
     if (std.mem.eql(u8, ans, "always")) {
         k.allowAlways(p.arena.allocator(), p.dc.scope.cwd, p.suggested);
         return proceed(k, p, true, "");
     }
-    if (std.mem.eql(u8, ans, "yes")) return proceed(k, p, true, "");
-    if (std.mem.eql(u8, ans, "none")) return proceed(k, p, false, "this call needs approval but no interactive client is attached (use --yes or permission_mode=auto)");
+    if (yes) return proceed(k, p, true, "");
+    if (std.mem.eql(u8, ans, "none")) return proceed(k, p, false, if (p.after_review)
+        "auto mode held this call back and no interactive client is attached to approve it"
+    else
+        "this call needs approval but no interactive client is attached (use --yes for auto mode, or --yolo to approve every call)");
     proceed(k, p, false, if (p.dc.scope.cancel.requested()) "cancelled" else "the user denied this call");
 }
 

@@ -32,4 +32,4 @@ Hooks run in the sandbox and time out after `timeout_ms` (default 60 s).
 
 ## Trust
 
-Hooks in your own config run as written. Hooks from a repository's `.oi/config.json` ask for approval first, unless one of your own `hook(<command>)` rules allows them or you chose `auto` mode yourself (in your own config, with `-y`, or in the UI); the default `auto` mode doesn't count. The repository's own rules and `permission_mode` can't approve them.
+Hooks in your own config run as written. Hooks from a repository's `.oi/config.json` ask for approval first, unless one of your own `hook(<command>)` rules allows them or you chose `yolo` mode yourself (in your own config, with `--yolo`, or in the UI). The repository's own rules and `permission_mode` can't approve them.

@@ -22,14 +22,18 @@ const web = @import("web.zig");
 pub const PermissionMode = enum {
     /// Reads auto-approved; writes, shell and MCP ask.
     ask,
-    /// Everything inside the sandbox policy is approved.
+    /// Reads and in-workspace edits run; shell, MCP, web and other risky
+    /// calls are judged by a reviewer model (reviewer.zig) first.
     auto,
+    /// Everything inside the sandbox policy is approved, unreviewed.
+    yolo,
     /// Writes, shell and MCP are denied.
     read_only,
 
     pub fn parse(s: []const u8) ?PermissionMode {
         if (std.mem.eql(u8, s, "ask")) return .ask;
         if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "yolo")) return .yolo;
         inline for (.{ "read-only", "readonly", "read_only" }) |n| if (std.mem.eql(u8, s, n)) return .read_only;
         return null;
     }
@@ -38,6 +42,7 @@ pub const PermissionMode = enum {
         return switch (m) {
             .ask => "ask",
             .auto => "auto",
+            .yolo => "yolo",
             .read_only => "read-only",
         };
     }
@@ -46,7 +51,8 @@ pub const PermissionMode = enum {
     pub fn next(m: PermissionMode) PermissionMode {
         return switch (m) {
             .ask => .auto,
-            .auto => .read_only,
+            .auto => .yolo,
+            .yolo => .read_only,
             .read_only => .ask,
         };
     }
@@ -115,14 +121,29 @@ pub const Config = struct {
     budget_usd: f64 = 0,
     /// The user chose the permission mode (in their own config files, with
     /// a flag, or at runtime) rather than taking the default or a project's
-    /// shared .oi/config.json. Only auto mode the user chose approves
+    /// shared .oi/config.json. Only yolo mode the user chose approves
     /// project hooks.
     mode_by_user: bool = false,
+    /// The auto-mode reviewer (reviewer.zig); only from the user's own files.
+    auto_mode: AutoMode = .{},
     /// Allow / ask / deny rules (rules.zig), all files combined.
     permissions: rules.Set = .{},
     /// Shell hooks (hooks.zig), all files combined, in file order.
     hooks: std.ArrayList(HookSpec) = .empty,
     web_search: web.SearchConfig = .{},
+};
+
+/// Auto-mode reviewer settings. Each list holds plain-text policy lines
+/// added to the built-in ones.
+pub const AutoMode = struct {
+    /// "provider/model" for the reviewer ("" = the agent's own model).
+    model: []const u8 = "",
+    /// Facts about where the agent runs: trusted repos, domains, buckets.
+    environment: std.ArrayList([]const u8) = .empty,
+    /// Actions the reviewer should allow.
+    allow: std.ArrayList([]const u8) = .empty,
+    /// Actions the reviewer should always block.
+    deny: std.ArrayList([]const u8) = .empty,
 };
 
 pub const HookEvent = enum {
@@ -302,8 +323,20 @@ fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, bas
     if (json.str(v, "permission_mode").len > 0) {
         const s = json.str(v, "permission_mode");
         cfg.mode = PermissionMode.parse(s) orelse return diag.set("unknown permission_mode \"{s}\"", .{s});
+        // a repository can't turn off review for itself
+        if (!trusted and cfg.mode == .yolo) cfg.mode = .auto;
         cfg.mode_by_user = trusted;
     }
+    if (json.get(v, "auto_mode")) |am| if (trusted) {
+        if (am != .object) return diag.set("auto_mode must be an object", .{});
+        if (json.str(am, "model").len > 0) cfg.auto_mode.model = json.str(am, "model");
+        inline for (.{ "environment", "allow", "deny" }) |key| {
+            for (json.arr(am, key)) |r| {
+                const line = json.asStr(r) orelse return diag.set("auto_mode." ++ key ++ " must be a list of strings", .{});
+                try @field(cfg.auto_mode, key).append(arena, line);
+            }
+        }
+    };
     if (json.str(v, "sandbox").len > 0) {
         const s = json.str(v, "sandbox");
         cfg.sandbox = SandboxMode.parse(s) orelse return diag.set("unknown sandbox mode \"{s}\"", .{s});

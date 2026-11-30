@@ -44,7 +44,7 @@ You review; you never edit. Quote the lines you rely on.
 |---|---|---|
 | `description` | required | when to use this agent |
 | `tools` | the parent's tools | allowed tools; `*` globs work |
-| `mode` | `inherit` | a ceiling: `read-only`, `ask` or `auto` |
+| `mode` | `inherit` | a ceiling: `read-only`, `ask`, `auto` or `yolo` |
 | `model`, `effort` | `inherit` | the model to run on |
 | `max_steps` | `50` | step budget |
 | `spawn` | `false` | may it start its own sub-agents |

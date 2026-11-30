@@ -52,11 +52,15 @@ fork: bool = false,
 instructions: []const u8 = "",
 /// The Turn running in this scope, if any (set and cleared by Turn).
 turn: ?*anyopaque = null,
+/// Auto-mode review blocks, counted on the root scope (main thread only):
+/// in a row (reset by an allowed call) and in all.
+review_blocks_row: u32 = 0,
+review_blocks_total: u32 = 0,
 
 pub const Policy = struct {
     /// Upper bound on the permission mode; the effective mode is the
     /// strictest of this, every ancestor's ceiling and the live config.
-    ceiling: config.PermissionMode = .auto,
+    ceiling: config.PermissionMode = .yolo,
     /// Tool-name allowlist ("mcp__github__*" globs); null = no restriction
     /// beyond the ancestors'.
     tools: ?[]const []const u8 = null,
@@ -188,7 +192,7 @@ pub fn root(s: *Scope) *Scope {
 }
 
 /// The effective permission mode: the strictest of the live config and
-/// every ceiling up the chain (read-only < ask < auto).
+/// every ceiling up the chain (read-only < ask < auto < yolo).
 pub fn mode(s: *const Scope) config.PermissionMode {
     var m = s.k.cfg.mode;
     var x: ?*const Scope = s;
@@ -205,6 +209,7 @@ fn rank(m: config.PermissionMode) u8 {
         .read_only => 0,
         .ask => 1,
         .auto => 2,
+        .yolo => 3,
     };
 }
 

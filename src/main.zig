@@ -44,7 +44,8 @@ const usage =
     \\
     \\flags:
     \\  -s, --session <id>   resume a session          -c, --continue   resume the latest session
-    \\  -y, --yes            auto-approve (permission_mode=auto)
+    \\  -y, --yes            auto mode: a reviewer model approves or blocks risky calls
+    \\      --yolo           approve every call the sandbox allows, unreviewed
     \\      --read-only      deny writes, shell and MCP
     \\  -m, --model <ref>    provider/model (default anthropic/claude-opus-5-5), e.g.
     \\                       openai/gpt-6.2-sol, google/gemini-pro-latest, opencode/claude-opus-5-5
@@ -134,6 +135,9 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
             cli.cont = true;
         } else if (eql(u8, a, "-y") or eql(u8, a, "--yes")) {
             cfg.mode = .auto;
+            cfg.mode_by_user = true;
+        } else if (eql(u8, a, "--yolo")) {
+            cfg.mode = .yolo;
             cfg.mode_by_user = true;
         } else if (eql(u8, a, "--read-only")) {
             cfg.mode = .read_only;
