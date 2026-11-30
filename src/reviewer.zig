@@ -21,6 +21,8 @@ const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
 const Turn = @import("Turn.zig");
 const gate = @import("gate.zig");
+const Catalog = @import("catalog.zig").Catalog;
+const Model = @import("catalog.zig").Model;
 
 /// The mock-script profile reviewer requests answer to (tests).
 pub const mock_agent = "reviewer";
@@ -42,7 +44,7 @@ const Job = struct {
     arena: std.heap.ArenaAllocator,
     system: []const u8,
     transcript: []const u8,
-    model: @import("catalog.zig").Model,
+    model: Model,
     res: llm.Result = .{},
     stage: u8 = 1,
     done: *const fn (ctx: *anyopaque, k: *Kernel, v: Verdict) void,
@@ -60,7 +62,7 @@ pub fn start(k: *Kernel, s: *Scope, name: []const u8, input: json.Value, call_id
         }
     }.call;
     const j = k.gpa.create(Job) catch return thunk(ctx, k, .{ .unavailable = "out of memory" });
-    j.* = .{ .k = k, .scope = s, .arena = .init(k.gpa), .system = "", .transcript = "", .model = s.model, .done = thunk, .ctx = ctx };
+    j.* = .{ .k = k, .scope = s, .arena = .init(k.gpa), .system = "", .transcript = "", .model = defaultModel(&k.catalog, s.model), .done = thunk, .ctx = ctx };
     s.retain();
     const a = j.arena.allocator();
     if (k.cfg.auto_mode.model.len > 0) {
@@ -132,6 +134,41 @@ fn addUsage(s: *Scope, r: llm.Result) void {
     const p = s.turn orelse return;
     const t: *Turn = @ptrCast(@alignCast(p));
     t.total.addUsage(.{ .tokens_in = r.tokens_in, .tokens_out = r.tokens_out, .cache_read = r.cache_read, .cost_usd = r.cost_usd });
+}
+
+/// The reviewer model per provider, as Claude Code does it: one capable
+/// mid-tier model, whatever model the session runs (cheaper than a
+/// flagship, sturdier than a small one). Only on the session's own
+/// provider, so the same credential serves it.
+const preferred = [_]struct { provider: []const u8, id: []const u8 }{
+    .{ .provider = "anthropic", .id = "claude-sonnet-5-5" },
+    .{ .provider = "opencode", .id = "claude-sonnet-5-5" },
+    .{ .provider = "openrouter", .id = "anthropic/claude-sonnet-5-5" },
+};
+
+/// The reviewer for a session on `session`: its provider's preferred
+/// model when the catalog has it, else the session's own model.
+pub fn defaultModel(cat: *const Catalog, session: Model) Model {
+    for (preferred) |p| {
+        if (!std.mem.eql(u8, p.provider, session.provider)) continue;
+        const prov = cat.get(p.provider) orelse continue;
+        const m = prov.models.get(p.id) orelse continue;
+        if (m.api != .unsupported) return m;
+    }
+    return session;
+}
+
+test defaultModel {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cat: Catalog = .{};
+    cat.init(arena.allocator());
+    const t = std.testing;
+    try t.expectEqualStrings("claude-sonnet-5-5", defaultModel(&cat, cat.resolve("anthropic/claude-opus-5-5").?).id);
+    try t.expectEqualStrings("claude-sonnet-5-5", defaultModel(&cat, cat.resolve("anthropic/claude-haiku-5-5").?).id);
+    // no preferred reviewer for the provider: the session's own model
+    try t.expectEqualStrings("deepseek-flash", defaultModel(&cat, cat.resolve("deepseek/deepseek-flash").?).id);
+    try t.expectEqualStrings("gpt-6.2-sol", defaultModel(&cat, cat.resolve("openai/gpt-6.2-sol").?).id);
 }
 
 /// Reads `<block>yes|no</block>` (and `<reason>`) from the reviewer's
