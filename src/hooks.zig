@@ -187,7 +187,7 @@ const Run = struct {
             k.noticeFor(r.scope, "project hook not run in read-only mode: {s}", .{util.firstLine(h.command, 120)});
             return r.next();
         }
-        if (r.scope.mode() == .auto and !k.cfg.mode_from_project) return r.spawnHook(h);
+        if (r.scope.mode() == .auto and k.cfg.mode_by_user) return r.spawnHook(h);
         const summary = std.fmt.allocPrint(a, "{s} hook (from .oi/config.json): {s}", .{ @tagName(h.event), util.firstLine(h.command, 160) }) catch "project hook";
         const st = k.gpa.create(Approval) catch return r.next();
         st.* = .{ .r = r, .h = h };

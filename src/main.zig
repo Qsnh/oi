@@ -134,10 +134,10 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
             cli.cont = true;
         } else if (eql(u8, a, "-y") or eql(u8, a, "--yes")) {
             cfg.mode = .auto;
-            cfg.mode_from_project = false;
+            cfg.mode_by_user = true;
         } else if (eql(u8, a, "--read-only")) {
             cfg.mode = .read_only;
-            cfg.mode_from_project = false;
+            cfg.mode_by_user = true;
         } else if (eql(u8, a, "-m") or eql(u8, a, "--model")) {
             cfg.model = value(args, &i) orelse return fail("{s} needs a value", .{a});
             cli.model_flag = true;

@@ -390,7 +390,7 @@ pub const Session = struct {
                 return false;
             };
             k.cfg.mode = m;
-            k.cfg.mode_from_project = false;
+            k.cfg.mode_by_user = true;
             try w.print("permission mode → {s}\n", .{m.name()});
         } else if (eql(u8, name, "agents")) {
             if (std.mem.startsWith(u8, arg, "stop")) {

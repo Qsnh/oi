@@ -398,7 +398,7 @@ pub const Editor = struct {
             },
             .shift_tab => {
                 k.cfg.mode = k.cfg.mode.next();
-                k.cfg.mode_from_project = false;
+                k.cfg.mode_by_user = true;
             },
             .up => {
                 if (menu.visible) {

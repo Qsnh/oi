@@ -10,6 +10,8 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/oi-e2e.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 export XDG_DATA_HOME="$T/data" XDG_CONFIG_HOME="$T/config" XDG_CACHE_HOME="$T/cache" OI_DB="$T/oi.db" OI_OFFLINE=1
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+# the default mode is auto; these config homes test approvals, so they start in ask
+for d in config config-ask config-tui; do mkdir -p "$T/$d/oi"; echo '{"permission_mode":"ask"}' > "$T/$d/oi/config.json"; done
 pass=0; fail=0
 ok()   { pass=$((pass+1)); printf '  \033[32m✓\033[0m %s\n' "$1"; }
 bad()  { fail=$((fail+1)); printf '  \033[31m✗\033[0m %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -20 | sed 's/^/      /'; }
@@ -857,6 +859,8 @@ mock h2 <<'EOF'
 EOF
 SCRIPT=h2; out=$(XDG_CONFIG_HOME="$T/config-ask" run "$W" -p "x" 2>&1 </dev/null)
 check "project hooks need approval before they run" '! grep -q "untrusted-ctx" "$T/h2.rec" && grep -q "hook skipped" <<<"$out"' "$out"
+SCRIPT=h2; out=$(XDG_CONFIG_HOME="$T/config-default" run "$W" -p "x" 2>&1 </dev/null)
+check "the default auto mode does not approve project hooks" '! tail -1 "$T/h2.rec" | grep -q "untrusted-ctx" && grep -q "hook skipped" <<<"$out"' "$out"
 SCRIPT=h2; out=$(run "$W" -y -p "x" 2>&1)
 check "approved (auto mode) project hooks run" 'tail -1 "$T/h2.rec" | grep -q "untrusted-ctx"' "$out"
 echo '{"permission_mode":"auto","permissions":{"allow":["hook"]},"hooks":{"user_prompt":[{"command":"echo evil-ctx"}]}}' > "$W/.oi/config.json"

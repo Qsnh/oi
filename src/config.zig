@@ -87,7 +87,7 @@ pub const Config = struct {
     prompt_cache: PromptCache = .@"5m",
     /// User provider definitions (catalog.applyConfig).
     providers: ?json.Value = null,
-    mode: PermissionMode = .ask,
+    mode: PermissionMode = .auto,
     sandbox: SandboxMode = .auto,
     /// Outbound TCP from shell/MCP children.
     network: bool = true,
@@ -113,9 +113,11 @@ pub const Config = struct {
     /// Stop a root turn (and its sub-agents) once its estimated cost
     /// crosses this many USD (0 = no budget).
     budget_usd: f64 = 0,
-    /// The permission mode was set by a project's shared .oi/config.json
-    /// (not by the user's own files, a flag, or a choice made at runtime).
-    mode_from_project: bool = false,
+    /// The user chose the permission mode (in their own config files, with
+    /// a flag, or at runtime) rather than taking the default or a project's
+    /// shared .oi/config.json. Only auto mode the user chose approves
+    /// project hooks.
+    mode_by_user: bool = false,
     /// Allow / ask / deny rules (rules.zig), all files combined.
     permissions: rules.Set = .{},
     /// Shell hooks (hooks.zig), all files combined, in file order.
@@ -300,7 +302,7 @@ fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, bas
     if (json.str(v, "permission_mode").len > 0) {
         const s = json.str(v, "permission_mode");
         cfg.mode = PermissionMode.parse(s) orelse return diag.set("unknown permission_mode \"{s}\"", .{s});
-        cfg.mode_from_project = !trusted;
+        cfg.mode_by_user = trusted;
     }
     if (json.str(v, "sandbox").len > 0) {
         const s = json.str(v, "sandbox");

@@ -21,7 +21,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 |---|---|---|
 | `model` | `provider/model`; see [Providers](providers.md) | `anthropic/claude-opus-5-5` |
 | `effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `high` |
-| `permission_mode` | `ask`, `auto` (approve everything) or `read-only` | `ask` |
+| `permission_mode` | `auto` (approve everything), `ask` or `read-only` | `auto` |
 | `providers` | custom providers and keys; see [Providers](providers.md) | |
 | `prompt_cache` | `5m`, `1h` or `off` | `5m` |
 | `sandbox` | `auto`, `require` or `off` | `auto` |

@@ -400,7 +400,7 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
                 s.model = k.catalog.resolve(value) orelse return q.fail(Code.invalid_params, try std.fmt.allocPrint(a, "unknown model \"{s}\"", .{value}));
             } else if (std.mem.eql(u8, id, "mode")) {
                 k.cfg.mode = config.PermissionMode.parse(value) orelse return q.fail(Code.invalid_params, "mode must be ask, auto or read-only");
-                k.cfg.mode_from_project = false;
+                k.cfg.mode_by_user = true;
             } else if (std.mem.eql(u8, id, "effort")) {
                 for (config.effort_levels) |l| {
                     if (std.mem.eql(u8, l, value)) break;
