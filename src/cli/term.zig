@@ -61,7 +61,7 @@ pub fn size() Size {
 pub fn raw(t: Tty) ?Saved {
     if (is_windows) return win.raw(t);
     var saved: c.termios = undefined;
-    if (c.tcgetattr(t.fd, &saved) != 0) return null;
+    if (!getAttr(t.fd, &saved)) return null;
     var r = saved;
     r.iflag.BRKINT = false;
     r.iflag.ICRNL = false;
@@ -74,15 +74,28 @@ pub fn raw(t: Tty) ?Saved {
     r.lflag.ISIG = false;
     r.cc[@backingInt(c.V.MIN)] = 1;
     r.cc[@backingInt(c.V.TIME)] = 0;
-    if (c.tcsetattr(t.fd, .DRAIN, &r) != 0) return null;
+    if (!setAttr(t.fd, &r)) return null;
     return saved;
+}
+
+// On Linux `std.c.termios` is the kernel's layout, smaller than libc's `struct
+// termios` (glibc and musl carry 32 control chars), so libc's tcgetattr would write
+// past it. The ioctl takes the kernel layout as is.
+fn getAttr(fd: c_int, t: *c.termios) bool {
+    if (builtin.os.tag == .linux) return std.os.linux.tcgetattr(fd, t) == 0;
+    return c.tcgetattr(fd, t) == 0;
+}
+
+fn setAttr(fd: c_int, t: *const c.termios) bool {
+    if (builtin.os.tag == .linux) return std.os.linux.tcsetattr(fd, .DRAIN, t) == 0;
+    return c.tcsetattr(fd, .DRAIN, t) == 0;
 }
 
 pub fn restore(t: Tty, saved: *const Saved) void {
     if (is_windows) {
         _ = win.SetConsoleMode(t.input, saved.input);
         _ = win.SetConsoleMode(t.output, saved.output);
-    } else _ = c.tcsetattr(t.fd, .DRAIN, saved);
+    } else _ = setAttr(t.fd, saved);
 }
 
 /// Writes all of `s`.
