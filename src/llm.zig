@@ -21,7 +21,7 @@ pub const responses = @import("wire/responses.zig");
 pub const completions = @import("wire/completions.zig");
 pub const gemini = @import("wire/gemini.zig");
 
-pub const Purpose = enum { turn, compaction };
+pub const Purpose = enum { turn, compaction, review };
 
 /// Canonical request. `messages` are Anthropic-shaped canonical messages
 /// (agent.buildMessages); assistant messages carry "_src" provenance so each

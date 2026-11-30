@@ -45,11 +45,11 @@ In the UI:
 
 ## Scripting
 
-`oi -p` takes `--output-format text|json|stream-json`. `json` prints one result object when the turn ends; `stream-json` prints one object per line for each update, then the result. `--image FILE` sends images with the prompt, and `-y` auto-approves tool calls.
+`oi -p` takes `--output-format text|json|stream-json`. `json` prints one result object when the turn ends; `stream-json` prints one object per line for each update, then the result. `--image FILE` sends images with the prompt, `-y` turns on auto mode, and `--yolo` approves every call without review.
 
 ## Next
 
-- [Configuration](configuration.md) and [Permission rules](permissions.md)
+- [Configuration](configuration.md) and [Permissions](permissions.md)
 - [Prompts, commands and skills](prompts.md)
 - [Rewind](rewind.md): `oi log`, `oi rewind`, checkpoints
 - [MCP](mcp.md) and [Integrations](integrations.md): `oi rpc`, `oi serve`

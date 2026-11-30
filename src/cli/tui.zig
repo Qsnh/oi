@@ -398,7 +398,7 @@ pub const Editor = struct {
             },
             .shift_tab => {
                 k.cfg.mode = k.cfg.mode.next();
-                k.cfg.mode_from_project = false;
+                k.cfg.mode_by_user = true;
             },
             .up => {
                 if (menu.visible) {
@@ -1973,6 +1973,7 @@ pub const Ui = struct {
         const badge: Style = switch (k.cfg.mode) {
             .ask => .{ .fg = scr.pal(255), .bg = scr.pal(240) },
             .auto => .{ .fg = scr.pal(16), .bg = scr.yellow },
+            .yolo => .{ .fg = scr.pal(255), .bg = scr.red },
             .read_only => .{ .fg = scr.pal(16), .bg = scr.blue },
         };
         var x = b.text(0, y, ui.fmt(" {s} ", .{k.cfg.mode.name()}), badge);

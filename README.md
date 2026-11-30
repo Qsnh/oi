@@ -42,7 +42,7 @@ oi -m openai/gpt-6.2-sol        # any provider/model
 ## Documentation
 
 - [Getting started](docs/getting-started.md): install, the terminal UI, scripting
-- [Configuration](docs/configuration.md) · [Providers](docs/providers.md) · [Permission rules](docs/permissions.md)
+- [Configuration](docs/configuration.md) · [Providers](docs/providers.md) · [Permissions](docs/permissions.md)
 - [Prompts, commands and skills](docs/prompts.md) · [Tools](docs/tools.md) · [Rewind](docs/rewind.md)
 - [Sub-agents](docs/subagents.md) · [Codemode](docs/codemode.md) · [MCP](docs/mcp.md) · [Hooks](docs/hooks.md) · [Plugins](docs/plugins.md)
 - [Integrations](docs/integrations.md): ACP, HTTP, C ABI

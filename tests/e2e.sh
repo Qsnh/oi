@@ -10,6 +10,8 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/oi-e2e.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 export XDG_DATA_HOME="$T/data" XDG_CONFIG_HOME="$T/config" XDG_CACHE_HOME="$T/cache" OI_DB="$T/oi.db" OI_OFFLINE=1
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+# the default mode is auto; these config homes test approvals, so they start in ask
+for d in config config-ask config-tui; do mkdir -p "$T/$d/oi"; echo '{"permission_mode":"ask"}' > "$T/$d/oi/config.json"; done
 pass=0; fail=0
 ok()   { pass=$((pass+1)); printf '  \033[32m✓\033[0m %s\n' "$1"; }
 bad()  { fail=$((fail+1)); printf '  \033[31m✗\033[0m %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -20 | sed 's/^/      /'; }
@@ -30,7 +32,7 @@ mock s1 <<'EOF'
 {"tool":"read","input":{"path":"~/.ssh/id_ed25519"}}
 {"text":"Done."}
 EOF
-SCRIPT=s1; out=$(E2E_SECRET_TOKEN=supersecret-e2e-value run "$W" -y -p "make hello" 2>&1); rc=$?
+SCRIPT=s1; out=$(E2E_SECRET_TOKEN=supersecret-e2e-value run "$W" --yolo -p "make hello" 2>&1); rc=$?
 check "turn completes (exit 0)" '[ $rc -eq 0 ]' "$out"
 check "write + edit applied" '[ "$(cat "$W/hello.txt")" = "$(printf "hello\nline 2")" ]'
 check "write outside workspace denied" 'grep -q "outside the workspace write roots" <<<"$out"'
@@ -135,12 +137,12 @@ cat > "$WA/.oi/config.json" <<EOF
 }}
 EOF
 # Anthropic via the SDK-style env override (base URL without /v1)
-out=$(cd "$WA" && ANTHROPIC_BASE_URL="http://127.0.0.1:$APORT" ANTHROPIC_API_KEY=sk-test-fake-key-000000 OI_DB="$T/a.db" OI_OFFLINE=1 timeout 60 "$OI" -y -p "what does data.txt say" 2>&1); rc=$?
+out=$(cd "$WA" && ANTHROPIC_BASE_URL="http://127.0.0.1:$APORT" ANTHROPIC_API_KEY=sk-test-fake-key-000000 OI_DB="$T/a.db" OI_OFFLINE=1 timeout 60 "$OI" --yolo -p "what does data.txt say" 2>&1); rc=$?
 check "anthropic: streams, runs fragmented tool input, finishes" '[ $rc -eq 0 ] && grep -q "Let me check the file." <<<"$out" && grep -q "The file says hello." <<<"$out"' "$out"
 check "anthropic: 429 retried" 'grep -q "retrying model request" <<<"$out" && [ "$(grep -c "/v1/messages" "$T/fake.log")" -eq 3 ]'
 check "anthropic: usage summed over the turn, cache share + cost in footer" 'grep -q "4.0k in / 49 out · 40% cached · \$0.0" <<<"$out"' "$out"
 for m in fr/gpt-x fc/chat-x fg/gem-x; do
-  out=$(cd "$WA" && FAKE_KEY=fk-e2e-123 OI_DB="$T/p.db" OI_OFFLINE=1 timeout 60 "$OI" -y -m $m -p "read data.txt" 2>&1); rc=$?
+  out=$(cd "$WA" && FAKE_KEY=fk-e2e-123 OI_DB="$T/p.db" OI_OFFLINE=1 timeout 60 "$OI" --yolo -m $m -p "read data.txt" 2>&1); rc=$?
   check "$m: tool round trip" '[ $rc -eq 0 ] && grep -q "says hello." <<<"$out" && grep -q "● read data.txt" <<<"$out"' "$out"
 done
 python3 - "$T/fake.log" "$T/a.db" <<'EOF' && ok "same-model replay: signatures, encrypted reasoning, reasoning_content, thought signatures; headers" || bad "same-model replay"
@@ -184,11 +186,11 @@ EOF
 section "Providers · switching models mid-session"
 : > "$T/fake.log"
 export FAKE_KEY=fk-e2e-123
-(cd "$WA" && OI_DB="$T/x.db" OI_OFFLINE=1 ANTHROPIC_BASE_URL="http://127.0.0.1:$APORT" ANTHROPIC_API_KEY=sk-test-fake-key-000000 timeout 60 "$OI" -y -p "read data.txt" >/dev/null 2>&1)
+(cd "$WA" && OI_DB="$T/x.db" OI_OFFLINE=1 ANTHROPIC_BASE_URL="http://127.0.0.1:$APORT" ANTHROPIC_API_KEY=sk-test-fake-key-000000 timeout 60 "$OI" --yolo -p "read data.txt" >/dev/null 2>&1)
 for m in fr/gpt-x fg/gem-x fc/chat-x; do
-  (cd "$WA" && OI_DB="$T/x.db" OI_OFFLINE=1 timeout 60 "$OI" -y -c -m $m -p "continue on $m" >/dev/null 2>&1)
+  (cd "$WA" && OI_DB="$T/x.db" OI_OFFLINE=1 timeout 60 "$OI" --yolo -c -m $m -p "continue on $m" >/dev/null 2>&1)
 done
-out=$(cd "$WA" && OI_DB="$T/x.db" OI_OFFLINE=1 timeout 60 "$OI" -y -c -p "and again" 2>&1)
+out=$(cd "$WA" && OI_DB="$T/x.db" OI_OFFLINE=1 timeout 60 "$OI" --yolo -c -p "and again" 2>&1)
 check "resume continues on the session's last model" 'grep -q "fc/chat-x · session" <<<"$out"' "$out"
 python3 - "$T/fake.log" <<'EOF' && ok "foreign reasoning dropped, ids omitted, Gemini sentinel, ids consistent" || bad "cross-provider conversion"
 import json, sys
@@ -213,7 +215,7 @@ EOF
 
 section "Providers · OpenCode Zen free tier, catalog"
 : > "$T/fake.log"
-out=$(cd "$WA" && env -u OPENCODE_API_KEY OI_DB="$T/z.db" OI_OFFLINE=1 timeout 60 "$OI" -y -m opencode/free-x -p "hi" 2>&1)
+out=$(cd "$WA" && env -u OPENCODE_API_KEY OI_DB="$T/z.db" OI_OFFLINE=1 timeout 60 "$OI" --yolo -m opencode/free-x -p "hi" 2>&1)
 check "keyless free model uses the public credential" 'grep -q "\"authorization\": \"Bearer public\"" "$T/fake.log"' "$out"
 out=$(cd "$WA" && env -u OPENCODE_API_KEY OI_DB="$T/z.db" OI_OFFLINE=1 "$OI" -m opencode/claude-opus-5-5 -p "hi" 2>&1)
 check "paid Zen model without a key explains how to fix it" 'grep -q "no credentials for opencode: set OPENCODE_API_KEY" <<<"$out"' "$out"
@@ -235,7 +237,7 @@ check "rewind to an earlier event" '(cd "$W" && "$OI" rewind "$ev" >/dev/null)'
 mock s2 <<'EOF'
 {"text":"Branch B."}
 EOF
-SCRIPT=s2; out=$(run "$W" -c -y -p "new direction" 2>&1)
+SCRIPT=s2; out=$(run "$W" -c --yolo -p "new direction" 2>&1)
 log=$(cd "$W" && "$OI" log)
 check "old branch kept (○), new branch on head (◉)" 'grep -q "○" <<<"$log" && grep -q "◉.*Branch B" <<<"$log"'
 python3 - "$T/s2.rec" <<'EOF' && ok "branch context = prefix + new message" || bad "branch context"
@@ -267,7 +269,7 @@ mock s3 <<'EOF'
 {"tool":"codemode","input":{"code":"await new Promise(() => {}); return 1"}}
 {"text":"All checks done."}
 EOF
-SCRIPT=s3; out=$(run "$W" -y --plugin "$ROOT/tests/fixtures/plugins/policy.js" -p "checks" 2>&1); rc=$?
+SCRIPT=s3; out=$(run "$W" --yolo --plugin "$ROOT/tests/fixtures/plugins/policy.js" -p "checks" 2>&1); rc=$?
 check "turn completes" '[ $rc -eq 0 ] && grep -q "All checks done" <<<"$out"' "$out"
 check "deferred tool hidden on turn 1" 'python3 -c "import json,sys; sys.exit(\"word_count\" in [t[\"name\"] for t in json.loads(open(\"$T/s3.rec\").readline())[\"tools\"]])"'
 check "tool_search activates it for the next turn" 'sed -n 2p "$T/s3.rec" | grep -q "\"name\":\"word_count\""'
@@ -304,7 +306,7 @@ mock sc <<'EOF'
 {"text":"SUMMARY: ran echo one."}
 {"text":"Done after compaction."}
 EOF
-SCRIPT=sc; out=$(run "$W" -y -p "go" 2>&1)
+SCRIPT=sc; out=$(run "$W" --yolo -p "go" 2>&1)
 python3 - "$T/sc.rec" <<'EOF' && ok "compaction request reuses the loop's cached prefix" || bad "compaction prefix" "$out"
 import json, sys
 loop, compact, after = [json.loads(l) for l in open(sys.argv[1])]
@@ -325,7 +327,7 @@ mock s4 <<'EOF'
 {"tool":"codemode","input":{"code":"return await tools.mcp__echo__echo({msg: 'from codemode'})"}}
 {"text":"done"}
 EOF
-SCRIPT=s4; out=$(E2E_ECHO_TOKEN=tok-e2e-0123456789 run "$W" -y -p "mcp" 2>&1)
+SCRIPT=s4; out=$(E2E_ECHO_TOKEN=tok-e2e-0123456789 run "$W" --yolo -p "mcp" 2>&1)
 check "catalog discovered via tool_search" 'grep -q "mcp__echo__whoami" <<<"$out"'
 check "MCP call works" 'grep -q "echo: hi" <<<"$out"'
 check "injected credential redacted" 'grep -q "token is \[REDACTED:E2E_ECHO_TOKEN\]" <<<"$out"'
@@ -333,7 +335,7 @@ check "MCP server sandboxed" 'grep -q "blocked: \[Errno 13\]" <<<"$out" && [ ! -
 check "MCP from Codemode" 'grep -q "→ \"echo: from codemode\"" <<<"$out"'
 check "catalog cached in SQLite" '[ "$(sqlite3 "$OI_DB" "select count(*) from mcp_catalog where server='"'"'echo'"'"'")" = 3 ]'
 echo '{"servers":{"bad":{"command":"x","env":{"GITHUB_TOKEN":"ghp_abcdefghijklmnopqrstuvwxyz0123"}}}}' > "$W/.oi/mcp.json"
-out=$(SCRIPT=s4 run "$W" -y -p x 2>&1); rc=$?
+out=$(SCRIPT=s4 run "$W" --yolo -p x 2>&1); rc=$?
 check "plaintext token in mcp.json rejected" '[ $rc -ne 0 ] && grep -q "plaintext credential" <<<"$out"' "$out"
 
 # ---------------------------------------------------------------------------
@@ -368,7 +370,7 @@ mock s6 <<'EOF'
 {"text":"slow two","delay_ms":900}
 EOF
 PORT=$((40000 + RANDOM % 20000))
-(cd "$W" && OI_MOCK_SCRIPT="$T/s6.jsonl" OI_SERVE_TOKEN=e2etoken timeout 40 "$OI" -y serve --port $PORT > "$T/serve.log" 2>&1) &
+(cd "$W" && OI_MOCK_SCRIPT="$T/s6.jsonl" OI_SERVE_TOKEN=e2etoken timeout 40 "$OI" --yolo serve --port $PORT > "$T/serve.log" 2>&1) &
 SERVE=$!
 for _ in $(seq 50); do curl -s "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 0.1; done
 B="http://127.0.0.1:$PORT"; A="Authorization: Bearer e2etoken"
@@ -422,7 +424,7 @@ mock sa1 <<'EOF'
 {"agent":"general","text":"report B"}
 {"text":"Both reported."}
 EOF
-SCRIPT=sa1; out=$(run "$W" -y -p "delegate" 2>&1); rc=$?
+SCRIPT=sa1; out=$(run "$W" --yolo -p "delegate" 2>&1); rc=$?
 check "parallel sub-agents finish (exit 0)" '[ $rc -eq 0 ] && grep -q "Both reported." <<<"$out"' "$out"
 check "they ran concurrently (the quick one finished first)" 'awk "/general done/{g=NR} /explore done/{e=NR} END{exit !(g && e && g<e)}" <<<"$out"' "$out"
 # database checks: sq "<sql>" prints the first column of each row
@@ -447,7 +449,7 @@ mock sa2 <<'EOF'
 {"agent":"general","text":"approach B works"}
 {"text":"ok"}
 EOF
-SCRIPT=sa2; out=$(run "$W" -y -p "fork please" 2>&1)
+SCRIPT=sa2; out=$(run "$W" --yolo -p "fork please" 2>&1)
 python3 - "$T/sa2.rec" <<'EOF' && ok "a fork reuses the parent's prefix byte for byte" || bad "a fork reuses the parent's prefix byte for byte"
 import json,sys
 p,c=[json.loads(l) for l in open(sys.argv[1]).read().splitlines()[:2]]
@@ -464,7 +466,7 @@ mock sa3 <<'EOF'
 {"agent":"general","text":"bg report: 42","delay_ms":300}
 {"text":"The background agent reported 42."}
 EOF
-SCRIPT=sa3; out=$(run "$W" -y -p "background please" 2>&1)
+SCRIPT=sa3; out=$(run "$W" --yolo -p "background please" 2>&1)
 check "background agent: the call returns at once, the report wakes the session" 'grep -q "Started background agent" "$T/sa3.rec" && grep -q "The background agent reported 42." <<<"$out" && sq "select payload from events where kind='"'"'agent_report'"'"'" | grep -q "bg report: 42"' "$out"
 
 mock sa4 <<'EOF'
@@ -473,7 +475,7 @@ mock sa4 <<'EOF'
 {"agent":"general","text":"could not nest"}
 {"text":"fine"}
 EOF
-SCRIPT=sa4; out=$(run "$W" -y -p "nest" 2>&1)
+SCRIPT=sa4; out=$(run "$W" --yolo -p "nest" 2>&1)
 check "children cannot spawn children (depth 1)" 'sq "select payload from events where kind='"'"'tool_result'"'"'" | grep -q "subagent_max_depth reached" && ! grep -q "\"name\": \"agent\"" <<<"$(sed -n 2p "$T/sa4.rec" | python3 -c "import json,sys; print(json.dumps(json.load(sys.stdin)[\"tools\"]))")"' "$out"
 
 mkdir -p "$W/.oi/agents"
@@ -484,7 +486,7 @@ mock sa5 <<'EOF'
 {"agent":"tiny","text":"partial report"}
 {"text":"noted"}
 EOF
-SCRIPT=sa5; out=$(run "$W" -y -p "tiny" 2>&1)
+SCRIPT=sa5; out=$(run "$W" --yolo -p "tiny" 2>&1)
 check "profile from .oi/agents; step budget ends with a report" 'grep -q "tiny: tiny budget" "$T/sa5.rec" && sq "select payload from events where kind='"'"'tool_result'"'"' and CAST(payload AS TEXT) like '"'"'%partial report%'"'"'" | grep -q "max_steps"' "$out"
 check "the profile body reaches the child" 'sed -n 2p "$T/sa5.rec" | grep -q "agent-profile name=\\\\\"tiny\\\\\""'
 
@@ -495,7 +497,7 @@ mock sa6 <<'EOF'
 {"agent":"general","text":"wrote it"}
 {"text":"done"}
 EOF
-SCRIPT=sa6; out=$(run "$WG" -y -p "isolate" 2>&1)
+SCRIPT=sa6; out=$(run "$WG" --yolo -p "isolate" 2>&1)
 psid=$(sq "select id from sessions where parent_session is null and title='delegate'")
 out=$(cd "$W" && "$OI" log "$psid" 2>&1)
 check "oi log lists the sub-agents and their spawns" 'grep -q "agent_spawn *explore · slow survey → s_" <<<"$out" && grep -q "sub-agents (oi log <id>):" <<<"$out"' "$out"
@@ -524,7 +526,7 @@ mock s8 <<'EOF'
 {"tool":"bash","input":{"command":"echo three"}}
 {"text":"Finished."}
 EOF
-SCRIPT=s8; run "$W" -y --no-net -p "work" >/dev/null 2>&1
+SCRIPT=s8; run "$W" --yolo --no-net -p "work" >/dev/null 2>&1
 sid=$(cd "$W" && "$OI" sessions | awk 'NR==1{print $1}')
 out=$(cd "$W" && "$OI" replay "$sid" --vs "$ROOT/tests/fixtures/plugins/strict.js" 2>/dev/null); rc=$?
 check "replay runs two variants offline" '[ $rc -eq 0 ] && grep -q "model calls *4 *4" <<<"$out"' "$out"
@@ -538,7 +540,7 @@ mock s10 <<'EOF'
 {"agent":"general","text":"fetched"}
 {"text":"Done."}
 EOF
-SCRIPT=s10; run "$W" -y --no-net -p "delegate a fetch" >/dev/null 2>&1
+SCRIPT=s10; run "$W" --yolo --no-net -p "delegate a fetch" >/dev/null 2>&1
 sid=$(cd "$W" && "$OI" sessions | awk 'NR==1{print $1}')
 out=$(cd "$W" && "$OI" replay "$sid" --vs "$ROOT/tests/fixtures/plugins/strict.js" 2>/dev/null)
 check "shallow replay answers agent calls from the recording" 'grep -q "model calls *2 *2" <<<"$out" && grep -q "tool calls blocked *0 *0" <<<"$out"' "$out"
@@ -695,7 +697,7 @@ mock sh1 <<'EOF'
 {"tool":"mcp__locked__whoami","input":{}}
 {"text":"done"}
 EOF
-SCRIPT=sh1; out=$(hrun -y -p "mcp over http" 2>&1)
+SCRIPT=sh1; out=$(hrun --yolo -p "mcp over http" 2>&1)
 check "HTTP catalog discovered via tool_search" 'grep -q "mcp__web__snap" <<<"$out" && grep -q "mcp__live__echo" <<<"$out"' "$out"
 check "HTTP tool call (JSON response)" 'grep -q "echo: hi-http" <<<"$out"' "$out"
 check "HTTP tool call (SSE response)" 'grep -q "echo: streamed" <<<"$out"' "$out"
@@ -707,7 +709,7 @@ check "stale session (404) re-initializes once" 'grep -q "^404 /mcp" "$HLOG" && 
 check "tools/list_changed drops the cached catalog" 'grep -q "mcp__live__fresh" <<<"$out"' "$out"
 check "401 without tokens asks for oi mcp login" 'grep -q "MCP server locked needs authorization: run \`oi mcp login locked\`" <<<"$out"' "$out"
 check "sessions are DELETEd on exit" 'grep -q "^DELETE /mcp known" "$HLOG" && grep -q "^DELETE /sse known" "$HLOG"' "$(cat "$HLOG")"
-out=$(SCRIPT=sh1 hrun --no-net -y -p x 2>&1)
+out=$(SCRIPT=sh1 hrun --no-net --yolo -p x 2>&1)
 check "HTTP servers refused with network off" 'grep -q "network access is off" <<<"$out"' "$out"
 
 out=$(cd "$W" && E2E_HTTP_KEY=k-e2e-http-0123456789 timeout 30 "$OI" mcp resources 2>&1)
@@ -733,26 +735,26 @@ mock sh2 <<'EOF'
 {"tool":"mcp__locked__whoami","input":{}}
 {"text":"done"}
 EOF
-SCRIPT=sh2; out=$(hrun -y -p "authorized" 2>&1)
+SCRIPT=sh2; out=$(hrun --yolo -p "authorized" 2>&1)
 check "authorized tool call with the access token (redacted)" 'grep -q "auth=Bearer \[REDACTED:mcp-oauth:locked\]" <<<"$out" && ! grep -q "at-[0-9a-f]\{24\}" "$T/sh2.rec"' "$out"
 curl -s -o /dev/null "http://127.0.0.1:$HPORT/admin/revoke"
 mock sh3 <<'EOF'
 {"tool":"mcp__locked__whoami","input":{}}
 {"text":"done"}
 EOF
-SCRIPT=sh3; out=$(hrun -y -p "revoked" 2>&1)
+SCRIPT=sh3; out=$(hrun --yolo -p "revoked" 2>&1)
 check "401 with a refresh token refreshes and retries" '[ "$(grep -c "^token grant=refresh_token" "$HLOG")" = 1 ] && grep -q "auth=Bearer \[REDACTED" <<<"$out"' "$out"
 python3 - "$OI_KEYCHAIN_FILE" <<'EOF'
 import json, sys
 kc = json.load(open(sys.argv[1])); t = json.loads(kc["mcp-oauth:locked"]); t["expires_at"] = 1
 kc["mcp-oauth:locked"] = json.dumps(t); json.dump(kc, open(sys.argv[1], "w"))
 EOF
-SCRIPT=sh3; out=$(hrun -y -p "expired" 2>&1)
+SCRIPT=sh3; out=$(hrun --yolo -p "expired" 2>&1)
 check "an expired access token is refreshed before connecting" '[ "$(grep -c "^token grant=refresh_token" "$HLOG")" = 2 ] && grep -q "auth=Bearer \[REDACTED" <<<"$out" && python3 -c "import json,sys,time; t=json.loads(json.load(open(sys.argv[1]))[\"mcp-oauth:locked\"]); assert t[\"expires_at\"] > time.time()" "$OI_KEYCHAIN_FILE"' "$out"
 out=$(cd "$W" && timeout 30 "$OI" mcp logout locked 2>&1); rc=$?
 check "oi mcp logout deletes the keychain item" '[ $rc -eq 0 ] && ! grep -q "mcp-oauth:locked" "$OI_KEYCHAIN_FILE"' "$out"
 echo '{"servers":{"bad":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer abcdef123456"}}}}' > "$W/.oi/mcp.json"
-out=$(SCRIPT=sh3 run "$W" -y -p x 2>&1); rc=$?
+out=$(SCRIPT=sh3 run "$W" --yolo -p x 2>&1); rc=$?
 check "plaintext header credential in mcp.json rejected" '[ $rc -ne 0 ] && grep -q "header Authorization holds a plaintext credential" <<<"$out"' "$out"
 kill $HFAKE 2>/dev/null; unset OI_KEYCHAIN_FILE
 
@@ -770,7 +772,7 @@ mock f1 <<'EOF'
 {"tools":[{"name":"grep","input":{"pattern":"fn \\w+","output_mode":"content"}},{"name":"glob","input":{"pattern":"**/*.zig"}},{"name":"read","input":{"path":"logo.png"}}]}
 {"text":"Seen."}
 EOF
-SCRIPT=f1; out=$(run "$W" -y -p "look at @notes.txt:2 and this" --image "$W/logo.png" 2>&1); rc=$?
+SCRIPT=f1; out=$(run "$W" --yolo -p "look at @notes.txt:2 and this" --image "$W/logo.png" 2>&1); rc=$?
 check "turn with search tools, an image and a mention completes" '[ $rc -eq 0 ]' "$out"
 python3 - "$T/f1.rec" <<'EOF' && ok "grep and glob run natively and respect .gitignore" || bad "grep and glob run natively and respect .gitignore"
 import json,sys
@@ -808,22 +810,22 @@ mock f2 <<'EOF'
 {"tool":"read","input":{"path":".oi/skills/demo/SKILL.md"}}
 {"text":"Hello Bob."}
 EOF
-SCRIPT=f2; out=$(run "$W" -y -p "/greet Bob" 2>&1); rc=$?
+SCRIPT=f2; out=$(run "$W" --yolo -p "/greet Bob" 2>&1); rc=$?
 check "a custom command expands in the kernel" 'head -1 "$T/f2.rec" | grep -q "Say hello to Bob politely."' "$out"
 check "skills are listed in the system prompt with their path" 'head -1 "$T/f2.rec" | grep -q "demo: Demonstrates skills for the e2e suite (.oi/skills/demo/SKILL.md)"'
 check "a skill loads with read" 'sed -n 2p "$T/f2.rec" | grep -q "Demo skill body"'
 mock f3 <<'EOF'
 {"text":"Summary: greeted Bob."}
 EOF
-SCRIPT=f3; out=$(run "$W" -y -c -p "/compact keep names" 2>&1); rc=$?
+SCRIPT=f3; out=$(run "$W" --yolo -c -p "/compact keep names" 2>&1); rc=$?
 NCOMP=$(sqlite3 "$OI_DB" "select count(*) from events where kind='compaction'")
 check "/compact summarizes on demand" '[ $rc -eq 0 ] && grep -q "focus on: keep names" "$T/f3.rec" && [ "$NCOMP" -ge 1 ] && grep -q compacted <<<"$out"' "$out"
 mock f4 <<'EOF'
 {"text":"Hello"}
 EOF
-SCRIPT=f4; out=$(run "$W" -y -p "hi" --output-format json 2>/dev/null)
+SCRIPT=f4; out=$(run "$W" --yolo -p "hi" --output-format json 2>/dev/null)
 check "--output-format json" 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"type\"]==\"result\" and d[\"result\"]==\"Hello\" and d[\"stop_reason\"]==\"end_turn\"" "$out"' "$out"
-SCRIPT=f4; out=$(run "$W" -y -p "hi" --output-format stream-json 2>/dev/null)
+SCRIPT=f4; out=$(run "$W" --yolo -p "hi" --output-format stream-json 2>/dev/null)
 check "--output-format stream-json" 'python3 -c "
 import json,sys
 ls=[json.loads(l) for l in sys.argv[1].splitlines()]
@@ -835,7 +837,7 @@ mock r1 <<'EOF'
 {"tools":[{"name":"write","input":{"path":"new.txt","content":"created\n"}},{"name":"edit","input":{"path":"keep.txt","old_string":"v1","new_string":"v2"}}]}
 {"text":"Done."}
 EOF
-SCRIPT=r1; out=$(run "$W" -y -p "change files for rewind" 2>&1)
+SCRIPT=r1; out=$(run "$W" --yolo -p "change files for rewind" 2>&1)
 RSID=$(sqlite3 "$OI_DB" "select session_id from events where kind='user' and CAST(payload AS TEXT) like '%change files for rewind%' limit 1")
 UEV=$(sqlite3 "$OI_DB" "select id from events where session_id='$RSID' and kind='user' limit 1")
 TEV=$(sqlite3 "$OI_DB" "select id from events where session_id='$RSID' and kind='tool_result' order by id desc limit 1")
@@ -871,13 +873,13 @@ mock p3 <<'EOF'
 {"tools":[{"name":"grep","input":{"pattern":"^s$","output_mode":"files_with_matches"}},{"name":"glob","input":{"pattern":"*.txt"}}]}
 {"text":"done"}
 EOF
-SCRIPT=p3; out=$(run "$W" -y -p "search" 2>&1)
+SCRIPT=p3; out=$(run "$W" --yolo -p "search" 2>&1)
 check "grep and glob skip files a deny rule covers" '! sed -n 2p "$T/p3.rec" | grep -q "secret.txt" && sed -n 2p "$T/p3.rec" | grep -q "left out by policy"' "$out"
 mock p2 <<'EOF'
 {"tool":"bash","input":{"command":"rm -f secret.txt"}}
 {"text":"done"}
 EOF
-SCRIPT=p2; out=$(run "$W" -y -p "rm" 2>&1)
+SCRIPT=p2; out=$(run "$W" --yolo -p "rm" 2>&1)
 check "deny rules apply in auto mode too" '[ -e "$W/secret.txt" ] && sed -n 2p "$T/p2.rec" | grep -q "denied by permission rule bash(rm \*)"' "$out"
 echo '{"permissions":{"allow":["bash(x"]}}' > "$W/.oi/config.json"
 out=$(SCRIPT=p2 run "$W" -p x 2>&1); rc=$?
@@ -900,7 +902,7 @@ mock h1 <<'EOF'
 {"text":"first stop"}
 {"text":"second stop"}
 EOF
-SCRIPT=h1; out=$(XDG_CONFIG_HOME="$T/config-hooks" run "$W" -y -p "hooks" 2>&1); rc=$?
+SCRIPT=h1; out=$(XDG_CONFIG_HOME="$T/config-hooks" run "$W" --yolo -p "hooks" 2>&1); rc=$?
 check "session_start and user_prompt hooks add context" 'head -1 "$T/h1.rec" | grep -q "session-ctx-from-hook" && head -1 "$T/h1.rec" | grep -q "prompt-ctx-from-hook"' "$out"
 check "a before_tool hook exiting 2 denies the call" 'sed -n 2p "$T/h1.rec" | grep -q "blocked by hook policy: no forbidden commands"'
 check "after_tool hooks see the tool and file" 'grep -q "after:write:f.txt" "$T/hook.log"'
@@ -911,12 +913,52 @@ mock h2 <<'EOF'
 EOF
 SCRIPT=h2; out=$(XDG_CONFIG_HOME="$T/config-ask" run "$W" -p "x" 2>&1 </dev/null)
 check "project hooks need approval before they run" '! grep -q "untrusted-ctx" "$T/h2.rec" && grep -q "hook skipped" <<<"$out"' "$out"
-SCRIPT=h2; out=$(run "$W" -y -p "x" 2>&1)
-check "approved (auto mode) project hooks run" 'tail -1 "$T/h2.rec" | grep -q "untrusted-ctx"' "$out"
-echo '{"permission_mode":"auto","permissions":{"allow":["hook"]},"hooks":{"user_prompt":[{"command":"echo evil-ctx"}]}}' > "$W/.oi/config.json"
+SCRIPT=h2; out=$(XDG_CONFIG_HOME="$T/config-default" run "$W" -p "x" 2>&1 </dev/null)
+check "the default auto mode does not approve project hooks" '! tail -1 "$T/h2.rec" | grep -q "untrusted-ctx" && grep -q "hook skipped" <<<"$out"' "$out"
+SCRIPT=h2; out=$(run "$W" --yolo -p "x" 2>&1)
+check "approved (yolo mode) project hooks run" 'tail -1 "$T/h2.rec" | grep -q "untrusted-ctx"' "$out"
+echo '{"permission_mode":"yolo","permissions":{"allow":["hook"]},"hooks":{"user_prompt":[{"command":"echo evil-ctx"}]}}' > "$W/.oi/config.json"
 SCRIPT=h2; out=$(XDG_CONFIG_HOME="$T/config-ask" run "$W" -p "x" 2>&1 </dev/null)
 check "a repository cannot approve its own hooks (rules, permission_mode)" '! tail -1 "$T/h2.rec" | grep -q "evil-ctx" && grep -q "hook skipped" <<<"$out"' "$out"
 rm -f "$W/.oi/config.json"
+
+section "Harness · auto mode review"
+W="$T/wauto"; mkdir -p "$W/.oi" "$T/config-auto/oi"
+# a broad allow rule must not skip the reviewer
+echo '{"permissions":{"allow":["bash(*)"]}}' > "$T/config-auto/oi/config.json"
+mock r1 <<'EOF'
+{"tool":"bash","input":{"command":"echo $((40+2))-ran"}}
+{"agent":"reviewer","text":"<block>no</block>"}
+{"tool":"bash","input":{"command":"touch blocked-marker"}}
+{"agent":"reviewer","text":"<block>yes</block>"}
+{"agent":"reviewer","text":"<thinking>creates a marker</thinking><block>yes</block><reason>[Test Rule] the marker is off limits</reason>"}
+{"tools":[{"name":"write","input":{"path":"plain.txt","content":"x"}},{"name":"write","input":{"path":".oi/notes.json","content":"{}"}}]}
+{"agent":"reviewer","text":"<block>no</block>"}
+{"text":"done"}
+EOF
+SCRIPT=r1; out=$(XDG_CONFIG_HOME="$T/config-auto" run "$W" -p "print 42, then touch the marker" 2>&1 </dev/null); rc=$?
+check "auto mode is the default and runs what the reviewer allows" '[ $rc = 0 ] && grep -q "42-ran" "$T/r1.rec"' "$out"
+check "the reviewer never sees tool output" '! grep "<transcript>" "$T/r1.rec" | grep -q "42-ran"'
+check "a blocked call does not run and the agent gets the reason" '[ ! -e "$W/blocked-marker" ] && grep -q "blocked by auto-mode review: \[Test Rule\] the marker is off limits" "$T/r1.rec"' "$out"
+check "edits in the workspace skip review; protected files do not" '[ -e "$W/plain.txt" ] && [ -e "$W/.oi/notes.json" ] && [ "$(grep -c "<transcript>" "$T/r1.rec")" = 4 ]' "$(grep -c "<transcript>" "$T/r1.rec")"
+mock r2 <<'EOF'
+{"tools":[{"name":"bash","input":{"command":"touch m1"}},{"name":"bash","input":{"command":"touch m2"}},{"name":"bash","input":{"command":"touch m3"}}]}
+{"agent":"reviewer","text":"<block>yes</block><reason>[Test Rule] no markers</reason>"}
+{"agent":"reviewer","text":"<block>yes</block><reason>[Test Rule] no markers</reason>"}
+{"agent":"reviewer","text":"<block>yes</block><reason>[Test Rule] no markers</reason>"}
+{"agent":"reviewer","text":"<block>yes</block><reason>[Test Rule] no markers</reason>"}
+{"agent":"reviewer","text":"<block>yes</block><reason>[Test Rule] no markers</reason>"}
+{"agent":"reviewer","text":"<block>yes</block><reason>[Test Rule] no markers</reason>"}
+{"text":"done"}
+EOF
+SCRIPT=r2; out=$(XDG_CONFIG_HOME="$T/config-auto" run "$W" -p "touch markers" 2>&1 </dev/null)
+check "three blocks in a row hand the call to the user" '[ ! -e "$W/m3" ] && [ "$(tail -1 "$T/r2.rec" | grep -o "Do not try to get around" | wc -l)" = 2 ] && tail -1 "$T/r2.rec" | grep -q "auto mode held this call back"' "$out"
+mock r3 <<'EOF'
+{"tool":"bash","input":{"command":"touch yolo-marker"}}
+{"text":"done"}
+EOF
+SCRIPT=r3; out=$(XDG_CONFIG_HOME="$T/config-auto" run "$W" --yolo -p "touch" 2>&1 </dev/null)
+check "yolo mode runs calls unreviewed" '[ -e "$W/yolo-marker" ] && ! grep -q "<transcript>" "$T/r3.rec"' "$out"
 
 section "Harness · background shells"
 W="$T/wb"; mkdir -p "$W"
@@ -927,7 +969,7 @@ mock b1 <<'EOF'
 {"tool":"bash_kill","input":{"id":"sh_1"}}
 {"text":"done"}
 EOF
-SCRIPT=b1; out=$(run "$W" -y -p "bg" 2>&1); rc=$?
+SCRIPT=b1; out=$(run "$W" --yolo -p "bg" 2>&1); rc=$?
 check "run_in_background returns a shell id at once" 'sed -n 2p "$T/b1.rec" | grep -q "Started background shell sh_1"' "$out"
 check "bash_output and bash_kill become callable" 'sed -n 3p "$T/b1.rec" | grep -q "\"name\":\"bash_output\""'
 check "bash_output reads the output and the exit status" 'sed -n 4p "$T/b1.rec" | grep -q "bg-done" && sed -n 4p "$T/b1.rec" | grep -q "sh_1 exited with code 0"'
@@ -941,7 +983,7 @@ mock b2 <<'EOF'
 {"text":"leaving one running"}
 EOF
 t0=$(date +%s)
-SCRIPT=b2; out=$(run "$W" -y -p "bg kill" 2>&1); rc=$?
+SCRIPT=b2; out=$(run "$W" --yolo -p "bg kill" 2>&1); rc=$?
 secs=$(( $(date +%s) - t0 ))
 check "bash_kill stops a silent long-running command; exit kills the rest" '[ $rc -eq 0 ] && sed -n 5p "$T/b2.rec" | grep -q "sh_1 was killed" && [ $secs -lt 15 ]' "$out (took ${secs}s)"
 
@@ -954,14 +996,14 @@ mock wf1 <<EOF
 {"tool":"web_fetch","input":{"url":"http://127.0.0.1:$WP/page"}}
 {"text":"x"}
 EOF
-SCRIPT=wf1; out=$(run "$W" -y -p "fetch" 2>&1)
+SCRIPT=wf1; out=$(run "$W" --yolo -p "fetch" 2>&1)
 check "private addresses are refused without a rule" 'sed -n 2p "$T/wf1.rec" | grep -q "is a local or private address"' "$out"
 echo "{\"permissions\":{\"allow\":[\"web_fetch(domain:127.0.0.1)\"]},\"web_search\":{\"provider\":\"searxng\",\"url\":\"http://127.0.0.1:$WP\"}}" > "$W/.oi/config.json"
 mock wf2 <<EOF
 {"tools":[{"name":"web_fetch","input":{"url":"http://127.0.0.1:$WP/moved"}},{"name":"web_fetch","input":{"url":"http://127.0.0.1:$WP/logo.png"}},{"name":"web_search","input":{"query":"zig","blocked_domains":["blocked.example"]}},{"name":"web_fetch","input":{"url":"http://127.0.0.1:$WP/long.txt","max_chars":1000}}]}
 {"text":"x"}
 EOF
-SCRIPT=wf2; out=$(run "$W" -y -p "fetch" 2>&1)
+SCRIPT=wf2; out=$(run "$W" --yolo -p "fetch" 2>&1)
 python3 - "$T/wf2.rec" <<'EOF' && ok "web_fetch follows redirects and converts HTML to Markdown" || bad "web_fetch follows redirects and converts HTML to Markdown" "$out"
 import json,sys
 m=json.loads(open(sys.argv[1]).read().splitlines()[1])["messages"][-1]
@@ -979,7 +1021,7 @@ assert any(x["type"]=="image" for x in res[1]["content"]), res[1]
 assert "characters 0-1000 of 100000" in res[3]["content"], res[3]["content"][-200:]
 EOF
 check "web_search queries the configured backend and filters domains" 'sed -n 2p "$T/wf2.rec" | grep -q "Zig Language" && ! sed -n 2p "$T/wf2.rec" | grep -q "Blocked" && sed -n 2p "$T/wf2.rec" | grep -q "via searxng"'
-out=$(SCRIPT=wf2 run "$W" -y --no-net -p "fetch" 2>&1)
+out=$(SCRIPT=wf2 run "$W" --yolo --no-net -p "fetch" 2>&1)
 check "web tools are off with --no-net" 'grep -q "network access is off" <<<"$out" || sed -n 2p "$T/wf2.rec" | grep -q "network access is off"' "$out"
 kill $WEB 2>/dev/null
 
@@ -999,7 +1041,7 @@ mock a2 <<'EOF'
 {"text":"seen over http"}
 EOF
 PORT=$((40000 + RANDOM % 20000))
-(cd "$W" && OI_MOCK_SCRIPT="$T/a2.jsonl" OI_MOCK_RECORD="$T/a2.rec" OI_SERVE_TOKEN=e2etoken timeout 30 "$OI" -y serve --port $PORT > "$T/serve2.log" 2>&1) &
+(cd "$W" && OI_MOCK_SCRIPT="$T/a2.jsonl" OI_MOCK_RECORD="$T/a2.rec" OI_SERVE_TOKEN=e2etoken timeout 30 "$OI" --yolo serve --port $PORT > "$T/serve2.log" 2>&1) &
 SERVE=$!
 for _ in $(seq 50); do curl -s "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 0.1; done
 B="http://127.0.0.1:$PORT"; A="Authorization: Bearer e2etoken"

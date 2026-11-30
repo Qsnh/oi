@@ -106,16 +106,35 @@ pub const Set = struct {
     /// Like `decide`, counting only the user's own rules when `trusted_only`
     /// (what may approve a repository's hooks).
     pub fn decideFrom(s: *const Set, a: Allocator, call: Call, trusted_only: bool) Allocator.Error!?Rule {
+        return s.decideWith(a, call, .{ .trusted_only = trusted_only });
+    }
+
+    /// Like `decide` for auto mode: allow rules that would let any program
+    /// run (`bash`, `bash(*)`, `bash(python *)`, `bash(npm run *)`) don't
+    /// count, so they can't skip the reviewer.
+    pub fn decideReviewed(s: *const Set, a: Allocator, call: Call) Allocator.Error!?Rule {
+        return s.decideWith(a, call, .{ .skip_broad = true });
+    }
+
+    const Filter = struct { trusted_only: bool = false, skip_broad: bool = false };
+
+    fn counts(f: Filter, r: Rule) bool {
+        if (f.trusted_only and !r.trusted) return false;
+        if (f.skip_broad and r.effect == .allow and broadShell(r)) return false;
+        return true;
+    }
+
+    fn decideWith(s: *const Set, a: Allocator, call: Call, f: Filter) Allocator.Error!?Rule {
         var best: ?Rule = null;
         for (s.rules.items) |r| {
-            if (trusted_only and !r.trusted) continue;
+            if (!counts(f, r)) continue;
             if (!try applies(a, r, call)) continue;
             if (best == null or rank(r.effect) > rank(best.?.effect)) best = r;
             if (r.effect == .deny) return r;
         }
         // an allow rule must cover every part of a compound command
         if (best) |b| if (b.effect == .allow and call.kind == .shell) {
-            if (!try shellAllowed(s, a, call, trusted_only)) return null;
+            if (!try shellAllowed(s, a, call, f)) return null;
         };
         return best;
     }
@@ -193,7 +212,7 @@ fn applies(a: Allocator, r: Rule, call: Call) Allocator.Error!bool {
     }
 }
 
-fn shellAllowed(s: *const Set, a: Allocator, call: Call, trusted_only: bool) Allocator.Error!bool {
+fn shellAllowed(s: *const Set, a: Allocator, call: Call, f: Set.Filter) Allocator.Error!bool {
     if (hasSubstitution(call.subject)) return false;
     const parts = try splitCommand(a, call.subject);
     if (parts.len == 0) return false;
@@ -202,7 +221,7 @@ fn shellAllowed(s: *const Set, a: Allocator, call: Call, trusted_only: bool) All
         if (hasFileRedirect(part)) return false;
         for (s.rules.items) |r| {
             if (r.effect != .allow or !toolMatches(r.tool, call.tool)) continue;
-            if (trusted_only and !r.trusted) continue;
+            if (!Set.counts(f, r)) continue;
             const spec = r.spec orelse continue :parts; // bare `bash` allows everything
             if (commandMatches(spec, part)) continue :parts;
         }
@@ -366,6 +385,43 @@ const wrappers = [_][]const u8{
 
 /// True when a rule for `prefix` would allow arbitrary commands. A bare
 /// `git` is a wrapper (aliases, -c); `git status` is not.
+/// Shell commands that run whatever a project script or argument says.
+const script_runners = [_][]const u8{ "npm run", "npm exec", "pnpm run", "pnpm exec", "pnpm dlx", "yarn run", "yarn dlx", "bun run", "cargo run", "go run", "uv run", "poetry run", "pdm run", "mise run", "mise exec", "just", "task" };
+
+/// An allow rule for a shell tool broad enough to run any program: the
+/// bare tool, a pattern starting with a wildcard, or an interpreter,
+/// wrapper or script runner followed by a wildcard.
+pub fn broadShell(r: Rule) bool {
+    if (!isShellTool(r.tool)) return false;
+    var spec = util.trimSpace(r.spec orelse return true);
+    if (spec.len == 0 or spec[0] == '*') return true;
+    if (std.mem.endsWith(u8, spec, ":*")) spec = spec[0 .. spec.len - 2] else if (std.mem.endsWith(u8, spec, " *")) spec = spec[0 .. spec.len - 2] else if (std.mem.findScalar(u8, spec, '*') == null) return false;
+    const prefix = util.trimSpace(spec[0 .. std.mem.findScalar(u8, spec, '*') orelse spec.len]);
+    if (prefix.len == 0 or runsAnything(prefix)) return true;
+    for (script_runners) |sr| if (std.mem.startsWith(u8, prefix, sr) and (prefix.len == sr.len or prefix[sr.len] == ' ')) return true;
+    return false;
+}
+
+fn isShellTool(tool: []const u8) bool {
+    return std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "*") or Scope.globMatch(tool, "bash");
+}
+
+test broadShell {
+    const t = std.testing;
+    try t.expect(broadShell(try parse(.allow, "bash")));
+    try t.expect(broadShell(try parse(.allow, "bash(*)")));
+    try t.expect(broadShell(try parse(.allow, "bash(python *)")));
+    try t.expect(broadShell(try parse(.allow, "bash(python3:*)")));
+    try t.expect(broadShell(try parse(.allow, "bash(timeout *)")));
+    try t.expect(broadShell(try parse(.allow, "bash(git *)")));
+    try t.expect(broadShell(try parse(.allow, "bash(npm run *)")));
+    try t.expect(broadShell(try parse(.allow, "bash(* --version)")));
+    try t.expect(!broadShell(try parse(.allow, "bash(npm test)")));
+    try t.expect(!broadShell(try parse(.allow, "bash(git status *)")));
+    try t.expect(!broadShell(try parse(.allow, "bash(zig build *)")));
+    try t.expect(!broadShell(try parse(.allow, "edit(*)")));
+}
+
 fn runsAnything(prefix: []const u8) bool {
     var it = std.mem.tokenizeAny(u8, prefix, " \t");
     const prog = std.fs.path.basename(it.next() orelse return true);

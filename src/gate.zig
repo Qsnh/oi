@@ -14,7 +14,8 @@ const Scope = @import("Scope.zig");
 const sandbox = @import("sandbox.zig");
 const rules = @import("rules.zig");
 
-pub const Decision = enum { allow, deny, ask };
+/// `review`: auto mode hands the call to the reviewer model (reviewer.zig).
+pub const Decision = enum { allow, deny, ask, review };
 
 pub const Verdict = struct {
     decision: Decision,
@@ -42,7 +43,7 @@ pub const ToolClass = enum {
     plugin,
 };
 
-/// Paths that are never readable by tools, even in auto mode.
+/// Paths that are never readable by tools, even in yolo mode.
 const sensitive_dirs = [_][]const u8{ ".ssh", ".aws", ".gnupg", ".config/gh", ".docker", ".kube", ".password-store", ".local/share/keyrings" };
 
 /// Decides a call made in scope `s`: hard limits first (credential
@@ -72,7 +73,10 @@ pub fn check(k: *Kernel, a: Allocator, s: *const Scope, class: ToolClass, name: 
             if (!try inRoots(a, s, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "{s} is outside the workspace write roots", .{abs}) };
             if (isSensitive(a, k.env, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "writing {s} is blocked by policy", .{abs}) };
             const summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, relToCwd(s.cwd, abs) });
-            return byRules(k, a, .{ .tool = name, .kind = .path, .subject = abs, .cwd = s.cwd, .home = home }, byMode(mode), summary, false);
+            // auto mode: edits in the write roots run, except to files that
+            // change how oi, git or the shell behave
+            const default: Decision = if (mode == .auto and !try isProtected(a, k.env, abs)) .allow else byMode(mode);
+            return byRules(k, a, .{ .tool = name, .kind = .path, .subject = abs, .cwd = s.cwd, .home = home }, default, summary, false);
         },
         .shell => {
             if (cfg.sandbox == .require and (!sandbox.available() or k.self_exe.len == 0)) {
@@ -103,7 +107,7 @@ pub fn check(k: *Kernel, a: Allocator, s: *const Scope, class: ToolClass, name: 
             const summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, util.firstLine(subject, 160) });
             // a GET has no side effects in the workspace: read-only agents
             // may fetch, but still with approval
-            const default: Decision = if (mode == .auto) .allow else .ask;
+            const default: Decision = if (mode == .read_only) .ask else byMode(mode);
             // allow rules refine ask mode; they never loosen read-only
             return byRules(k, a, .{ .tool = name, .kind = if (is_fetch) .url else .other, .subject = subject }, default, summary, mode == .read_only);
         },
@@ -115,7 +119,9 @@ pub fn check(k: *Kernel, a: Allocator, s: *const Scope, class: ToolClass, name: 
 /// from mattering (calls that are allowed anyway).
 fn byRules(k: *Kernel, a: Allocator, call: rules.Call, default: Decision, summary: []const u8, deny_ask_only: bool) Allocator.Error!Verdict {
     var v: Verdict = .{ .decision = default, .summary = summary };
-    if (try k.cfg.permissions.decide(a, call)) |r| switch (r.effect) {
+    const set = &k.cfg.permissions;
+    const rule = if (default == .review) try set.decideReviewed(a, call) else try set.decide(a, call);
+    if (rule) |r| switch (r.effect) {
         .deny => return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "denied by permission rule {s}", .{r.text}) },
         .ask => v.decision = .ask,
         .allow => if (!deny_ask_only) {
@@ -127,7 +133,46 @@ fn byRules(k: *Kernel, a: Allocator, call: rules.Call, default: Decision, summar
 }
 
 fn byMode(mode: config.PermissionMode) Decision {
-    return if (mode == .auto) .allow else .ask;
+    return switch (mode) {
+        .yolo => .allow,
+        .auto => .review,
+        .ask, .read_only => .ask,
+    };
+}
+
+/// Files whose contents change what oi, git or the shell will run: auto
+/// mode reviews edits to them even inside the write roots.
+pub fn isProtected(a: Allocator, env: *const std.process.Environ.Map, abs: []const u8) Allocator.Error!bool {
+    var it = std.mem.tokenizeAny(u8, abs, "/\\");
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".git") or std.mem.eql(u8, part, ".oi")) return true;
+    }
+    const home = util.homeDir(env);
+    if (home.len > 0) {
+        const oi_config = try util.configHome(a, env);
+        if (hasPathPrefix(abs, oi_config)) return true;
+        if (std.fs.path.dirname(oi_config)) |xdg| if (hasPathPrefix(abs, try util.join(a, &.{ xdg, "fish" }))) return true;
+        if (std.mem.eql(u8, std.fs.path.dirname(abs) orelse "", home)) {
+            const rc = [_][]const u8{ ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".gitconfig", ".npmrc", ".pypirc", ".netrc" };
+            const base = std.fs.path.basename(abs);
+            for (rc) |f| if (std.mem.eql(u8, base, f)) return true;
+        }
+    }
+    return false;
+}
+
+test isProtected {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HOME", "/home/u");
+    try std.testing.expect(try isProtected(a, &env, "/w/.git/hooks/pre-commit"));
+    try std.testing.expect(try isProtected(a, &env, "/w/.oi/config.json"));
+    try std.testing.expect(try isProtected(a, &env, "/home/u/.bashrc"));
+    try std.testing.expect(try isProtected(a, &env, "/home/u/.config/oi/config.json"));
+    try std.testing.expect(!try isProtected(a, &env, "/w/src/main.zig"));
+    try std.testing.expect(!try isProtected(a, &env, "/w/.github/workflows/ci.yml"));
 }
 
 pub fn inRoots(a: Allocator, s: *const Scope, abs: []const u8) Allocator.Error!bool {

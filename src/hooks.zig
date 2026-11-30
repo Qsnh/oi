@@ -163,7 +163,7 @@ const Run = struct {
 
     /// A hook from a project's shared config runs only once approved: by
     /// the user at the prompt, by one of the user's own `hook(<command>)`
-    /// (or bare `hook`) allow rules, or by auto mode the user chose. The
+    /// (or bare `hook`) allow rules, or by yolo mode the user chose. The
     /// project's own rules and permission_mode cannot approve its hooks.
     fn approve(r: *Run, h: config.HookSpec) void {
         const k = r.k;
@@ -187,7 +187,7 @@ const Run = struct {
             k.noticeFor(r.scope, "project hook not run in read-only mode: {s}", .{util.firstLine(h.command, 120)});
             return r.next();
         }
-        if (r.scope.mode() == .auto and !k.cfg.mode_from_project) return r.spawnHook(h);
+        if (r.scope.mode() == .yolo and k.cfg.mode_by_user) return r.spawnHook(h);
         const summary = std.fmt.allocPrint(a, "{s} hook (from .oi/config.json): {s}", .{ @tagName(h.event), util.firstLine(h.command, 160) }) catch "project hook";
         const st = k.gpa.create(Approval) catch return r.next();
         st.* = .{ .r = r, .h = h };
