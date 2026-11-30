@@ -340,6 +340,28 @@ out=$(SCRIPT=s4 run "$W" --yolo -p x 2>&1); rc=$?
 check "plaintext token in mcp.json rejected" '[ $rc -ne 0 ] && grep -q "plaintext credential" <<<"$out"' "$out"
 
 # ---------------------------------------------------------------------------
+section "M2 · secrets without an OS keychain (fallback file)"
+# a machine with no secret service: the keychain helpers exist but fail
+NOKC="$T/nokc"; mkdir -p "$NOKC"
+for tool in secret-tool security; do printf '#!/bin/sh\nexit 1\n' > "$NOKC/$tool"; chmod +x "$NOKC/$tool"; done
+FB="$XDG_DATA_HOME/oi/secrets.json"
+out=$(printf 'fb-secret-value-0123\n' | PATH="$NOKC:$PATH" timeout 30 "$OI" secret set e2e-fallback 2>&1); rc=$?
+check "oi secret set falls back to a file" '[ $rc -eq 0 ] && grep -qF "stored e2e-fallback in $FB" <<<"$out" && grep -q "fb-secret-value-0123" "$FB"' "$out"
+check "fallback file is private" '[ "$(stat -c %a "$FB" 2>/dev/null || stat -f %Lp "$FB")" = 600 ]'
+W="$T/w3b"; mkdir -p "$W/.oi"
+cat > "$W/.oi/mcp.json" <<EOF
+{"servers": {"echo": {"command": "python3", "args": ["-I", "$ROOT/tests/fixtures/mcp_echo.py"], "env": {"ECHO_API_TOKEN": {"keychain": "e2e-fallback"}}}}}
+EOF
+mock s4b <<EOF
+{"tools":[{"name":"mcp__echo__whoami","input":{}},{"name":"read","input":{"path":"$FB"}}]}
+{"text":"done"}
+EOF
+SCRIPT=s4b; out=$(PATH="$NOKC:$PATH" run "$W" --yolo -p "mcp" 2>&1)
+check "a keychain ref reads the fallback file" 'grep -q "token is \[REDACTED:" <<<"$out" && ! grep -q "fb-secret-value-0123" "$T/s4b.rec"' "$out"
+check "tools cannot read the fallback file" 'grep -qF "reading $FB is blocked by policy (credential store)" <<<"$out"' "$out"
+rm -f "$FB"
+
+# ---------------------------------------------------------------------------
 section "M3 · ACP over stdio"
 W="$T/w4"; mkdir -p "$W"
 mock s5 <<'EOF'

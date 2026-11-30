@@ -267,8 +267,8 @@ pub fn secret(arena: Allocator, io: Io, rest: []const []const u8) u8 {
     const data = r.interface.allocRemaining(arena, .limited(1 << 20)) catch return err("could not read stdin", .{});
     const v = std.mem.trimEnd(u8, data, "\r\n");
     if (v.len == 0) return err("empty secret", .{});
-    if (!oi.secrets.keychainSet(arena, io, rest[1], v)) return err("keychain write failed (is secret-tool / security available?)", .{});
-    std.debug.print("stored {s} in the OS keychain (service oi)\n", .{rest[1]});
+    if (!oi.secrets.keychainSet(arena, io, rest[1], v)) return err("could not store the secret: the OS keychain refused it and the fallback file is not writable", .{});
+    std.debug.print("stored {s} in {s}\n", .{ rest[1], oi.secrets.storeOf(arena, io, rest[1]) });
     return 0;
 }
 
@@ -297,10 +297,10 @@ pub fn providerStatus(a: Allocator, env: *const std.process.Environ.Map, p: *con
         if (util.getenv(env, p.api_key.env).len > 0) return .{ .connected = true, .how = p.api_key.env };
         return .{ .how = std.fmt.allocPrint(a, "config expects ${s}", .{p.api_key.env}) catch "" };
     }
-    if (p.api_key.keychain.len > 0 and contains(keyed, p.api_key.keychain)) return .{ .connected = true, .how = "keychain" };
+    if (p.api_key.keychain.len > 0 and contains(keyed, p.api_key.keychain)) return .{ .connected = true, .how = "stored key" };
     if (std.mem.eql(u8, p.id, "anthropic") and util.getenv(env, "ANTHROPIC_AUTH_TOKEN").len > 0) return .{ .connected = true, .how = "ANTHROPIC_AUTH_TOKEN" };
     for (p.env) |e| if (util.getenv(env, e).len > 0) return .{ .connected = true, .how = e };
-    if (contains(keyed, p.id)) return .{ .connected = true, .how = "keychain" };
+    if (contains(keyed, p.id)) return .{ .connected = true, .how = "stored key" };
     const opencode = std.mem.eql(u8, p.id, "opencode");
     if (!opencode and oi.llm.isLocalUrl(p.base_url)) return .{ .connected = true, .how = "local, no key needed" };
     if (opencode) return .{ .how = "free models work without a key" };

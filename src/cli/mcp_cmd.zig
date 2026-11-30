@@ -67,7 +67,8 @@ pub fn run(k: *Kernel, arena: Allocator, rest: []const []const u8) u8 {
             std.debug.print("oi: login failed: {s}\n", .{e});
             return 1;
         }
-        w.print("Logged in to {s}; tokens are stored in the OS keychain as mcp-oauth:{s}.\n", .{ args[0], args[0] }) catch {};
+        const item = std.fmt.allocPrint(arena, "mcp-oauth:{s}", .{args[0]}) catch "";
+        w.print("Logged in to {s}; tokens are stored in {s} as {s}.\n", .{ args[0], oi.secrets.storeOf(arena, k.io, item), item }) catch {};
         return 0;
     }
 

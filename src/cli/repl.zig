@@ -54,7 +54,7 @@ pub const list = [_]Command{
     .{ .name = "resume", .args = "[session]", .desc = "Resume a session from this directory", .noun = "Sessions", .choices = sessionChoices },
     .{ .name = "provider", .args = "[provider]", .desc = "Choose a provider and connect it with an API key", .noun = "Providers", .choices = providerChoices },
     .{ .name = "login", .args = "[codex|grok]", .desc = "Sign in with a ChatGPT or SuperGrok subscription", .noun = "Subscriptions", .choices = loginChoices },
-    .{ .name = "logout", .args = "[provider]", .desc = "Sign out of a subscription, or remove a provider's key from the OS keychain", .noun = "Sign-ins and stored keys", .choices = logoutChoices },
+    .{ .name = "logout", .args = "[provider]", .desc = "Sign out of a subscription, or remove a provider's stored key", .noun = "Sign-ins and stored keys", .choices = logoutChoices },
     .{ .name = "usage", .args = "[codex]", .desc = "Show your subscription's usage limits" },
     .{ .name = "model", .args = "[provider/model]", .desc = "Choose a model, or pass provider/model", .noun = "Models", .choices = modelChoices },
     .{ .name = "effort", .args = "[level]", .desc = "Set the reasoning effort for the current model", .noun = "Effort levels", .choices = effortChoices },
@@ -362,11 +362,12 @@ pub const Session = struct {
                 } else try w.print("not signed in to {s}\n", .{kind.info().name});
                 return false;
             }
+            const store = oi.secrets.storeOf(a, k.io, id);
             if (oi.secrets.keychainDelete(a, k.io, id)) {
                 s.keychainInvalidate();
                 k.creds.clearRetainingCapacity();
-                try w.print("removed the {s} key from the OS keychain\n", .{id});
-            } else try w.print("no {s} key in the OS keychain (keys from environment variables or config stay)\n", .{id});
+                try w.print("removed the {s} key from {s}\n", .{ id, store });
+            } else try w.print("no stored {s} key (keys from environment variables or config stay)\n", .{id});
         } else if (eql(u8, name, "model")) {
             if (arg.len == 0) {
                 const m = k.model;
@@ -487,7 +488,7 @@ pub const Session = struct {
         }
         var st = commands.providerStatus(a, k.env, pp, s.keychainCached());
         if (!st.connected and builtin.os.tag.isDarwin()) {
-            if (oi.secrets.keychainGet(a, k.io, pp.id) != null) st = .{ .connected = true, .how = "keychain" };
+            if (oi.secrets.keychainGet(a, k.io, pp.id) != null) st = .{ .connected = true, .how = "stored key" };
         }
         if (st.connected) {
             try w.print("{s} is connected via {s}\n", .{ name, st.how });
@@ -546,7 +547,7 @@ pub const Session = struct {
 
     pub fn keyHint(s: *Session, a: Allocator, id: []const u8) []const u8 {
         const p = s.k.catalog.get(id) orelse return "";
-        var hint = std.fmt.allocPrint(a, "stored in the OS keychain as \"{s}\"", .{p.id}) catch return "";
+        var hint = std.fmt.allocPrint(a, "stored in the OS keychain as \"{s}\" (or a private file without one)", .{p.id}) catch return "";
         if (p.env.len > 0) hint = std.fmt.allocPrint(a, "{s}; or set {s} instead", .{ hint, std.mem.join(a, " or ", p.env) catch "" }) catch hint;
         if (std.mem.eql(u8, p.id, "opencode")) hint = std.fmt.allocPrint(a, "{s} · free models work without one", .{hint}) catch hint;
         return hint;
@@ -564,12 +565,12 @@ pub const Session = struct {
         const name = s.providerName(id);
         if (!oi.secrets.keychainSet(a, k.io, id, key)) {
             const alt = if (p != null and p.?.env.len > 0) std.fmt.allocPrint(a, "; set {s} instead", .{p.?.env[0]}) catch "" else "";
-            w.print("could not write to the OS keychain (is secret-tool / security installed?){s}\n", .{alt}) catch {};
+            w.print("could not store the key: the OS keychain refused it and the fallback file is not writable{s}\n", .{alt}) catch {};
             return;
         }
         s.keychainInvalidate();
         k.creds.clearRetainingCapacity();
-        w.print("{s} connected · key stored in the OS keychain\n", .{name}) catch {};
+        w.print("{s} connected · key stored in {s}\n", .{ name, oi.secrets.storeOf(a, k.io, id) }) catch {};
         s.next_draft = std.fmt.allocPrint(k.arena.allocator(), "/model {s}/", .{id}) catch "";
     }
 };
@@ -638,7 +639,7 @@ fn logoutChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![
         if (s.k.catalog.get(acct)) |p| {
             try out.append(a, .{
                 .label = acct,
-                .desc = try std.fmt.allocPrint(a, "{s} · key stored in the OS keychain", .{if (p.name.len > 0) p.name else acct}),
+                .desc = try std.fmt.allocPrint(a, "{s} · stored key", .{if (p.name.len > 0) p.name else acct}),
                 .current = std.mem.eql(u8, acct, s.k.model.provider),
             });
         }

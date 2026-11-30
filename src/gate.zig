@@ -13,6 +13,7 @@ const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
 const sandbox = @import("sandbox.zig");
 const rules = @import("rules.zig");
+const secrets = @import("secrets.zig");
 
 /// `review`: auto mode hands the call to the reviewer model (reviewer.zig).
 pub const Decision = enum { allow, deny, ask, review };
@@ -217,6 +218,7 @@ pub fn extraWriteRoots(k: *Kernel, a: Allocator, s: *const Scope, input: json.Va
 /// store or oi's own config (`~`, `~/.config`, `/` and the like).
 fn coversGuarded(a: Allocator, env: *const std.process.Environ.Map, p: []const u8) Allocator.Error!bool {
     if (isSensitive(a, env, p)) return true;
+    for (secrets.storeFiles(a, env)) |f| if (f != null and hasPathPrefix(f.?, p)) return true;
     const home = util.homeDir(env);
     if (home.len == 0) return false;
     for (sensitive_dirs) |d| if (hasPathPrefix(try util.join(a, &.{ home, d }), p)) return true;
@@ -291,6 +293,8 @@ pub fn hasPathPrefix(p: []const u8, root_in: []const u8) bool {
 }
 
 pub fn isSensitive(a: Allocator, env: *const std.process.Environ.Map, abs: []const u8) bool {
+    // the stored secrets, and the temporary file they are rewritten through
+    for (secrets.storeFiles(a, env)) |f| if (f != null and std.mem.startsWith(u8, abs, f.?)) return true;
     const home = util.homeDir(env);
     if (home.len == 0) return false;
     for (sensitive_dirs) |d| {

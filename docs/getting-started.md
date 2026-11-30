@@ -18,7 +18,7 @@ oi updates itself once a day in the background. Run `oi update` to update now, o
 
 ## First run
 
-Run `oi`, type `/provider`, pick a provider and paste its API key. The key is stored in your OS keychain. Provider API key environment variables work too; see [Providers](providers.md).
+Run `oi`, type `/provider`, pick a provider and paste its API key. The key is stored in your OS keychain, or in a private file on a machine without one. Provider API key environment variables work too; see [Providers](providers.md).
 
 With a ChatGPT or Grok subscription, run `oi login codex` or `oi login grok` instead, then pick a `codex/` or `grok/` model.
 

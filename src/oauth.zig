@@ -502,7 +502,7 @@ pub fn login(k: *Kernel, a: Allocator, t: Target, w: *Io.Writer) ?[]const u8 {
         .{ "code_verifier", verifier },
         .{ "resource", d.resource },
     })) |e| return e;
-    if (!save(a, io, t.name, tokens)) return "cannot write the OS keychain (is secret-tool / security available?)";
+    if (!save(a, io, t.name, tokens)) return "cannot store the tokens (the OS keychain refused them and the fallback file is not writable)";
     return null;
 }
 
