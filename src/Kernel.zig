@@ -31,6 +31,10 @@ const scrubbedEnv = @import("secrets.zig").scrubbedEnv;
 const ReplayState = @import("replay.zig").State;
 pub const Scope = @import("Scope.zig");
 const subagent = @import("subagent.zig");
+const Shells = @import("shells.zig");
+const Commands = @import("commands.zig");
+const Skills = @import("skills.zig");
+const rules = @import("rules.zig");
 
 gpa: Allocator,
 io: Io,
@@ -63,7 +67,6 @@ cancel: Scope.Cancel = .{},
 /// run under when they name no session.
 scopes: std.ArrayList(*Scope) = .empty,
 base: *Scope = undefined,
-always_allow: std.StringHashMapUnmanaged(void) = .empty,
 asker: ?Asker = null,
 /// Approvals waiting for a client's answer.
 asks: std.ArrayList(PendingAsk) = .empty,
@@ -72,6 +75,13 @@ next_ask: u32 = 0,
 streams: std.ArrayList(StreamWatch) = .empty,
 /// Agent profiles and running sub-agents (subagent.zig).
 agents: subagent.Registry = .{},
+/// Background shells (shells.zig).
+shells: Shells.Registry = .{},
+/// Custom slash commands (commands.zig) and skills (skills.zig).
+commands: Commands.Registry = .{},
+skills: Skills.Registry = .{},
+/// Sessions whose session_start hooks ran in this process (gpa keys).
+started: std.StringHashMapUnmanaged(void) = .empty,
 
 sinks_mu: Io.Mutex = .init,
 sinks: std.ArrayList(Sink) = .empty,
@@ -188,6 +198,17 @@ pub const Ask = struct {
     /// bash: the command and the directory it runs in.
     command: []const u8 = "",
     cwd: []const u8 = "",
+    /// write / edit: the unified diff the call would make.
+    diff: []const u8 = "",
+    /// Rules an "always" answer saves (shown so the user knows what
+    /// "always" means), e.g. "bash(git status *)".
+    rules: []const []const u8 = &.{},
+};
+
+/// The optional parts of an approval request.
+pub const AskExtra = struct {
+    diff: []const u8 = "",
+    rules: []const []const u8 = &.{},
 };
 
 /// Asks the attached client to approve a tool call. Asynchronous: a client
@@ -298,14 +319,24 @@ pub const Extension = struct {
         resolve: *const fn (ptr: *anyopaque, name: []const u8) ?dispatch.Resolved,
         /// Runs a meta, plugin or MCP tool; `cont` receives the dispatch result.
         start: *const fn (ptr: *anyopaque, dc: dispatch.Ctx, tool: dispatch.Resolved, input: json.Value, cont: Cont) void,
-        /// Runs plugin `before_tool` hooks. Returns false when no hook is
-        /// registered (the caller proceeds synchronously); otherwise `cont`
-        /// later receives `{deny}` / `{input}` / nothing.
-        before_tool: *const fn (ptr: *anyopaque, dc: dispatch.Ctx, name: []const u8, input: json.Value, cont: Cont) bool,
+        /// True when a plugin registered a hook for this event (hooks.zig).
+        has_hook: *const fn (ptr: *anyopaque, event: []const u8) bool,
+        /// Runs the plugin hook chain for an event with a JSON payload.
+        /// Returns false when no hook is registered; otherwise `cont` later
+        /// receives the payload with every hook's answer merged in, or a
+        /// failure.
+        hook: *const fn (ptr: *anyopaque, event: []const u8, payload: json.Value, cont: Cont) bool,
         /// Plugin `before_model` hooks. Returns false when none is
         /// registered; otherwise `cont` later receives "" (unchanged), a
         /// payload whose `messages` replace the context, or a failure.
         transform_messages: *const fn (ptr: *anyopaque, sid: []const u8, msgs: json.Value, cont: Cont) bool,
+        /// `/mcp__server__prompt args`: fetches the MCP prompt. Returns
+        /// false when `name` is not an MCP prompt; otherwise `cont` later
+        /// receives a `context` event payload {"text", "blocks"?}.
+        mcp_prompt: *const fn (ptr: *anyopaque, name: []const u8, args: []const u8, cont: Cont) bool,
+        /// Lists commands contributed by extensions (MCP prompts) for client
+        /// menus; `cont` receives {"commands": [{"name","description","argument_hint"}]}.
+        list_commands: *const fn (ptr: *anyopaque, cont: Cont) void,
         /// Appends plugin prompt sections to the system prompt.
         extra_prompt: *const fn (ptr: *anyopaque, w: *Io.Writer) Io.Writer.Error!void,
         /// Appends the meta tools and activated plugin / MCP tools.
@@ -385,11 +416,20 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
     }
     k.setModel(cfg.model, diag) catch {
         if (k.mock == null) return error.OpenFailed;
-        k.model = .{ .provider = "mock", .id = "mock", .api = .anthropic_messages, .reasoning = true, .max_output = 64000 };
+        k.model = .{ .provider = "mock", .id = "mock", .api = .anthropic_messages, .reasoning = true, .max_output = 64000, .images = true };
     };
     k.base = try Scope.create(k, .{ .sid = "" });
     k.agents.loadProfiles(k);
+    k.commands.load(k);
+    k.skills.load(k);
     return k;
+}
+
+/// Reloads agent profiles, custom commands and skills from disk (`/reload`).
+pub fn reloadLibrary(k: *Kernel) void {
+    k.agents.loadProfiles(k);
+    k.commands.load(k);
+    k.skills.load(k);
 }
 
 pub fn close(k: *Kernel) void {
@@ -397,7 +437,14 @@ pub fn close(k: *Kernel) void {
     if (k.ext) |e| e.vtable.shutdown(e.ptr);
     k.ext = null;
     k.agents.deinit(k);
+    // background shells first: their readers run on the job group
+    k.shells.deinit(k);
     k.jobs.cancel(k.io);
+    k.commands.deinit(k);
+    k.skills.deinit(k);
+    var sit = k.started.keyIterator();
+    while (sit.next()) |key| k.gpa.free(key.*);
+    k.started.deinit(k.gpa);
     for (k.queue.items.items) |c| k.gpa.free(c.result.text);
     k.base.release();
     // scopes still alive here were leaked by an unfinished operation
@@ -414,7 +461,6 @@ pub fn close(k: *Kernel) void {
     k.http.deinit();
     k.child_env.deinit();
     k.sinks.deinit(k.gpa);
-    k.always_allow.deinit(k.gpa);
     k.queue.items.deinit(k.gpa);
     k.arena.deinit();
     k.gpa.destroy(k);
@@ -529,9 +575,9 @@ pub fn scopeOf(k: *Kernel, sid: []const u8) ?*Scope {
 // ---- approvals ----------------------------------------------------------------
 
 /// Asks the attached client to approve a call made in `s`; `cont` receives
-/// Result{text = "yes" | "always" | "no"} on the main thread. Without a
-/// client the answer is "no" at once.
-pub fn requestApproval(k: *Kernel, s: *Scope, tool: []const u8, summary: []const u8, call_id: []const u8, command: []const u8, cont: Cont) void {
+/// Result{text = "yes" | "always" | "no" | "none"} on the main thread.
+/// Without a client the answer is "none" at once.
+pub fn requestApproval(k: *Kernel, s: *Scope, tool: []const u8, summary: []const u8, call_id: []const u8, command: []const u8, extra: AskExtra, cont: Cont) void {
     const asker = k.asker orelse return k.complete(cont, .success("none"));
     k.next_ask += 1;
     const id = k.next_ask;
@@ -551,6 +597,8 @@ pub fn requestApproval(k: *Kernel, s: *Scope, tool: []const u8, summary: []const
         .call_id = call_id,
         .command = command,
         .cwd = s.cwd,
+        .diff = extra.diff,
+        .rules = extra.rules,
     });
 }
 
@@ -648,9 +696,23 @@ pub fn runningTurns(k: *const Kernel) usize {
     return n;
 }
 
-pub fn allowAlways(k: *Kernel, tool: []const u8) void {
-    const name = k.arena.allocator().dupe(u8, tool) catch return;
-    k.always_allow.put(k.gpa, name, {}) catch {};
+/// An "always allow" answer for a call made in directory `cwd`: the rules
+/// apply from now on (path rules anchored to `cwd`) and are saved to that
+/// project's entry in the user's projects.json.
+pub fn allowAlways(k: *Kernel, scratch: Allocator, cwd: []const u8, list: []const []const u8) void {
+    if (list.len == 0) return;
+    const ka = k.arena.allocator();
+    for (list) |text| {
+        const owned = rules.absolutize(ka, text, cwd) catch continue;
+        const r = rules.parse(.allow, owned) catch continue;
+        k.cfg.permissions.add(ka, r) catch {};
+    }
+    const path = config.addPermissionRules(scratch, k.io, k.env, cwd, list) catch |e| {
+        k.notice("", "could not save the rule to projects.json: {s}", .{@errorName(e)});
+        return;
+    };
+    const joined = std.mem.join(scratch, ", ", list) catch "";
+    k.notice("", "always allowing {s} (saved to {s})", .{ joined, path });
 }
 
 // ---- event loop -------------------------------------------------------------------

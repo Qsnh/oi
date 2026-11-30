@@ -12,6 +12,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json = @import("../json.zig");
 const llm = @import("../llm.zig");
+const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
 const Kernel = @import("../Kernel.zig");
 
@@ -69,11 +70,16 @@ fn textParts(a: Allocator, s: []const u8) Allocator.Error!json.Value {
     return arr;
 }
 
+fn inlineData(a: Allocator, img: media.Image) Allocator.Error!json.Value {
+    return json.object(a, .{ .inlineData = .{ .mimeType = img.media_type, .data = img.data } });
+}
+
 /// Canonical messages -> Gemini `contents`. Function responses name their
 /// call, which canonical tool_results don't carry: names are recovered
 /// from the preceding tool_use blocks.
-pub fn contents(a: Allocator, msgs: json.Value, m: catalog.Model) Allocator.Error!json.Value {
+pub fn contents(a: Allocator, msgs_in: json.Value, m: catalog.Model) Allocator.Error!json.Value {
     const src = try m.src(a);
+    const msgs = if (m.images) msgs_in else try media.withoutImages(a, msgs_in);
     var out = json.emptyArray(a);
     // tool_use id -> function name / Gemini call id
     var names: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -113,8 +119,13 @@ pub fn contents(a: Allocator, msgs: json.Value, m: catalog.Model) Allocator.Erro
                     .id = gem_ids.get(id),
                     .response = resp,
                 } });
+            } else if (eql(u8, t, "image")) blk: {
+                const img = media.ofBlock(blk) orelse continue;
+                break :blk try inlineData(a, img);
             } else continue;
             try json.push(&parts, p);
+            // images a tool returned follow its response as inline data
+            if (eql(u8, t, "tool_result")) for (json.arr(blk, "images")) |iv| if (media.fromJson(iv)) |img| try json.push(&parts, try inlineData(a, img));
         }
         if (json.items(parts).len == 0) continue;
         try json.push(&out, try json.object(a, .{ .role = if (eql(u8, role, "assistant")) "model" else "user", .parts = parts }));

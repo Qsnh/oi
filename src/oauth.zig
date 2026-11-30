@@ -1,0 +1,639 @@
+//! OAuth 2.1 for remote MCP servers (MCP authorization, 2025-06-18).
+//!
+//!  * Discovery: the 401's `WWW-Authenticate: Bearer resource_metadata=…`
+//!    (or /.well-known/oauth-protected-resource at the server's origin,
+//!    path-aware first) gives the protected-resource metadata (RFC 9728),
+//!    whose `authorization_servers[0]` gives the authorization-server
+//!    metadata (RFC 8414, falling back to OpenID discovery).
+//!  * Client: a configured `client_id`, else dynamic registration
+//!    (RFC 7591) as a public client.
+//!  * Authorization code + PKCE (S256) through a loopback redirect
+//!    (http://127.0.0.1:<port>/callback), with `state` and the RFC 8707
+//!    `resource` parameter. The browser flow runs only from `oi mcp login`.
+//!  * Tokens and the client registration live in the OS keychain as item
+//!    `mcp-oauth:<server>`; sessions refresh them when they expire or a
+//!    server answers 401.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const json = @import("json.zig");
+const util = @import("util.zig");
+const secrets = @import("secrets.zig");
+const Kernel = @import("Kernel.zig");
+const mhttp = @import("plane/mcp_http.zig");
+
+const metadata_timeout_ms = 15_000;
+const token_timeout_ms = 30_000;
+const callback_timeout_ms = 5 * 60_000;
+
+/// What a session needs to authorize requests; stored as JSON.
+pub const Tokens = struct {
+    access_token: []const u8 = "",
+    refresh_token: []const u8 = "",
+    /// Unix seconds; 0 when the server gave no lifetime.
+    expires_at: i64 = 0,
+    client_id: []const u8 = "",
+    client_secret: []const u8 = "",
+    /// token_endpoint_auth_method: none | client_secret_post | client_secret_basic
+    auth_method: []const u8 = "",
+    token_endpoint: []const u8 = "",
+    issuer: []const u8 = "",
+    resource: []const u8 = "",
+    scope: []const u8 = "",
+
+    pub fn parse(a: Allocator, text: []const u8) ?Tokens {
+        const v = json.parseOrNull(a, text) orelse return null;
+        if (v != .object) return null;
+        return .{
+            .access_token = json.str(v, "access_token"),
+            .refresh_token = json.str(v, "refresh_token"),
+            .expires_at = json.int(v, "expires_at"),
+            .client_id = json.str(v, "client_id"),
+            .client_secret = json.str(v, "client_secret"),
+            .auth_method = json.str(v, "auth_method"),
+            .token_endpoint = json.str(v, "token_endpoint"),
+            .issuer = json.str(v, "issuer"),
+            .resource = json.str(v, "resource"),
+            .scope = json.str(v, "scope"),
+        };
+    }
+
+    pub fn toJson(t: Tokens, a: Allocator) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{{\"access_token\":{f},\"refresh_token\":{f},\"expires_at\":{d},\"client_id\":{f},\"client_secret\":{f},\"auth_method\":{f},\"token_endpoint\":{f},\"issuer\":{f},\"resource\":{f},\"scope\":{f}}}", .{
+            json.fmtString(t.access_token),   json.fmtString(t.refresh_token), t.expires_at,
+            json.fmtString(t.client_id),      json.fmtString(t.client_secret), json.fmtString(t.auth_method),
+            json.fmtString(t.token_endpoint), json.fmtString(t.issuer),        json.fmtString(t.resource),
+            json.fmtString(t.scope),
+        });
+    }
+
+    /// True when the access token is (about to be) past its lifetime.
+    pub fn expired(t: Tokens, now_s: i64) bool {
+        return t.access_token.len == 0 or (t.expires_at != 0 and now_s + 30 >= t.expires_at);
+    }
+};
+
+pub fn nowS(io: Io) i64 {
+    return @divTrunc(util.nowNs(io), std.time.ns_per_s);
+}
+
+/// The keychain item holding a server's tokens.
+pub fn itemName(a: Allocator, server: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "mcp-oauth:{s}", .{server});
+}
+
+pub fn load(a: Allocator, io: Io, server: []const u8) ?Tokens {
+    const item = itemName(a, server) catch return null;
+    const text = secrets.keychainGet(a, io, item) orelse return null;
+    const t = Tokens.parse(a, text) orelse return null;
+    return if (t.access_token.len > 0 or t.refresh_token.len > 0) t else null;
+}
+
+pub fn save(a: Allocator, io: Io, server: []const u8, t: Tokens) bool {
+    const item = itemName(a, server) catch return false;
+    return secrets.keychainSet(a, io, item, t.toJson(a) catch return false);
+}
+
+pub fn remove(a: Allocator, io: Io, server: []const u8) bool {
+    const item = itemName(a, server) catch return false;
+    return secrets.keychainDelete(a, io, item);
+}
+
+// ---- refresh ------------------------------------------------------------------------
+
+/// Trades the refresh token for a new access token, updating `t` (strings
+/// in `a`). Returns an error message or null.
+pub fn refresh(k: *Kernel, a: Allocator, t: *Tokens) ?[]const u8 {
+    if (t.refresh_token.len == 0) return "no refresh token";
+    if (t.token_endpoint.len == 0) return "no token endpoint recorded";
+    return tokenRequest(k, a, t, &.{
+        .{ "grant_type", "refresh_token" },
+        .{ "refresh_token", t.refresh_token },
+        .{ "resource", t.resource },
+    });
+}
+
+/// POSTs a token request (client authentication per `t.auth_method`) and
+/// applies the response to `t`.
+fn tokenRequest(k: *Kernel, a: Allocator, t: *Tokens, pairs: []const [2][]const u8) ?[]const u8 {
+    var all: std.ArrayList([2][]const u8) = .empty;
+    all.appendSlice(a, pairs) catch return "out of memory";
+    var headers: std.ArrayList(mhttp.Header) = .empty;
+    const basic = std.mem.eql(u8, t.auth_method, "client_secret_basic") and t.client_secret.len > 0;
+    if (basic) {
+        // RFC 6749 §2.3.1: form-encode both parts, then base64
+        var raw: std.ArrayList(u8) = .empty;
+        mhttp.formEscape(&raw, a, t.client_id) catch return "out of memory";
+        raw.append(a, ':') catch return "out of memory";
+        mhttp.formEscape(&raw, a, t.client_secret) catch return "out of memory";
+        const enc = a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.items.len)) catch return "out of memory";
+        const value = std.fmt.allocPrint(a, "Basic {s}", .{std.base64.standard.Encoder.encode(enc, raw.items)}) catch return "out of memory";
+        headers.append(a, .{ .name = "authorization", .value = value }) catch return "out of memory";
+    } else {
+        all.append(a, .{ "client_id", t.client_id }) catch return "out of memory";
+        if (t.client_secret.len > 0) all.append(a, .{ "client_secret", t.client_secret }) catch return "out of memory";
+    }
+    const body = mhttp.form(a, all.items) catch return "out of memory";
+    const r = mhttp.fetch(k, a, .{
+        .url = t.token_endpoint,
+        .headers = headers.items,
+        .body = body,
+        .content_type = "application/x-www-form-urlencoded",
+        .timeout_ms = token_timeout_ms,
+    });
+    if (r.net_err.len > 0) return std.fmt.allocPrint(a, "token endpoint: {s}", .{r.net_err}) catch "token request failed";
+    const v = json.parseOrNull(a, r.body) orelse json.emptyObject();
+    if (!r.ok()) {
+        const e = json.str(v, "error");
+        if (e.len > 0) return std.fmt.allocPrint(a, "token endpoint: {s}{s}{s}", .{ e, if (json.str(v, "error_description").len > 0) ": " else "", json.str(v, "error_description") }) catch "token request failed";
+        return std.fmt.allocPrint(a, "token endpoint: {s}", .{r.describe(a)}) catch "token request failed";
+    }
+    return applyTokenResponse(t, v, nowS(k.io));
+}
+
+fn applyTokenResponse(t: *Tokens, v: json.Value, now_s: i64) ?[]const u8 {
+    const access = json.str(v, "access_token");
+    if (access.len == 0) return "token endpoint returned no access_token";
+    const tt = json.str(v, "token_type");
+    if (tt.len > 0 and !std.ascii.eqlIgnoreCase(tt, "bearer")) return "token endpoint returned a non-Bearer token";
+    t.access_token = access;
+    const ttl = json.int(v, "expires_in");
+    t.expires_at = if (ttl > 0) now_s + ttl else 0;
+    // a refresh response may omit the refresh token: keep the old one
+    if (json.str(v, "refresh_token").len > 0) t.refresh_token = json.str(v, "refresh_token");
+    if (json.str(v, "scope").len > 0) t.scope = json.str(v, "scope");
+    return null;
+}
+
+// ---- discovery ----------------------------------------------------------------------
+
+/// One auth-param of a `WWW-Authenticate: Bearer k="v", …` header ("" when
+/// absent). Borrowed from `header`.
+pub fn authParam(header: []const u8, name: []const u8) []const u8 {
+    var i: usize = 0;
+    // skip the scheme
+    while (i < header.len and header[i] != ' ') i += 1;
+    while (i < header.len) {
+        while (i < header.len and (header[i] == ' ' or header[i] == ',' or header[i] == '\t')) i += 1;
+        const ks = i;
+        while (i < header.len and header[i] != '=' and header[i] != ',' and header[i] != ' ') i += 1;
+        const key = header[ks..i];
+        if (i >= header.len or header[i] != '=') continue;
+        i += 1;
+        var value: []const u8 = "";
+        if (i < header.len and header[i] == '"') {
+            i += 1;
+            const vs = i;
+            while (i < header.len and header[i] != '"') : (i += 1) {
+                if (header[i] == '\\') i += 1;
+            }
+            value = header[vs..@min(i, header.len)];
+            i += 1;
+        } else {
+            const vs = i;
+            while (i < header.len and header[i] != ',' and header[i] != ' ') i += 1;
+            value = header[vs..i];
+        }
+        if (std.ascii.eqlIgnoreCase(key, name)) return value;
+    }
+    return "";
+}
+
+const UrlParts = struct { origin: []const u8, path: []const u8 };
+
+/// "https://h:1/a/b?q#f" -> ("https://h:1", "/a/b"); the path loses a
+/// trailing slash.
+fn splitUrl(url: []const u8) ?UrlParts {
+    const sep = std.mem.find(u8, url, "://") orelse return null;
+    const rest = url[sep + 3 ..];
+    const end = std.mem.findAny(u8, rest, "?#") orelse rest.len;
+    const host_end = std.mem.findScalar(u8, rest[0..end], '/') orelse end;
+    var path = rest[host_end..end];
+    while (path.len > 0 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
+    return .{ .origin = url[0 .. sep + 3 + host_end], .path = path };
+}
+
+pub fn origin(url: []const u8) []const u8 {
+    return if (splitUrl(url)) |p| p.origin else url;
+}
+
+/// Where protected-resource metadata may live (RFC 9728 §3.1), path-aware first.
+pub fn resourceMetadataUrls(a: Allocator, server_url: []const u8) Allocator.Error![]const []const u8 {
+    const p = splitUrl(server_url) orelse return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    const wk = "/.well-known/oauth-protected-resource";
+    if (p.path.len > 0) try out.append(a, try std.fmt.allocPrint(a, "{s}{s}{s}", .{ p.origin, wk, p.path }));
+    try out.append(a, try std.fmt.allocPrint(a, "{s}{s}", .{ p.origin, wk }));
+    return out.items;
+}
+
+/// Where authorization-server metadata may live for an issuer (RFC 8414
+/// §3.1, then OpenID Connect Discovery in both placements).
+pub fn authServerMetadataUrls(a: Allocator, issuer: []const u8) Allocator.Error![]const []const u8 {
+    const p = splitUrl(issuer) orelse return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    if (p.path.len > 0) {
+        try out.append(a, try std.fmt.allocPrint(a, "{s}/.well-known/oauth-authorization-server{s}", .{ p.origin, p.path }));
+        try out.append(a, try std.fmt.allocPrint(a, "{s}/.well-known/openid-configuration{s}", .{ p.origin, p.path }));
+        try out.append(a, try std.fmt.allocPrint(a, "{s}{s}/.well-known/openid-configuration", .{ p.origin, p.path }));
+    } else {
+        try out.append(a, try std.fmt.allocPrint(a, "{s}/.well-known/oauth-authorization-server", .{p.origin}));
+        try out.append(a, try std.fmt.allocPrint(a, "{s}/.well-known/openid-configuration", .{p.origin}));
+    }
+    return out.items;
+}
+
+pub const Discovery = struct {
+    /// RFC 8707 resource indicator: the MCP server's canonical URL.
+    resource: []const u8,
+    issuer: []const u8,
+    authorization_endpoint: []const u8,
+    token_endpoint: []const u8,
+    registration_endpoint: []const u8 = "",
+    /// Space-separated scopes to request ("" for none).
+    scopes: []const u8 = "",
+    /// token_endpoint_auth_methods_supported (may be .null).
+    auth_methods: json.Value = .null,
+};
+
+fn Outcome(comptime T: type) type {
+    return union(enum) { ok: T, err: []const u8 };
+}
+
+fn getJson(k: *Kernel, a: Allocator, url: []const u8) ?json.Value {
+    const r = mhttp.fetch(k, a, .{ .method = .GET, .url = url, .timeout_ms = metadata_timeout_ms });
+    if (!r.ok()) return null;
+    const v = json.parseOrNull(a, r.body) orelse return null;
+    return if (v == .object) v else null;
+}
+
+fn sameUrl(x: []const u8, y: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trimEnd(u8, x, "/"), std.mem.trimEnd(u8, y, "/"));
+}
+
+/// The canonical resource URI: lowercase scheme and host, no fragment.
+pub fn canonicalResource(a: Allocator, url: []const u8) Allocator.Error![]const u8 {
+    const p = splitUrl(url) orelse return url;
+    const frag = std.mem.findScalar(u8, url, '#') orelse url.len;
+    const lower = try std.ascii.allocLowerString(a, p.origin);
+    return std.fmt.allocPrint(a, "{s}{s}", .{ lower, url[p.origin.len..frag] });
+}
+
+/// Finds the authorization server for an MCP server that answered 401.
+pub fn discover(k: *Kernel, a: Allocator, server_url: []const u8, www_authenticate: []const u8) Outcome(Discovery) {
+    var prm: ?json.Value = null;
+    const hinted = authParam(www_authenticate, "resource_metadata");
+    if (hinted.len > 0) prm = getJson(k, a, hinted);
+    if (prm == null) {
+        const urls = resourceMetadataUrls(a, server_url) catch return .{ .err = "out of memory" };
+        for (urls) |u| {
+            prm = getJson(k, a, u) orelse continue;
+            break;
+        }
+    }
+    var d: Discovery = .{
+        .resource = canonicalResource(a, server_url) catch server_url,
+        .issuer = origin(server_url),
+        .authorization_endpoint = "",
+        .token_endpoint = "",
+    };
+    if (prm) |m| {
+        if (json.str(m, "resource").len > 0) d.resource = json.str(m, "resource");
+        const servers = json.arr(m, "authorization_servers");
+        if (servers.len > 0) if (json.asStr(servers[0])) |s| {
+            d.issuer = s;
+        };
+        var scopes: std.ArrayList(u8) = .empty;
+        for (json.arr(m, "scopes_supported")) |x| if (json.asStr(x)) |s| {
+            if (scopes.items.len > 0) scopes.append(a, ' ') catch {};
+            scopes.appendSlice(a, s) catch {};
+        };
+        d.scopes = scopes.items;
+    }
+    const challenged = authParam(www_authenticate, "scope");
+    if (challenged.len > 0) d.scopes = challenged;
+
+    const as_urls = authServerMetadataUrls(a, d.issuer) catch return .{ .err = "out of memory" };
+    var asm_: ?json.Value = null;
+    for (as_urls) |u| {
+        asm_ = getJson(k, a, u) orelse continue;
+        break;
+    }
+    if (asm_) |m| {
+        const iss = json.str(m, "issuer");
+        if (iss.len > 0 and !sameUrl(iss, d.issuer)) {
+            return .{ .err = std.fmt.allocPrint(a, "authorization server metadata names issuer {s}, expected {s}", .{ iss, d.issuer }) catch "issuer mismatch" };
+        }
+        d.authorization_endpoint = json.str(m, "authorization_endpoint");
+        d.token_endpoint = json.str(m, "token_endpoint");
+        d.registration_endpoint = json.str(m, "registration_endpoint");
+        d.auth_methods = json.get(m, "token_endpoint_auth_methods_supported") orelse .null;
+        const methods = json.arr(m, "code_challenge_methods_supported");
+        if (methods.len > 0) {
+            const s256 = for (methods) |x| {
+                if (std.mem.eql(u8, json.asStr(x) orelse "", "S256")) break true;
+            } else false;
+            if (!s256) return .{ .err = "the authorization server does not support PKCE with S256" };
+        }
+        if (d.scopes.len == 0 and prm == null) {
+            var scopes: std.ArrayList(u8) = .empty;
+            for (json.arr(m, "scopes_supported")) |x| if (json.asStr(x)) |s| {
+                if (scopes.items.len > 0) scopes.append(a, ' ') catch {};
+                scopes.appendSlice(a, s) catch {};
+            };
+            d.scopes = scopes.items;
+        }
+    } else if (prm == null) {
+        // 2025-03-26 servers without metadata: default endpoints at the origin
+        const o = origin(server_url);
+        d.authorization_endpoint = std.fmt.allocPrint(a, "{s}/authorize", .{o}) catch return .{ .err = "out of memory" };
+        d.token_endpoint = std.fmt.allocPrint(a, "{s}/token", .{o}) catch return .{ .err = "out of memory" };
+        d.registration_endpoint = std.fmt.allocPrint(a, "{s}/register", .{o}) catch return .{ .err = "out of memory" };
+    } else {
+        return .{ .err = std.fmt.allocPrint(a, "no authorization server metadata for {s}", .{d.issuer}) catch "no authorization server metadata" };
+    }
+    if (d.authorization_endpoint.len == 0 or d.token_endpoint.len == 0) return .{ .err = "authorization server metadata lacks authorization_endpoint or token_endpoint" };
+    return .{ .ok = d };
+}
+
+// ---- client registration ------------------------------------------------------------
+
+const Client = struct { id: []const u8, secret: []const u8 = "", auth_method: []const u8 = "none" };
+
+/// RFC 7591 dynamic registration as a public client.
+fn register(k: *Kernel, a: Allocator, d: Discovery, redirect_uri: []const u8) Outcome(Client) {
+    if (d.registration_endpoint.len == 0) return .{ .err = "the authorization server does not support dynamic client registration; set \"oauth\": {\"client_id\": ...} in mcp.json" };
+    var body: std.ArrayList(u8) = .empty;
+    body.print(a, "{{\"client_name\":\"oi\",\"redirect_uris\":[{f}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"", .{json.fmtString(redirect_uri)}) catch return .{ .err = "out of memory" };
+    if (d.scopes.len > 0) body.print(a, ",\"scope\":{f}", .{json.fmtString(d.scopes)}) catch return .{ .err = "out of memory" };
+    body.append(a, '}') catch return .{ .err = "out of memory" };
+    const r = mhttp.fetch(k, a, .{ .url = d.registration_endpoint, .body = body.items, .timeout_ms = token_timeout_ms });
+    if (!r.ok()) return .{ .err = std.fmt.allocPrint(a, "client registration failed: {s}", .{r.describe(a)}) catch "client registration failed" };
+    const v = json.parseOrNull(a, r.body) orelse return .{ .err = "client registration returned invalid JSON" };
+    const id = json.str(v, "client_id");
+    if (id.len == 0) return .{ .err = "client registration returned no client_id" };
+    const secret = json.str(v, "client_secret");
+    var method = json.str(v, "token_endpoint_auth_method");
+    if (method.len == 0) method = if (secret.len > 0) "client_secret_basic" else "none";
+    return .{ .ok = .{ .id = id, .secret = secret, .auth_method = method } };
+}
+
+/// How a configured confidential client authenticates at the token endpoint.
+fn configuredAuthMethod(d: Discovery, has_secret: bool) []const u8 {
+    if (!has_secret) return "none";
+    var post = false;
+    var basic = false;
+    for (json.items(d.auth_methods)) |x| {
+        const m = json.asStr(x) orelse continue;
+        if (std.mem.eql(u8, m, "client_secret_post")) post = true;
+        if (std.mem.eql(u8, m, "client_secret_basic")) basic = true;
+    }
+    // RFC 8414: an absent list means client_secret_basic
+    return if (post or !basic and d.auth_methods != .null) "client_secret_post" else "client_secret_basic";
+}
+
+// ---- PKCE ---------------------------------------------------------------------------
+
+/// base64url(SHA-256(verifier)) without padding (RFC 7636 §4.2).
+pub fn challengeS256(verifier: []const u8, out: *[43]u8) []const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
+    return std.base64.url_safe_no_pad.Encoder.encode(out, &digest);
+}
+
+/// 43 random URL-safe characters.
+fn randomToken(io: Io, out: *[43]u8) []const u8 {
+    var raw: [32]u8 = undefined;
+    io.random(&raw);
+    return std.base64.url_safe_no_pad.Encoder.encode(out, &raw);
+}
+
+pub fn authorizeUrl(a: Allocator, d: Discovery, client_id: []const u8, redirect_uri: []const u8, state: []const u8, challenge: []const u8) Allocator.Error![]const u8 {
+    const q = try mhttp.form(a, &.{
+        .{ "response_type", "code" },
+        .{ "client_id", client_id },
+        .{ "redirect_uri", redirect_uri },
+        .{ "code_challenge", challenge },
+        .{ "code_challenge_method", "S256" },
+        .{ "state", state },
+        .{ "resource", d.resource },
+        .{ "scope", d.scopes },
+    });
+    const sep: []const u8 = if (std.mem.findScalar(u8, d.authorization_endpoint, '?') != null) "&" else "?";
+    return std.fmt.allocPrint(a, "{s}{s}{s}", .{ d.authorization_endpoint, sep, q });
+}
+
+// ---- the login flow (CLI only) ------------------------------------------------------
+
+pub const Target = struct {
+    name: []const u8,
+    url: []const u8,
+    /// Static headers the server is configured with (sent on the probe).
+    headers: []const mhttp.Header = &.{},
+    client_id: []const u8 = "",
+    client_secret: []const u8 = "",
+    /// Space-separated; overrides what discovery suggests.
+    scopes: []const u8 = "",
+    redirect_port: u16 = 0,
+};
+
+/// Runs the browser flow and stores the tokens. Prints the authorization
+/// URL to `w` (flushed). Returns an error message or null.
+pub fn login(k: *Kernel, a: Allocator, t: Target, w: *Io.Writer) ?[]const u8 {
+    const io = k.io;
+    // probe: a 401 carries the resource metadata hint
+    const probe = mhttp.fetch(k, a, .{
+        .url = t.url,
+        .headers = t.headers,
+        .accept = "application/json, text/event-stream",
+        .body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"oi\",\"version\":\"login\"}}}",
+        .timeout_ms = metadata_timeout_ms,
+    });
+    if (probe.net_err.len > 0) return std.fmt.allocPrint(a, "cannot reach {s}: {s}", .{ t.url, probe.net_err }) catch "cannot reach the server";
+    var d = switch (discover(k, a, t.url, probe.www_authenticate)) {
+        .ok => |x| x,
+        .err => |e| return e,
+    };
+    if (t.scopes.len > 0) d.scopes = t.scopes;
+
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(t.redirect_port) };
+    var listener = addr.listen(io, .{ .reuse_address = true }) catch |e|
+        return std.fmt.allocPrint(a, "cannot listen on 127.0.0.1:{d}: {s}", .{ t.redirect_port, @errorName(e) }) catch "cannot listen";
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    const redirect_uri = std.fmt.allocPrint(a, "http://127.0.0.1:{d}/callback", .{port}) catch return "out of memory";
+
+    var tokens: Tokens = .{ .token_endpoint = d.token_endpoint, .issuer = d.issuer, .resource = d.resource, .scope = d.scopes };
+    if (t.client_id.len > 0) {
+        tokens.client_id = t.client_id;
+        tokens.client_secret = t.client_secret;
+        tokens.auth_method = configuredAuthMethod(d, t.client_secret.len > 0);
+    } else switch (register(k, a, d, redirect_uri)) {
+        .ok => |c| {
+            tokens.client_id = c.id;
+            tokens.client_secret = c.secret;
+            tokens.auth_method = c.auth_method;
+        },
+        .err => |e| return e,
+    }
+
+    var vbuf: [43]u8 = undefined;
+    var sbuf: [43]u8 = undefined;
+    var cbuf: [43]u8 = undefined;
+    const verifier = randomToken(io, &vbuf);
+    const state = randomToken(io, &sbuf);
+    const url = authorizeUrl(a, d, tokens.client_id, redirect_uri, state, challengeS256(verifier, &cbuf)) catch return "out of memory";
+
+    w.print("Open this URL to authorize oi for MCP server {s}:\n\n  {s}\n\nWaiting for the browser to redirect to {s} ...\n", .{ t.name, url, redirect_uri }) catch {};
+    w.flush() catch {};
+    if (util.getenv(k.env, "OI_NO_BROWSER").len == 0) openBrowser(io, url);
+
+    const code = switch (awaitCallback(io, a, &listener, state)) {
+        .ok => |c| c,
+        .err => |e| return e,
+    };
+    if (tokenRequest(k, a, &tokens, &.{
+        .{ "grant_type", "authorization_code" },
+        .{ "code", code },
+        .{ "redirect_uri", redirect_uri },
+        .{ "code_verifier", verifier },
+        .{ "resource", d.resource },
+    })) |e| return e;
+    if (!save(a, io, t.name, tokens)) return "cannot write the OS keychain (is secret-tool / security available?)";
+    return null;
+}
+
+/// Opens `url` in the default browser, best effort, without waiting.
+fn openBrowser(io: Io, url: []const u8) void {
+    const argv: []const []const u8 = switch (builtin.os.tag) {
+        .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
+        .macos => &.{ "open", url },
+        else => &.{ "xdg-open", url },
+    };
+    _ = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch {};
+}
+
+fn awaitCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8) Outcome([]const u8) {
+    const U = union(enum) { got: Outcome([]const u8), timer: Io.Cancelable!void };
+    var buf: [2]U = undefined;
+    var sel: Io.Select(U) = .init(io, &buf);
+    sel.concurrent(.got, acceptCallback, .{ io, a, listener, state }) catch return acceptCallback(io, a, listener, state);
+    sel.concurrent(.timer, Io.sleep, .{ io, Io.Duration.fromMilliseconds(callback_timeout_ms), .awake }) catch {};
+    const first = sel.await() catch {
+        sel.cancelDiscard();
+        return .{ .err = "cancelled" };
+    };
+    sel.cancelDiscard();
+    return switch (first) {
+        .got => |o| o,
+        .timer => .{ .err = "timed out waiting for the authorization redirect" },
+    };
+}
+
+fn acceptCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8) Outcome([]const u8) {
+    while (true) {
+        const stream = listener.accept(io) catch |e| switch (e) {
+            error.Canceled => return .{ .err = "cancelled" },
+            else => continue,
+        };
+        defer stream.close(io);
+        var in_buf: [16 * 1024]u8 = undefined;
+        var out_buf: [4 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &in_buf);
+        var sw = stream.writer(io, &out_buf);
+        var hs = std.http.Server.init(&sr.interface, &sw.interface);
+        var request = hs.receiveHead() catch continue;
+        const target = a.dupe(u8, request.head.target) catch return .{ .err = "out of memory" };
+        const q = std.mem.findScalar(u8, target, '?');
+        const path = if (q) |i| target[0..i] else target;
+        const query = if (q) |i| target[i + 1 ..] else "";
+        if (!std.mem.eql(u8, path, "/callback")) {
+            request.respond("not found\n", .{ .status = .not_found, .keep_alive = false }) catch {};
+            continue;
+        }
+        const got_state = mhttp.queryValue(a, query, "state") catch "";
+        const err = mhttp.queryValue(a, query, "error") catch "";
+        const code = mhttp.queryValue(a, query, "code") catch "";
+        const html_ok = "<!doctype html><title>oi</title><p>oi is authorized. You can close this window.</p>\n";
+        const html_bad = "<!doctype html><title>oi</title><p>Authorization failed. See the terminal.</p>\n";
+        const headers: []const std.http.Header = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }};
+        if (!std.mem.eql(u8, got_state, state)) {
+            request.respond(html_bad, .{ .status = .bad_request, .keep_alive = false, .extra_headers = headers }) catch {};
+            return .{ .err = "the authorization redirect carried the wrong state (possible CSRF); try again" };
+        }
+        if (err.len > 0 or code.len == 0) {
+            request.respond(html_bad, .{ .status = .bad_request, .keep_alive = false, .extra_headers = headers }) catch {};
+            const desc = mhttp.queryValue(a, query, "error_description") catch "";
+            return .{ .err = std.fmt.allocPrint(a, "authorization denied: {s}{s}{s}", .{ if (err.len > 0) err else "no code", if (desc.len > 0) ": " else "", desc }) catch "authorization denied" };
+        }
+        request.respond(html_ok, .{ .keep_alive = false, .extra_headers = headers }) catch {};
+        return .{ .ok = code };
+    }
+}
+
+// ---- tests --------------------------------------------------------------------------
+
+test challengeS256 {
+    // RFC 7636 appendix B
+    var buf: [43]u8 = undefined;
+    try std.testing.expectEqualStrings("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", challengeS256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", &buf));
+}
+
+test authParam {
+    const h = "Bearer error=\"invalid_token\", resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\", scope=\"files:read files:write\"";
+    try std.testing.expectEqualStrings("https://mcp.example.com/.well-known/oauth-protected-resource/mcp", authParam(h, "resource_metadata"));
+    try std.testing.expectEqualStrings("files:read files:write", authParam(h, "scope"));
+    try std.testing.expectEqualStrings("invalid_token", authParam(h, "error"));
+    try std.testing.expectEqualStrings("", authParam(h, "realm"));
+    try std.testing.expectEqualStrings("x", authParam("Bearer realm=x,scope=y", "realm"));
+    try std.testing.expectEqualStrings("y", authParam("Bearer realm=x,scope=y", "scope"));
+    try std.testing.expectEqualStrings("", authParam("Bearer", "scope"));
+}
+
+test "metadata urls" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prm = try resourceMetadataUrls(a, "https://mcp.example.com/public/mcp/?x=1#f");
+    try std.testing.expectEqual(@as(usize, 2), prm.len);
+    try std.testing.expectEqualStrings("https://mcp.example.com/.well-known/oauth-protected-resource/public/mcp", prm[0]);
+    try std.testing.expectEqualStrings("https://mcp.example.com/.well-known/oauth-protected-resource", prm[1]);
+    const root = try resourceMetadataUrls(a, "http://127.0.0.1:8080");
+    try std.testing.expectEqual(@as(usize, 1), root.len);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/.well-known/oauth-protected-resource", root[0]);
+
+    const as_path = try authServerMetadataUrls(a, "https://auth.example.com/tenant1");
+    try std.testing.expectEqual(@as(usize, 3), as_path.len);
+    try std.testing.expectEqualStrings("https://auth.example.com/.well-known/oauth-authorization-server/tenant1", as_path[0]);
+    try std.testing.expectEqualStrings("https://auth.example.com/.well-known/openid-configuration/tenant1", as_path[1]);
+    try std.testing.expectEqualStrings("https://auth.example.com/tenant1/.well-known/openid-configuration", as_path[2]);
+    const as_root = try authServerMetadataUrls(a, "https://auth.example.com/");
+    try std.testing.expectEqual(@as(usize, 2), as_root.len);
+    try std.testing.expectEqualStrings("https://auth.example.com/.well-known/oauth-authorization-server", as_root[0]);
+    try std.testing.expectEqualStrings("https://auth.example.com/.well-known/openid-configuration", as_root[1]);
+
+    try std.testing.expectEqualStrings("https://mcp.example.com/MCP", try canonicalResource(a, "HTTPS://MCP.Example.com/MCP#frag"));
+    try std.testing.expectEqualStrings("https://h:1", origin("https://h:1/a/b"));
+}
+
+test Tokens {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: Tokens = .{ .access_token = "old", .refresh_token = "rt-1", .client_id = "c\"1", .token_endpoint = "https://as/token" };
+    const back = Tokens.parse(a, try t.toJson(a)).?;
+    try std.testing.expectEqualStrings("c\"1", back.client_id);
+    try std.testing.expectEqualStrings("rt-1", back.refresh_token);
+    try std.testing.expect(!t.expired(1000));
+    const resp = try json.parse(a, "{\"access_token\":\"new\",\"token_type\":\"bearer\",\"expires_in\":3600}");
+    try std.testing.expect(applyTokenResponse(&t, resp, 1000) == null);
+    try std.testing.expectEqualStrings("new", t.access_token);
+    try std.testing.expectEqualStrings("rt-1", t.refresh_token);
+    try std.testing.expectEqual(@as(i64, 4600), t.expires_at);
+    try std.testing.expect(!t.expired(4000));
+    try std.testing.expect(t.expired(4580));
+    const mac = try json.parse(a, "{\"access_token\":\"x\",\"token_type\":\"mac\"}");
+    try std.testing.expect(applyTokenResponse(&t, mac, 0) != null);
+}

@@ -10,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json = @import("../json.zig");
 const llm = @import("../llm.zig");
+const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
 const Kernel = @import("../Kernel.zig");
 const config = @import("../config.zig");
@@ -108,8 +109,9 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
 /// Canonical -> Anthropic messages. Thinking/redacted_thinking blocks (and
 /// the fallback marker) are only replayed to the model that produced them;
 /// tool_use ids are sanitised to Anthropic's ^[a-zA-Z0-9_-]{1,64}$.
-pub fn messages(a: Allocator, msgs: json.Value, m: catalog.Model, tools: json.Value, inline_tools: bool) Allocator.Error!json.Value {
+pub fn messages(a: Allocator, msgs_in: json.Value, m: catalog.Model, tools: json.Value, inline_tools: bool) Allocator.Error!json.Value {
     const src = try m.src(a);
+    const msgs = if (m.images) msgs_in else try media.withoutImages(a, msgs_in);
     var out = json.emptyArray(a);
     for (json.items(msgs)) |msg| {
         const role = json.str(msg, "role");
@@ -148,6 +150,15 @@ pub fn messages(a: Allocator, msgs: json.Value, m: catalog.Model, tools: json.Va
             } else if (std.mem.eql(u8, t, "tool_result")) {
                 b = try json.withoutPrivate(a, blk);
                 try b.object.put(a, "tool_use_id", .{ .string = try toolId(a, json.str(blk, "tool_use_id")) });
+                // images returned by the tool: text plus image blocks
+                if (json.get(b, "images")) |imgs| {
+                    _ = b.object.orderedRemove("images");
+                    var parts = json.emptyArray(a);
+                    const text = json.str(blk, "content");
+                    if (text.len > 0) try json.push(&parts, try json.object(a, .{ .type = "text", .text = text }));
+                    for (json.items(imgs)) |iv| if (media.fromJson(iv)) |img| try json.push(&parts, try media.block(a, img));
+                    try b.object.put(a, "content", parts);
+                }
             } else if (std.mem.eql(u8, t, "text")) {
                 if (json.str(blk, "text").len == 0) continue;
             }

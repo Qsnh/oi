@@ -71,7 +71,7 @@ Profiles come from built-ins, then `~/.config/oi/agents/*.md`, then `.oi/agents/
 Built-ins:
 
 - **`general`**: the parent's tools (minus `agent`), permissions and model.
-- **`explore`**: `read`, `bash`, `tool_search` and `codemode`, read-only, low effort, 40 steps. A read-only agent normally gets no shell. `explore` does, because a read-only profile has no write roots: its shell runs in the OS sandbox with nothing writable but `$TMPDIR`, so read-only holds whatever the command does. Without an OS sandbox (Windows, `sandbox=off`) it has no shell.
+- **`explore`**: `read`, `grep`, `glob`, `bash`, `tool_search`, `codemode`, `web_fetch` and `web_search`, read-only, low effort, 40 steps. A read-only agent normally gets no shell. `explore` does, because a read-only profile has no write roots: its shell runs in the OS sandbox with nothing writable but `$TMPDIR`, so read-only holds whatever the command does. Without an OS sandbox (Windows, `sandbox=off`) it has no shell.
 
 ## Context: fresh and fork
 
@@ -102,7 +102,7 @@ A child's effective policy is computed from its chain of scopes:
 
 The mode is evaluated live, so Shift+Tab in the terminal UI applies to running children too. The tool allowlist intersects down the chain and is enforced twice: tools outside it are left out of the child's tool list, and dispatch refuses them ("`write` is not available to the explore agent"), so a guessed tool name still fails. Write roots only shrink (except a worktree agent's, which are its fresh worktree), and network only turns off.
 
-Approvals from a child go to the same client, labelled with the agent (`[explore · find retry logic] bash: rg -n backoff src/`). They are asynchronous: other agents keep running while one waits, a cancelled agent's request is withdrawn, and "always allow" applies kernel-wide. Plugin `before_tool` hooks see every child call with `session_id`, `agent`, `depth` and `parent_session_id`, so a policy can be stricter for children.
+Approvals from a child go to the same client, labelled with the agent (`[explore · find retry logic] bash: rg -n backoff src/`). They are asynchronous: other agents keep running while one waits, a cancelled agent's request is withdrawn, and "always allow" saves a permission rule that applies kernel-wide and in later sessions. `before_tool` hooks (plugin and shell) see every child call with `session_id`, `agent`, `depth` and `parent_session_id`, so a policy can be stricter for children. `stop` hooks run for children too (the payload names the `agent`). Permission rules apply to children as to their parent, inside the child's narrower ceiling.
 
 ## Limits, cancellation and cost
 
@@ -124,7 +124,7 @@ tool_result    {tool_use_id: t1, content: <framed report + footer>, child: s_c1,
 agent_report   {agent_id, agent, description, status, report, footer, usage}      (background)
 ```
 
-`oi sessions`, `-c` and `/resume` list root sessions only. `oi log <session>` shows `agent_spawn` events in the tree and lists the session's sub-agents; `oi log <child>` shows a child's own tree (a fork's tree hangs off its parent's event). Rewinding the parent past a call leaves the child on the abandoned branch. Checkpoints (format version 2) export a session with all its descendants, and import restores the links. Replay answers recorded `agent` calls from the recording, re-delivers recorded background reports at the same points, and with `--deep` re-runs each child's loop from its own recorded session.
+`oi sessions`, `-c` and `/resume` list root sessions only. `oi log <session>` shows `agent_spawn` events in the tree and lists the session's sub-agents; `oi log <child>` shows a child's own tree (a fork's tree hangs off its parent's event). Rewinding the parent past a call leaves the child on the abandoned branch. Checkpoints (format version 3) export a session with all its descendants and the file snapshots they recorded, and import restores the links. Rewinding the parent restores the files its sub-agents changed, too. Replay answers recorded `agent` calls from the recording, re-delivers recorded background reports at the same points, and with `--deep` re-runs each child's loop from its own recorded session.
 
 ## Clients
 

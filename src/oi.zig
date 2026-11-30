@@ -28,6 +28,21 @@ pub const checkpoint = @import("checkpoint.zig");
 pub const plane = @import("plane/plane.zig");
 pub const rpc = @import("rpc.zig");
 pub const serve = @import("serve.zig");
+pub const media = @import("media.zig");
+pub const regex = @import("regex.zig");
+pub const glob = @import("glob.zig");
+pub const diff = @import("diff.zig");
+pub const html = @import("html.zig");
+pub const search = @import("search.zig");
+pub const web = @import("web.zig");
+pub const shells = @import("shells.zig");
+pub const rules = @import("rules.zig");
+pub const hooks = @import("hooks.zig");
+pub const rewind = @import("rewind.zig");
+pub const commands = @import("commands.zig");
+pub const skills = @import("skills.zig");
+pub const expand = @import("expand.zig");
+pub const frontmatter = @import("frontmatter.zig");
 
 pub const version = @import("build_options").version;
 

@@ -157,3 +157,8 @@ test truncateMiddle {
     try std.testing.expectEqualStrings("héllo", firstLine("héllo\nworld", 10));
     try std.testing.expectEqualStrings("h", firstLine("héllo", 2));
 }
+
+/// Byte-order comparison for `std.mem.sort` over strings.
+pub fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}

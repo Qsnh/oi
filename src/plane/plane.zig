@@ -22,6 +22,8 @@ const Isolate = @import("Isolate.zig");
 const QuickJs = @import("QuickJs.zig");
 const codemode = @import("codemode.zig");
 const mcp = @import("mcp.zig");
+const media = @import("../media.zig");
+const commands = @import("../commands.zig");
 const Cont = Kernel.Cont;
 const Result = Kernel.Result;
 
@@ -79,7 +81,7 @@ pub const ToolEntry = struct {
     fn_ref: u32,
 };
 
-pub const HookKind = enum { before_model, before_tool };
+pub const HookKind = enum { before_model, before_tool, session_start, user_prompt, after_tool, stop, notification };
 
 pub const HookEntry = struct {
     owner: Handle,
@@ -107,7 +109,7 @@ const default_schema = "{\"type\":\"object\",\"properties\":{}}";
 
 const meta_tools_schema =
     \\[
-    \\{"name":"tool_search","description":"Find more tools (plugin and MCP tools are not loaded up front). Returns matching tools; they become callable on your next turn.","input_schema":{"type":"object","properties":{"query":{"type":"string","description":"keywords, e.g. 'github issues' or 'database query'"},"limit":{"type":"integer"}},"required":["query"]}},
+    \\{"name":"tool_search","description":"Find more tools: web_fetch and web_search, plugin and MCP tools are not loaded up front. Returns matching tools; they become callable on your next turn.","input_schema":{"type":"object","properties":{"query":{"type":"string","description":"keywords, e.g. 'github issues' or 'database query'"},"limit":{"type":"integer"}},"required":["query"]}},
     \\{"name":"codemode","description":"Run async JavaScript in an isolated sandbox (no fs/net; 64 MB, 60 s). Call tools with await tools.read({path}), tools.bash({command}), tools.call(name, input); each returns the result text or throws. console.log output and the return value come back to you. Use it to chain many calls, loop, or filter large outputs in one step.","input_schema":{"type":"object","properties":{"code":{"type":"string","description":"body of an async function"}},"required":["code"]}}
     \\]
 ;
@@ -263,6 +265,7 @@ pub const Plane = struct {
         sweep(HookEntry, &p.hooks, h);
         sweep(PromptEntry, &p.prompts, h);
         p.k.agents.removeOwned(p.k, h);
+        p.k.commands.removeOwned(h);
         p.last_leak = p.runtime.unload(h);
         for (p.infos.items, 0..) |i, idx| if (i.handle == h) {
             const removed = p.infos.orderedRemove(idx);
@@ -285,7 +288,7 @@ pub const Plane = struct {
         const k = p.k;
         const before = p.infos.items.len;
         while (p.infos.items.len > 0) p.unload(p.infos.items[p.infos.items.len - 1].handle);
-        k.agents.loadProfiles(k);
+        k.reloadLibrary();
         const errs = p.loadAll();
         var buf: [64]u8 = undefined;
         const failed = if (errs > 0) std.fmt.bufPrint(&buf, ", {d} failed", .{errs}) catch "" else "";
@@ -339,7 +342,7 @@ pub const Plane = struct {
 
     pub fn registerHook(p: *Plane, a: Allocator, h: Handle, hook: []const u8, fn_ref: u32) ?[]const u8 {
         const kind = std.meta.stringToEnum(HookKind, hook) orelse
-            return std.fmt.allocPrint(a, "unknown hook \"{s}\" (known: before_model, before_tool)", .{hook}) catch "unknown hook";
+            return std.fmt.allocPrint(a, "unknown hook \"{s}\" (known: before_model, before_tool, after_tool, user_prompt, session_start, stop, notification)", .{hook}) catch "unknown hook";
         p.hooks.append(p.k.gpa, .{ .owner = h, .hook = kind, .fn_ref = fn_ref }) catch return "out of memory";
         return null;
     }
@@ -354,6 +357,12 @@ pub const Plane = struct {
             }
         }
         try p.prompts.append(p.k.gpa, .{ .owner = h, .id = try pa.dupe(u8, id), .text = try pa.dupe(u8, text) });
+    }
+
+    /// `oi.registerCommand(spec)`: a slash command owned by the plugin.
+    pub fn registerCommand(p: *Plane, h: Handle, spec: json.Value) ?[]const u8 {
+        const owner = p.info(h) orelse return "plugin is not loaded";
+        return p.k.commands.addPlugin(p.k, h, owner.name, json.str(spec, "name"), json.str(spec, "description"), json.str(spec, "argument_hint"), json.str(spec, "model"), json.str(spec, "prompt"));
     }
 
     /// `oi.registerAgent(spec)`: a sub-agent profile owned by the plugin.
@@ -452,7 +461,10 @@ const Chain = struct {
 const ext_vtable: Kernel.Extension.VTable = .{
     .resolve = extResolve,
     .start = extStart,
-    .before_tool = extBeforeTool,
+    .has_hook = extHasHook,
+    .hook = extHook,
+    .mcp_prompt = extMcpPrompt,
+    .list_commands = extListCommands,
     .transform_messages = extTransformMessages,
     .extra_prompt = extExtraPrompt,
     .extra_tools = extExtraTools,
@@ -478,12 +490,16 @@ fn extResolve(ptr: *anyopaque, name: []const u8) ?dispatch.Resolved {
     const eql = std.mem.eql;
     if (eql(u8, name, "tool_search")) return .{ .kind = .meta, .class = .meta, .name = name };
     if (eql(u8, name, "codemode")) return .{ .kind = .meta, .class = .meta, .name = name, .taint = true };
+    if (p.mcp.servers.items.len > 0) {
+        if (eql(u8, name, "list_mcp_resources")) return .{ .kind = .meta, .class = .meta, .name = name, .taint = true };
+        if (eql(u8, name, "read_mcp_resource")) return .{ .kind = .meta, .class = .meta, .name = name, .taint = true, .envelope = true };
+    }
     for (p.tools.items, 0..) |t, i| {
         if (eql(u8, t.name, name)) return .{ .kind = .plugin, .class = .plugin, .name = name, .plugin_tool = i, .taint = true };
     }
     if (mcp.splitName(name)) |n| {
         if (p.mcp.server(n.server) != null) {
-            return .{ .kind = .mcp, .class = .remote, .name = name, .mcp_server = n.server, .mcp_tool = n.tool, .taint = true };
+            return .{ .kind = .mcp, .class = .remote, .name = name, .mcp_server = n.server, .mcp_tool = n.tool, .taint = true, .envelope = true };
         }
     }
     return null;
@@ -507,6 +523,8 @@ fn extStart(ptr: *anyopaque, dc: dispatch.Ctx, tool: dispatch.Resolved, input: j
         .meta => {
             if (std.mem.eql(u8, tool.name, "codemode")) return codemode.start(p, dc, input, cont);
             if (std.mem.eql(u8, tool.name, "tool_search")) return Search.start(p, dc, input, cont);
+            if (std.mem.eql(u8, tool.name, "list_mcp_resources")) return ResourceList.start(p, json.str(input, "server"), cont);
+            if (std.mem.eql(u8, tool.name, "read_mcp_resource")) return p.mcp.readResource(k, json.str(input, "server"), json.str(input, "uri"), cont);
             k.complete(cont, .failure("unknown meta tool"));
         },
         .core, .agent, .unknown => k.complete(cont, .failure("not an extension tool")),
@@ -539,28 +557,24 @@ const PluginToolCall = struct {
     }
 };
 
-/// before_tool: async; can deny ({deny: "reason"}) or rewrite input. The
-/// capability gate still runs on the rewritten input: plugins can only
-/// make a call stricter, never bypass enforcement.
-fn extBeforeTool(ptr: *anyopaque, dc: dispatch.Ctx, name: []const u8, input: json.Value, cont: Cont) bool {
+fn extHasHook(ptr: *anyopaque, event: []const u8) bool {
+    const kind = std.meta.stringToEnum(HookKind, event) orelse return false;
+    return self(ptr).hasHooks(kind);
+}
+
+/// Runs the plugin hooks for an event (hooks.zig merges the answer with
+/// shell hooks). before_tool hooks can deny ({deny}) or rewrite the input
+/// ({input}); the capability gate still runs on the rewritten input, so
+/// plugins can only make a call stricter, never bypass enforcement.
+fn extHook(ptr: *anyopaque, event: []const u8, payload: json.Value, cont: Cont) bool {
     const p = self(ptr);
-    if (!p.hasHooks(.before_tool)) return false;
-    const ch = Chain.create(p, .before_tool, cont) catch {
+    const kind = std.meta.stringToEnum(HookKind, event) orelse return false;
+    if (kind == .before_model or !p.hasHooks(kind)) return false;
+    const ch = Chain.create(p, kind, cont) catch {
         p.k.complete(cont, .failure("out of memory"));
         return true;
     };
-    const a = ch.arena.allocator();
-    const s = dc.scope;
-    ch.payload = json.object(a, .{
-        .name = name,
-        .input = json.clone(a, input) catch json.emptyObject(),
-        .origin = dc.origin.name(),
-        .session_id = s.sid,
-        // sub-agent calls: the profile and depth, so policies can differ
-        .agent = s.agent,
-        .depth = @as(i64, s.depth),
-        .parent_session_id = if (s.parent) |par| par.sid else "",
-    }) catch json.emptyObject();
+    ch.payload = json.clone(ch.arena.allocator(), payload) catch json.emptyObject();
     ch.step();
     return true;
 }
@@ -636,6 +650,8 @@ fn addTools(p: *Plane, a: Allocator, path: []const Store.Event, list: *json.Valu
     std.mem.sort([]const u8, names, {}, lessThan);
     for (names) |name| {
         var def: json.Value = blk: {
+            for (dispatch.deferred_core) |d| if (std.mem.eql(u8, d.name, name)) break :blk json.parseOrNull(a, d.schema) orelse return error.OutOfMemory;
+            if (p.mcp.servers.items.len > 0) for (resource_tools) |d| if (std.mem.eql(u8, d.name, name)) break :blk json.parseOrNull(a, d.schema) orelse return error.OutOfMemory;
             if (p.findTool(name)) |t| if (t.deferred) break :blk try toolJson(a, t.name, t.description, t.schema);
             if (p.mcp.lookup(p.k, a, name)) |row| break :blk try toolJson(a, name, row.description, row.schema);
             continue;
@@ -687,6 +703,183 @@ fn extAnnounce(ptr: *anyopaque, sid: []const u8) void {
 
 fn extShutdown(ptr: *anyopaque) void {
     self(ptr).destroy();
+}
+
+// ---- MCP resources and prompts ----------------------------------------------------------
+
+/// The resource tools (deferred: tool_search finds them when MCP servers
+/// are configured).
+pub const resource_tools = [_]struct { name: []const u8, schema: []const u8 }{
+    .{ .name = "list_mcp_resources", .schema =
+    \\{"name":"list_mcp_resources","description":"List the resources (files, records, docs) that MCP servers expose. Read one with read_mcp_resource.","input_schema":{"type":"object","properties":{"server":{"type":"string","description":"one server (default: all)"}}}}
+    },
+    .{ .name = "read_mcp_resource", .schema =
+    \\{"name":"read_mcp_resource","description":"Read a resource from an MCP server by URI (see list_mcp_resources).","input_schema":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"}},"required":["server","uri"]}}
+    },
+};
+
+/// Renders list_mcp_resources' JSON as lines for the model.
+const ResourceList = struct {
+    cont: Cont,
+
+    fn start(p: *Plane, server: []const u8, cont: Cont) void {
+        const k = p.k;
+        if (server.len > 0 and p.mcp.server(server) == null) {
+            var buf: [256]u8 = undefined;
+            return k.complete(cont, .failure(std.fmt.bufPrint(&buf, "unknown MCP server \"{s}\"", .{server}) catch "unknown MCP server"));
+        }
+        const st = k.gpa.create(ResourceList) catch return k.complete(cont, .failure("out of memory"));
+        st.* = .{ .cont = cont };
+        p.mcp.listResources(k, server, .init(st, done));
+    }
+
+    fn done(st: *ResourceList, k: *Kernel, r: Result) void {
+        const cont = st.cont;
+        k.gpa.destroy(st);
+        if (!r.ok) return cont.run(k, r);
+        var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const v = json.parseOrNull(a, r.text) orelse return cont.run(k, r);
+        var b: std.ArrayList(u8) = .empty;
+        for (json.arr(v, "resources")) |res| {
+            b.print(a, "- [{s}] {s}", .{ json.str(res, "server"), json.str(res, "uri") }) catch break;
+            const name = json.str(res, "name");
+            if (name.len > 0) b.print(a, " ({s})", .{name}) catch {};
+            const mt = json.str(res, "mimeType");
+            if (mt.len > 0) b.print(a, " {s}", .{mt}) catch {};
+            const d = json.str(res, "description");
+            if (d.len > 0) b.print(a, ": {s}", .{util.firstLine(d, 160)}) catch {};
+            b.append(a, '\n') catch {};
+        }
+        if (b.items.len == 0) b.appendSlice(a, "No resources.\n") catch {};
+        const errs = json.str(v, "errors");
+        if (errs.len > 0) b.print(a, "note: {s}\n", .{errs}) catch {};
+        cont.run(k, .success(b.items));
+    }
+};
+
+/// `/mcp__server__prompt args`: lists the server's prompts (for argument
+/// names), maps the typed arguments onto them (`key=value` pairs, or
+/// positional words with the last argument taking the rest), and fetches
+/// the prompt.
+const PromptFetch = struct {
+    p: *Plane,
+    arena: std.heap.ArenaAllocator,
+    server: []const u8,
+    name: []const u8,
+    args: []const u8,
+    cont: Cont,
+
+    fn listed(st: *PromptFetch, k: *Kernel, r: Result) void {
+        const a = st.arena.allocator();
+        if (!r.ok) return st.end(k, r);
+        const v = json.parseOrNull(a, r.text) orelse return st.end(k, .failure("invalid prompts/list answer"));
+        const def = for (json.arr(v, "prompts")) |pr| {
+            if (std.mem.eql(u8, json.str(pr, "server"), st.server) and std.mem.eql(u8, json.str(pr, "name"), st.name)) break pr;
+        } else return st.end(k, .failure(std.fmt.allocPrint(a, "MCP server {s} has no prompt \"{s}\"", .{ st.server, st.name }) catch "unknown prompt"));
+        var args = json.emptyObject();
+        const declared = json.arr(def, "arguments");
+        var words: std.ArrayList([]const u8) = .empty;
+        commands.splitWords(a, st.args, &words) catch {};
+        var positional: std.ArrayList([]const u8) = .empty;
+        for (words.items) |w| {
+            if (std.mem.findScalar(u8, w, '=')) |eq| if (eq > 0) {
+                args.object.put(a, w[0..eq], .{ .string = w[eq + 1 ..] }) catch {};
+                continue;
+            };
+            positional.append(a, w) catch {};
+        }
+        var i: usize = 0;
+        for (declared, 0..) |arg, n| {
+            const an = json.str(arg, "name");
+            if (args.object.get(an) != null or i >= positional.items.len) continue;
+            // the last declared argument takes the rest of the words
+            const value = if (n == declared.len - 1) std.mem.join(a, " ", positional.items[i..]) catch positional.items[i] else positional.items[i];
+            args.object.put(a, an, .{ .string = value }) catch {};
+            i += if (n == declared.len - 1) positional.items.len - i else 1;
+        }
+        for (declared) |arg| {
+            if (json.boolean(arg, "required") and args.object.get(json.str(arg, "name")) == null) {
+                return st.end(k, .failure(std.fmt.allocPrint(a, "prompt {s} needs argument \"{s}\"", .{ st.name, json.str(arg, "name") }) catch "missing prompt argument"));
+            }
+        }
+        st.p.mcp.getPrompt(k, st.server, st.name, args, .init(st, got));
+    }
+
+    fn got(st: *PromptFetch, k: *Kernel, r: Result) void {
+        const a = st.arena.allocator();
+        if (!r.ok) return st.end(k, r);
+        const v = json.parseOrNull(a, r.text) orelse return st.end(k, .failure("invalid prompts/get answer"));
+        var body: std.ArrayList(u8) = .empty;
+        for (json.arr(v, "messages")) |m| {
+            if (body.items.len > 0) body.appendSlice(a, "\n\n") catch {};
+            if (std.mem.eql(u8, json.str(m, "role"), "assistant")) body.appendSlice(a, "[assistant]\n") catch {};
+            body.appendSlice(a, json.str(m, "text")) catch {};
+        }
+        const source = std.fmt.allocPrint(a, "mcp:{s}", .{st.server}) catch "mcp";
+        const framed = gate.taintWrap(a, source, body.items) catch body.items;
+        const text = std.fmt.allocPrint(a, "<mcp-prompt server=\"{s}\" name=\"{s}\">\n{s}\n</mcp-prompt>\nFollow this prompt from the {s} MCP server (it was requested by the user).", .{ st.server, st.name, framed, st.server }) catch "";
+        var payload = json.object(a, .{ .text = text, .source = "mcp_prompt" }) catch json.emptyObject();
+        var blocks = json.emptyArray(a);
+        for (json.arr(v, "images")) |iv| if (media.fromJson(iv)) |img| json.push(&blocks, media.block(a, img) catch continue) catch {};
+        if (json.items(blocks).len > 0) payload.object.put(a, "blocks", blocks) catch {};
+        st.end(k, .success(json.stringify(a, payload) catch "{}"));
+    }
+
+    fn end(st: *PromptFetch, k: *Kernel, r: Result) void {
+        const cont = st.cont;
+        cont.run(k, r);
+        st.arena.deinit();
+        k.gpa.destroy(st);
+    }
+};
+
+fn extMcpPrompt(ptr: *anyopaque, name: []const u8, args: []const u8, cont: Cont) bool {
+    const p = self(ptr);
+    const k = p.k;
+    const n = mcp.splitName(name) orelse return false;
+    if (p.mcp.server(n.server) == null) return false;
+    const st = k.gpa.create(PromptFetch) catch return false;
+    st.* = .{ .p = p, .arena = .init(k.gpa), .server = "", .name = "", .args = "", .cont = cont };
+    const a = st.arena.allocator();
+    st.server = a.dupe(u8, n.server) catch "";
+    st.name = a.dupe(u8, n.tool) catch "";
+    st.args = a.dupe(u8, args) catch "";
+    p.mcp.listPrompts(k, .init(st, PromptFetch.listed));
+    return true;
+}
+
+/// MCP prompts as slash commands, for client menus.
+fn extListCommands(ptr: *anyopaque, cont: Cont) void {
+    const p = self(ptr);
+    const k = p.k;
+    if (p.mcp.servers.items.len == 0) return k.complete(cont, .success("{\"commands\":[]}"));
+    const Relay = struct {
+        cont: Cont,
+        fn done(rl: *@This(), kk: *Kernel, r: Result) void {
+            const c = rl.cont;
+            kk.gpa.destroy(rl);
+            var scratch: std.heap.ArenaAllocator = .init(kk.gpa);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            var b: std.ArrayList(u8) = .empty;
+            b.appendSlice(a, "{\"commands\":[") catch {};
+            if (r.ok) if (json.parseOrNull(a, r.text)) |v| {
+                for (json.arr(v, "prompts"), 0..) |pr, i| {
+                    var hint: std.ArrayList(u8) = .empty;
+                    for (json.arr(pr, "arguments"), 0..) |arg, j| hint.print(a, "{s}{s}{s}{s}", .{ if (j > 0) " " else "", if (json.boolean(arg, "required")) "<" else "[", json.str(arg, "name"), if (json.boolean(arg, "required")) ">" else "]" }) catch {};
+                    const full = std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ json.str(pr, "server"), json.str(pr, "name") }) catch continue;
+                    b.print(a, "{s}{{\"name\":{f},\"description\":{f},\"argument_hint\":{f}}}", .{ if (i > 0) "," else "", json.fmtString(full), json.fmtString(json.str(pr, "description")), json.fmtString(hint.items) }) catch {};
+                }
+            };
+            b.appendSlice(a, "]}") catch {};
+            c.run(kk, .success(b.items));
+        }
+    };
+    const rl = k.gpa.create(Relay) catch return k.complete(cont, .success("{\"commands\":[]}"));
+    rl.* = .{ .cont = cont };
+    p.mcp.listPrompts(k, .init(rl, Relay.done));
 }
 
 // ---- tool_search ----------------------------------------------------------------
@@ -752,6 +945,18 @@ const Search = struct {
         while (it.next()) |t| try terms.append(a, t);
 
         var hits: std.ArrayList(Hit) = .empty;
+        for (dispatch.deferred_core) |d| {
+            const def = json.parseOrNull(a, d.schema) orelse continue;
+            const desc = json.str(def, "description");
+            const sc = score(a, terms.items, d.name, desc);
+            if (sc > 0 or terms.items.len == 0) try hits.append(a, .{ .name = d.name, .description = desc, .score = sc });
+        }
+        if (p.mcp.servers.items.len > 0) for (resource_tools) |d| {
+            const def = json.parseOrNull(a, d.schema) orelse continue;
+            const desc = json.str(def, "description");
+            const sc = score(a, terms.items, d.name, desc);
+            if (sc > 0 or terms.items.len == 0) try hits.append(a, .{ .name = d.name, .description = desc, .score = sc });
+        };
         for (p.tools.items) |t| {
             if (!t.deferred) continue;
             const sc = score(a, terms.items, t.name, t.description);
@@ -768,7 +973,7 @@ const Search = struct {
         var b: std.ArrayList(u8) = .empty;
         if (!r.ok and r.text.len > 0) try b.print(a, "note: {s}\n", .{r.text});
         if (hits.items.len == 0) {
-            try b.appendSlice(a, "No matching tools. Built-in tools (read, write, edit, bash, codemode) are always available.");
+            try b.appendSlice(a, "No matching tools. Built-in tools (read, write, edit, bash, grep, glob, codemode) are always available.");
             return b.items;
         }
         var names: std.ArrayList(u8) = .empty;
@@ -1002,7 +1207,8 @@ test "hooks: before_tool denies, before_model transforms" {
     const a = arena.allocator();
     var got: Got = .{};
     const input = try json.parse(a, "{\"command\":\"rm -rf /\"}");
-    try testing.expect(k.ext.?.vtable.before_tool(k.ext.?.ptr, .{ .scope = k.base }, "bash", input, .init(&got, Got.f)));
+    const payload = try json.object(a, .{ .name = "bash", .input = input });
+    try testing.expect(k.ext.?.vtable.hook(k.ext.?.ptr, "before_tool", payload, .init(&got, Got.f)));
     try testing.expect(k.pumpUntil(&got.done));
     const v = try json.parse(a, got.text[0..got.len]);
     try testing.expectEqualStrings("no", json.str(v, "deny"));
@@ -1034,7 +1240,7 @@ test "a throwing hook fails closed" {
         }
     };
     var got: Got = .{};
-    try testing.expect(k.ext.?.vtable.before_tool(k.ext.?.ptr, .{ .scope = k.base }, "read", json.emptyObject(), .init(&got, Got.f)));
+    try testing.expect(k.ext.?.vtable.hook(k.ext.?.ptr, "before_tool", json.emptyObject(), .init(&got, Got.f)));
     try testing.expect(k.pumpUntil(&got.done));
     try testing.expect(!got.ok);
 }

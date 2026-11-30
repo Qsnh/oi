@@ -14,7 +14,7 @@ and puts an OS-level security boundary under all of them.
 | | |
 |---|---|
 | Binary | about 2.9 MiB stripped (`-Doptimize=small`). quickjs-ng and SQLite are compiled in, TLS is Zig's own, and the Linux (musl) build is fully static. |
-| Turn-1 tools | `read`, `write`, `edit`, `bash`, `agent`, `tool_search` and `codemode`: about 1.2k tokens together with the system prompt (about 900 with sub-agents turned off) |
+| Turn-1 tools | `read`, `write`, `edit`, `bash`, `grep`, `glob`, `agent`, `tool_search` and `codemode`: about 1.5k tokens together with the system prompt (about 1.2k with sub-agents turned off); `skill` when skills are installed |
 | JS engine | one quickjs-ng engine for plugins and Codemode; the agent loop is native |
 | Guest syscalls | none: every capability goes through the kernel's gate |
 | Concurrency | any number of turns (root agents on different sessions and their sub-agents) on one kernel pump |
@@ -157,21 +157,25 @@ pub fn unload(p: *Plane, h: Handle) void {
 
 ## Deferred discovery and Codemode keep turn 1 small
 
-Sending 40 MCP tool schemas with every prompt wastes tokens and makes tool choice worse. Following [Pi 1.0](https://docs.pi.dev/latest/mcp), [`fx`](https://flaviocopes.com/fx/) and [`dsh`](https://www.datacamp.com/blog/what-is-deepseek-harness), a session starts with the four built-in tools (`read`, `write`, `edit`, `bash`), `agent`, and two meta tools:
+Sending 40 MCP tool schemas with every prompt wastes tokens and makes tool choice worse. Following [Pi 1.0](https://docs.pi.dev/latest/mcp), [`fx`](https://flaviocopes.com/fx/) and [`dsh`](https://www.datacamp.com/blog/what-is-deepseek-harness), a session starts with the six core tools (`read`, `write`, `edit`, `bash`, and the native `grep` and `glob`), `agent`, and two meta tools. Built-ins that most tasks don't need (`web_fetch`, `web_search`, `bash_output`, `bash_kill`, the MCP resource tools) are deferred like plugin tools:
 
-- **`tool_search`** scores keywords against the plugin tools and the cached MCP catalogs. It starts an MCP server the first time its catalog is needed. Matches become callable on the next turn, and each activation is recorded as an event, so rewinding past it undoes it. On current Claude models activations preserve the prompt cache: `tools[]` stays as first sent, and each activated tool arrives as an inline `tool_addition` block.
+- **`tool_search`** scores keywords against the deferred built-ins, the plugin tools and the cached MCP catalogs. It starts an MCP server the first time its catalog is needed. Matches become callable on the next turn, and each activation is recorded as an event, so rewinding past it undoes it. On current Claude models activations preserve the prompt cache: `tools[]` stays as first sent, and each activated tool arrives as an inline `tool_addition` block.
 - **`codemode`** runs a model-written async function body in a fresh quickjs-ng isolate. The script can chain reads, filters and MCP calls in one model turn. Each inner call is gated on its own and recorded as an `inner_tool_call` event.
 
 One step goes through these stages:
 
 ```
-1. model turn         ~1.2k-token base prompt + activated tools
+1. model turn         ~1.5k-token base prompt + activated tools
 2. dispatch           core tool · agent · tool_search · codemode · plugin / MCP tool
 3. codemode isolate   quickjs-ng, byte cap, deadline; host calls only
-4. capability gate    plugin before_tool hooks, then the scope's allowlist and mode
-5. OS sandbox         Landlock / Seatbelt for bash and MCP children
-6. redact + taint     strip secrets, frame output as untrusted data
-7. record             append a typed event to the SQLite tree, stream the delta to every subscribed client
+4. before_tool hooks  plugin handlers, then shell hooks: deny or rewrite the input
+5. capability gate    hard limits, then permission rules (deny > ask > allow), then the
+                      scope's allowlist and mode; approvals show the diff of a file change
+6. OS sandbox         Landlock / Seatbelt for bash, hooks and stdio MCP children
+7. after_tool hooks   replace or extend the result
+8. redact + taint     strip secrets, frame output as untrusted data
+9. record             append a typed event to the SQLite tree (with file snapshots and
+                      images), stream the delta to every subscribed client
 ```
 
 ## Security lives below QuickJS and MCP
@@ -184,7 +188,9 @@ A JS engine or plugin framework is a convenience for orchestration, never a secu
 | Secret exfiltration | capability gate | Plaintext credentials in `mcp.json` and provider config are rejected. Credentials come only from the OS keychain (`secret-tool` / `security`) or named `{"env": …}` refs. Secret-looking variables are stripped from child environments. Tracked secrets and well-known token formats are redacted from every tool output before it is logged or shown to the model. Checkpoints apply redaction again. |
 | Runaway JS or OOM | allocator + QuickJS | The per-isolate byte cap is enforced in the allocator, and the interrupt handler enforces deadlines and cancellation. |
 | Prompt injection | taint frame | File, shell, MCP, plugin, Codemode and sub-agent output reaches the model inside `<untrusted-data source="…">` frames that the content cannot close early. The system prompt says frame contents are data, never instructions, so they cannot override `AGENTS.md` or policy. |
-| Approvals | capability gate | In `ask` mode, reads run automatically. Writes, shell and MCP calls ask the active client: the TUI's approval popup, ACP `session/request_permission`, or an SSE `permission` notice answered with `POST /permission/{id}`. Plugin hooks can only make a call stricter; a hook that throws blocks the call. |
+| Approvals | capability gate | In `ask` mode, reads run automatically. Writes, shell, MCP and web calls ask the active client: the TUI's approval popup (with the diff of a file change), ACP `session/request_permission`, or an SSE `permission` notice answered with `POST /permission/{id}`. Permission rules ([`rules.zig`](src/rules.zig)) allow, ask or deny ahead of time; a compound shell command is allowed only when every part is, and deny rules hold in `auto` mode too. Hooks can only make a call stricter; a plugin hook that throws blocks the call. |
+| Web requests | gate + `web.zig` | `web_fetch` and `web_search` run in-process under oi's own network switch. `web_fetch` refuses loopback, private, link-local and metadata addresses at every redirect hop unless a rule names the host. |
+| Hooks | OS sandbox + approval | Shell hooks run in the OS sandbox like `bash`. Hooks from a repository's shared `.oi/config.json` are approved like a shell command before they run, and that file's own rules and permission mode cannot approve them; hooks from the user's own files (`config.json`, `projects.json`) run as configured. |
 | Sub-agents | scope policy + gate | A child's mode ceiling, tool allowlist, write roots and network can only narrow its parent's. Depth and concurrency are capped, and `budget_usd` bounds a turn's whole tree. |
 | Untrusted plugins | process / Wasm | Plugins run in-process. Third-party plugins belong behind a sandboxed worker process or a Wasm `PluginRuntime` backend ([`tinysandbox` pattern](https://docs.rs/tinysandbox)); neither exists yet. |
 
@@ -210,26 +216,30 @@ CREATE TABLE events (
 CREATE INDEX idx_session_parent ON events(session_id, parent_id);
 ```
 
-Two more tables sit beside it. `sessions` holds each session's `head`, `cwd` and title, and for a sub-agent's session its `parent_session`, the `spawn_event` that started it and its `agent` profile. `mcp_catalog` caches MCP tool lists. Schema changes migrate in place (`PRAGMA user_version`).
+Three more tables sit beside it. `sessions` holds each session's `head`, `cwd` and title, and for a sub-agent's session its `parent_session`, the `spawn_event` that started it and its `agent` profile. `mcp_catalog` caches MCP tool lists. `blobs` holds file contents by SHA-256: every `write` and `edit` records `files: [{path, before, after}]` hashes on its tool_result event. Schema changes migrate in place (`PRAGMA user_version`).
+
+User events record the expanded message: its text, the attached blocks (images, @-mentioned files) and the command as typed. `context` events hold what hooks and MCP prompts add; they render as user-role context.
 
 Each step rebuilds the model context from the path from the root to the head, so the tree gives these features without extra state:
 
-- **Branch and rewind** ([Pi's tree sessions](https://medium.com/data-science-collective/forget-opencode-pi-agent-harness-10x-better-9f6aa1439d2a)). `oi rewind <id>` and `/rewind` move the head back, and the next message branches from there. Compaction appends a summary event; it never rewrites history.
+- **Branch and rewind** ([Pi's tree sessions](https://medium.com/data-science-collective/forget-opencode-pi-agent-harness-10x-better-9f6aa1439d2a)). `oi rewind <id>` and `/rewind` move the head back, and the next message branches from there. The workspace follows ([`rewind.zig`](src/rewind.zig)): the file changes after the common ancestor of the old head and the target are undone newest first, and the target branch's own changes are redone, sub-agents' changes included. A file whose contents are not what oi last wrote is left alone unless forced, and restores stay inside the session's directory and write roots (recorded paths are data: a checkpoint can carry any). Compaction appends a summary event; it never rewrites history.
 - **Sub-agent sessions.** A child is a session of its own, linked to its parent. A forked child's first event hangs off the parent's assistant event, so its path includes the parent's history. Rewinding the parent past the call leaves the child on the abandoned branch, like any other branch.
-- **Portable checkpoints** ([`fx`](https://flaviocopes.com/fx/), [Pi Durable](https://earendil.com/posts/pi-1-0/)). `oi checkpoint export` writes the whole session tree, and every sub-agent session below it, as one self-describing JSON document (format version 2) with credentials excluded. Import keeps the session ids, so a session paused on one machine resumes on another.
+- **Portable checkpoints** ([`fx`](https://flaviocopes.com/fx/), [Pi Durable](https://earendil.com/posts/pi-1-0/)). `oi checkpoint export` writes the whole session tree, and every sub-agent session below it, as one self-describing JSON document (format version 3) with credentials excluded. It carries the file snapshots the session recorded, except ones that contain a tracked secret. Import keeps the session ids, so a session paused on one machine resumes on another.
 - **Replay.** `oi replay <session> [--plugin a.js] --vs b.js` re-runs a recorded branch open-loop against two plugin sets. It takes model turns and tool results from the recording, so nothing executes. It reports context sizes, policy blocks, compactions and the first call where the two contexts diverge. A recorded `agent` call is answered with its recorded report; with `--deep`, sub-agents re-run too, each fed from its own recorded session.
 
 ## Status and open work
 
-Built: the native core (CLI and terminal UI, streaming LLM client, core tools, SQLite event tree), the quickjs-ng plane (reversible plugins, Codemode, lazy `tool_search`, stdio MCP), ACP v2 and the HTTP + SSE daemon with concurrent sessions, the C ABI, checkpoints, replay, the OS sandbox and keychain secrets, the asynchronous loop with scopes, and sub-agents (profiles, fresh and forked context, background children, worktree isolation, structured reports). Beyond those:
+Built: the native core (CLI and terminal UI, streaming LLM client, core tools, SQLite event tree), the quickjs-ng plane (reversible plugins, Codemode, lazy `tool_search`, MCP over stdio and streamable HTTP with OAuth, resources and prompts), ACP v2 and the HTTP + SSE daemon with concurrent sessions, the C ABI, checkpoints, replay, the OS sandbox and keychain secrets, the asynchronous loop with scopes, and sub-agents (profiles, fresh and forked context, background children, worktree isolation, structured reports). Beyond those:
 
 - four native wire APIs over `std.http`: Anthropic Messages, OpenAI Responses, chat completions and Gemini,
 - a model catalog from a built-in snapshot plus models.dev, with providers including DeepSeek, OpenRouter, OpenCode Zen and local servers,
-- per-provider prompt caching, with forked sub-agents reusing their parent's cache.
+- per-provider prompt caching, with forked sub-agents reusing their parent's cache,
+- images in prompts and tool results, converted for each wire API,
+- native `grep` and `glob` on a linear-time regex engine and a gitignore-aware walker, `web_fetch` and `web_search`, background shells,
+- permission rules, file snapshots that rewind with the conversation, custom commands, skills, @-mentions, lifecycle hooks, and JSON output for scripts.
 
 Open:
 
-- MCP over streamable HTTP (stdio only),
 - a Windows sandbox,
 - a Wasm or out-of-process plugin backend,
 - sub-agents started from Codemode or plugins (the `agent` tool is loop-only),

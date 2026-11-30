@@ -1,5 +1,7 @@
-//! The four built-in tools. These run as jobs off the main thread: they get
-//! plain inputs and return plain outputs, never touching kernel state.
+//! The built-in file and shell tools. These run as jobs off the main
+//! thread: they get plain inputs and return plain outputs, never touching
+//! kernel state. (grep and glob live in search.zig, web_fetch and
+//! web_search in web.zig, background shells in shells.zig.)
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -9,13 +11,30 @@ const json = @import("json.zig");
 const util = @import("util.zig");
 const gate = @import("gate.zig");
 const platform = @import("platform.zig");
+const media = @import("media.zig");
+
+/// A file a write or edit changed: what it held before (for rewinding the
+/// workspace with the conversation) and after (to detect later edits).
+pub const FileChange = struct {
+    /// Canonical absolute path.
+    path: []const u8,
+    /// Previous contents; null when the file did not exist.
+    before: ?[]const u8,
+    after: []const u8,
+};
 
 pub const Output = struct {
     content: []const u8,
     is_error: bool = false,
+    /// Images for the model (read of an image file, web_fetch of an image).
+    images: []const media.Image = &.{},
+    change: ?FileChange = null,
 
     fn err(a: Allocator, comptime fmt: []const u8, args: anytype) Output {
         return .{ .content = std.fmt.allocPrint(a, fmt, args) catch fmt, .is_error = true };
+    }
+    pub fn errFmt(a: Allocator, comptime fmt: []const u8, args: anytype) Output {
+        return err(a, fmt, args);
     }
     fn ok(a: Allocator, comptime fmt: []const u8, args: anytype) Output {
         return .{ .content = std.fmt.allocPrint(a, fmt, args) catch fmt };
@@ -25,12 +44,14 @@ pub const Output = struct {
 pub const max_output = 30_000;
 pub const read_default_limit = 2000;
 
+/// Turn-1 core tools, in this order (the tool list is the front of the
+/// cached prefix and must not change mid-session).
 pub const schema =
     \\[
-    \\{"name":"read","description":"Read a text file (returns numbered lines) or list a directory. Use offset/limit (1-based lines) for large files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}},
+    \\{"name":"read","description":"Read a text file (returns numbered lines), view an image file (PNG, JPEG, GIF, WebP), or list a directory. Use offset/limit (1-based lines) for large files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}},
     \\{"name":"write","description":"Create or overwrite a file with the given content. Parent directories are created.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
     \\{"name":"edit","description":"Replace an exact string in a file. old_string must match exactly once unless replace_all is true. Read the file first.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}},
-    \\{"name":"bash","description":"Run a shell command in the workspace inside the OS sandbox (writes limited to the workspace and temp dirs). Returns combined stdout/stderr and the exit code.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}}
+    \\{"name":"bash","description":"Run a shell command in the workspace inside the OS sandbox (writes limited to the workspace and temp dirs). Returns combined stdout/stderr and the exit code. Set run_in_background for servers and watchers: it returns a shell id at once; read its output with bash_output and stop it with bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"},"run_in_background":{"type":"boolean"}},"required":["command"]}}
     \\]
 ;
 
@@ -49,6 +70,13 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
     if (st.kind == .directory) return listDir(a, e.io, p, abs);
 
     const data = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+    if (media.sniff(data)) |fmt| {
+        const img = media.fromBytes(a, data) catch |x| return Output.err(a, "cannot show {s}: {s}", .{ p, media.describeError(x) });
+        const imgs = a.alloc(media.Image, 1) catch return .{ .content = "out of memory", .is_error = true };
+        imgs[0] = img;
+        const dims = if (media.dimensions(fmt, data)) |d| std.fmt.allocPrint(a, ", {d}x{d}", .{ d.width, d.height }) catch "" else "";
+        return .{ .content = std.fmt.allocPrint(a, "[{s} image {s}, {d} bytes{s}]", .{ fmt.mediaType(), p, data.len, dims }) catch "", .images = imgs };
+    }
     if (std.mem.findScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
         return Output.err(a, "{s} looks like a binary file ({d} bytes); not shown", .{ p, data.len });
     }
@@ -114,33 +142,60 @@ pub fn write(a: Allocator, e: Env, input: json.Value) Output {
     const s = json.asStr(content) orelse return .{ .content = "content (string) is required", .is_error = true };
     const abs = gate.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
     Io.Dir.cwd().createDirPath(e.io, util.dirname(abs)) catch |x| return Output.err(a, "cannot create parent of {s}: {s}", .{ p, @errorName(x) });
-    const existed = util.exists(e.io, abs);
+    const before: ?[]const u8 = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| switch (x) {
+        error.FileNotFound => null,
+        else => return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) }),
+    };
     Io.Dir.cwd().writeFile(e.io, .{ .sub_path = abs, .data = s }) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
-    return Output.ok(a, "{s} {s} ({d} bytes, {d} lines)", .{ if (existed) "Overwrote" else "Created", p, s.len, std.mem.countScalar(u8, s, '\n') + 1 });
+    var out = Output.ok(a, "{s} {s} ({d} bytes, {d} lines)", .{ if (before != null) "Overwrote" else "Created", p, s.len, std.mem.countScalar(u8, s, '\n') + 1 });
+    out.change = .{ .path = abs, .before = before, .after = s };
+    return out;
+}
+
+pub const Edited = struct {
+    text: []const u8,
+    count: usize,
+    /// 1-based line of the first replacement.
+    line: usize,
+};
+
+pub const EditError = error{ OutOfMemory, Empty, Identical, NotFound, Ambiguous };
+
+/// Applies an edit to `text` in memory (the tool, and the approval diff).
+pub fn applyEdit(a: Allocator, text: []const u8, old: []const u8, new: []const u8, all: bool, n_out: *usize) EditError!Edited {
+    if (old.len == 0) return error.Empty;
+    if (std.mem.eql(u8, old, new)) return error.Identical;
+    const n = std.mem.count(u8, text, old);
+    n_out.* = n;
+    if (n == 0) return error.NotFound;
+    if (n > 1 and !all) return error.Ambiguous;
+    const first = std.mem.find(u8, text, old).?;
+    const out = if (all)
+        try std.mem.replaceOwned(u8, a, text, old, new)
+    else
+        try std.mem.concat(a, u8, &.{ text[0..first], new, text[first + old.len ..] });
+    return .{ .text = out, .count = if (all) n else 1, .line = std.mem.countScalar(u8, text[0..first], '\n') + 1 };
 }
 
 pub fn edit(a: Allocator, e: Env, input: json.Value) Output {
     const p = json.str(input, "path");
     const old = json.str(input, "old_string");
     const new = json.str(input, "new_string");
-    const all = json.boolean(input, "replace_all");
     if (p.len == 0) return .{ .content = "path is required", .is_error = true };
-    if (old.len == 0) return .{ .content = "old_string must not be empty (use write to create files)", .is_error = true };
-    if (std.mem.eql(u8, old, new)) return .{ .content = "old_string and new_string are identical", .is_error = true };
     const abs = gate.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
     const text = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
-    const n = std.mem.count(u8, text, old);
-    if (n == 0) return Output.err(a, "old_string not found in {s}. Read the file and copy the exact text, including whitespace.", .{p});
-    if (n > 1 and !all) return Output.err(a, "old_string matches {d} places in {s}; add surrounding context to make it unique or set replace_all", .{ n, p });
-    const first = std.mem.find(u8, text, old).?;
-    const out = if (all)
-        std.mem.replaceOwned(u8, a, text, old, new) catch return .{ .content = "out of memory", .is_error = true }
-    else
-        std.mem.concat(a, u8, &.{ text[0..first], new, text[first + old.len ..] }) catch return .{ .content = "out of memory", .is_error = true };
-    Io.Dir.cwd().writeFile(e.io, .{ .sub_path = abs, .data = out }) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
-    const line = std.mem.countScalar(u8, text[0..first], '\n') + 1;
-    const count = if (all) n else 1;
-    return Output.ok(a, "Edited {s}: {d} replacement{s} (first at line {d})", .{ p, count, if (count > 1) "s" else "", line });
+    var n: usize = 0;
+    const ed = applyEdit(a, text, old, new, json.boolean(input, "replace_all"), &n) catch |x| return switch (x) {
+        error.OutOfMemory => .{ .content = "out of memory", .is_error = true },
+        error.Empty => .{ .content = "old_string must not be empty (use write to create files)", .is_error = true },
+        error.Identical => .{ .content = "old_string and new_string are identical", .is_error = true },
+        error.NotFound => Output.err(a, "old_string not found in {s}. Read the file and copy the exact text, including whitespace.", .{p}),
+        error.Ambiguous => Output.err(a, "old_string matches {d} places in {s}; add surrounding context to make it unique or set replace_all", .{ n, p }),
+    };
+    Io.Dir.cwd().writeFile(e.io, .{ .sub_path = abs, .data = ed.text }) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+    var out = Output.ok(a, "Edited {s}: {d} replacement{s} (first at line {d})", .{ p, ed.count, if (ed.count > 1) "s" else "", ed.line });
+    out.change = .{ .path = abs, .before = text, .after = ed.text };
+    return out;
 }
 
 pub const BashParams = struct {

@@ -20,6 +20,8 @@ const json = @import("json.zig");
 const util = @import("util.zig");
 const agent = @import("agent.zig");
 const checkpoint = @import("checkpoint.zig");
+const rewind = @import("rewind.zig");
+const commands = @import("commands.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
 const version = @import("build_options").version;
@@ -52,7 +54,7 @@ const Cmd = struct {
     result: []u8 = &.{},
     done: Io.Event = .unset,
 
-    const Kind = enum { new, prompt, rewind, @"export", import, cancel, children };
+    const Kind = enum { new, prompt, rewind, @"export", import, cancel, children, commands };
 };
 
 /// A turn started by POST /session/{id}/prompt.
@@ -223,10 +225,16 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
                     return false;
                 }
             }
+            var why: []const u8 = "";
+            const blocks = agent.imageBlocks(a, json.arr(v, "images"), &why) catch |e| {
+                cmd.status = 400;
+                cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(if (e == error.Invalid) why else "out of memory")});
+                return false;
+            };
             const wait = json.boolean(v, "wait");
             const run_state = try gpa.create(Running);
             run_state.* = .{ .srv = srv, .cmd = if (wait) cmd else null, .sid = try gpa.dupe(u8, info.id), .model = try model.ref(gpa) };
-            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model }, .init(run_state, Running.done)) catch |e| {
+            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model, .blocks = blocks }, .init(run_state, Running.done)) catch |e| {
                 gpa.free(run_state.sid);
                 gpa.free(run_state.model);
                 gpa.destroy(run_state);
@@ -242,11 +250,33 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
             cmd.status = 202;
             cmd.result = try std.fmt.allocPrint(gpa, "{{\"session_id\":{f},\"model\":{f},\"status\":\"running\"}}", .{ json.fmtString(info.id), json.fmtString(run_state.model) });
         },
+        .commands => {
+            var b: std.ArrayList(u8) = .empty;
+            try b.appendSlice(a, "{\"commands\":[");
+            var n: usize = 0;
+            for (commands.builtin) |c| {
+                try b.print(a, "{s}{{\"name\":{f},\"description\":{f},\"argument_hint\":{f},\"source\":\"builtin\"}}", .{ if (n > 0) "," else "", json.fmtString(c.name), json.fmtString(c.description), json.fmtString(c.args) });
+                n += 1;
+            }
+            for (k.commands.list.items) |c| try b.print(a, ",{{\"name\":{f},\"description\":{f},\"argument_hint\":{f},\"source\":{f}}}", .{ json.fmtString(c.name), json.fmtString(c.description), json.fmtString(c.argument_hint), json.fmtString(c.source) });
+            for (k.skills.list.items) |sk| try b.print(a, ",{{\"name\":{f},\"description\":{f},\"argument_hint\":\"[task]\",\"source\":{f}}}", .{ json.fmtString(sk.name), json.fmtString(sk.description), json.fmtString(sk.path) });
+            try b.appendSlice(a, "]}");
+            cmd.result = try gpa.dupe(u8, b.items);
+        },
         .rewind => {
-            const ev = (k.store.getEvent(a, cmd.arg) catch null) orelse return notInSession(srv, cmd);
+            const v = json.parseOrNull(a, cmd.arg) orelse json.emptyObject();
+            const ev = (k.store.getEvent(a, json.str(v, "event_id")) catch null) orelse return notInSession(srv, cmd);
             if (cmd.sid.len > 0 and !std.mem.startsWith(u8, ev.session_id, cmd.sid)) return notInSession(srv, cmd);
-            k.store.setHead(ev.session_id, ev.id) catch return notInSession(srv, cmd);
-            cmd.result = try std.fmt.allocPrint(gpa, "{{\"session_id\":{f},\"head\":{f}}}", .{ json.fmtString(ev.session_id), json.fmtString(ev.id) });
+            if (k.scopeOf(ev.session_id) != null) {
+                cmd.status = 409;
+                cmd.result = try gpa.dupe(u8, "{\"error\":\"the session is busy\"}");
+                return false;
+            }
+            const res = rewind.rewind(k, a, ev.session_id, ev.id, .{ .files = json.boolOr(v, "files", true), .force = json.boolean(v, "force") }) catch return notInSession(srv, cmd);
+            const o = res.outcome;
+            cmd.result = try std.fmt.allocPrint(gpa, "{{\"session_id\":{f},\"head\":{f},\"restored\":{f},\"conflicts\":{f},\"failed\":{f}}}", .{
+                json.fmtString(ev.session_id), json.fmtString(ev.id), json.fmtValue(try json.from(a, o.restored)), json.fmtValue(try json.from(a, o.conflicts)), json.fmtValue(try json.from(a, o.failed)),
+            });
         },
         .@"export" => {
             const data = checkpoint.exportSession(k, a, cmd.sid) catch |e| {
@@ -412,6 +442,7 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
 
     if (get and eql(u8, first, "openapi.json")) return respondJson(request, 200, openapi_spec);
     if (get and eql(u8, first, "events")) return events(srv, request, queryParam(req.query, "session"));
+    if (get and eql(u8, first, "commands")) return command(srv, request, .{ .kind = .commands }, 200);
     if (eql(u8, first, "session")) {
         if (get and sid.len == 0) return withStore(srv, a, request, sid, listSessions);
         if (post and sid.len == 0) {
@@ -431,7 +462,8 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
         if (post and eql(u8, sub, "cancel")) return command(srv, request, .{ .kind = .cancel, .sid = sid }, 202);
         if (post and eql(u8, sub, "rewind")) {
             const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
-            return command(srv, request, .{ .kind = .rewind, .sid = sid, .arg = json.str(v, "event_id") }, 200);
+            if (json.str(v, "event_id").len == 0) return respondJson(request, 400, "{\"error\":\"event_id is required\"}");
+            return command(srv, request, .{ .kind = .rewind, .sid = sid, .arg = req.body }, 200);
         }
     }
     if (post and eql(u8, first, "checkpoint") and sid.len == 0) return command(srv, request, .{ .kind = .import, .arg = req.body }, 201);
@@ -534,10 +566,10 @@ const Subscriber = struct {
         if (sub.filter.len > 0 and u.session_id.len > 0 and !std.mem.startsWith(u8, u.session_id, sub.filter) and
             !(u.root_session_id.len > 0 and std.mem.startsWith(u8, u.root_session_id, sub.filter))) return;
         const kind = u.kind.name();
-        const msg = std.fmt.allocPrint(sub.gpa, "event: {s}\ndata: {{\"session_id\":{f},\"text\":{f},\"tool_id\":{f},\"tool_name\":{f},\"is_error\":{},\"parent_session_id\":{f},\"parent_tool_id\":{f},\"root_session_id\":{f},\"agent\":{f},\"depth\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d}}}\n\n", .{
+        const msg = std.fmt.allocPrint(sub.gpa, "event: {s}\ndata: {{\"session_id\":{f},\"text\":{f},\"tool_id\":{f},\"tool_name\":{f},\"is_error\":{},\"parent_session_id\":{f},\"parent_tool_id\":{f},\"root_session_id\":{f},\"agent\":{f},\"depth\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d},\"raw\":{f}}}\n\n", .{
             kind,                                json.fmtString(u.session_id),     json.fmtString(u.text),            json.fmtString(u.tool_id), json.fmtString(u.tool_name), u.is_error,
             json.fmtString(u.parent_session_id), json.fmtString(u.parent_tool_id), json.fmtString(u.root_session_id), json.fmtString(u.agent),   u.depth,                     u.tokens_in,
-            u.tokens_out,                        u.cost_usd,
+            u.tokens_out,                        u.cost_usd,                       json.fmtString(u.raw),
         }) catch return;
         sub.mu.lockUncancelable(sub.io);
         sub.queue.append(sub.gpa, msg) catch sub.gpa.free(msg);
@@ -621,7 +653,12 @@ fn ask(srv: *Server, k: *Kernel, q: Kernel.Ask) void {
     const label = if (q.label.len > 0) (std.fmt.allocPrint(srv.gpa, "[{s}] ", .{q.label}) catch "") else "";
     defer if (label.len > 0) srv.gpa.free(label);
     const text = std.fmt.bufPrint(&text_buf, "permission {s}: {s}{s} (POST /permission/{s} {{\"decision\":\"allow|always|reject\"}})", .{ perm_id, label, util.cutUtf8(q.summary, 800), perm_id }) catch q.summary;
-    k.emit(.{ .kind = .notice, .session_id = q.session_id, .parent_session_id = q.parent_session_id, .agent = q.agent, .tool_name = q.tool, .tool_id = perm_id, .text = text });
+    // details for clients that render approvals: the diff, the rules "always" saves
+    var raw_arena: std.heap.ArenaAllocator = .init(srv.gpa);
+    defer raw_arena.deinit();
+    const ra = raw_arena.allocator();
+    const raw = json.stringify(ra, json.object(ra, .{ .permission_id = perm_id, .command = q.command, .diff = q.diff, .rules = json.from(ra, q.rules) catch json.emptyArray(ra) }) catch json.emptyObject()) catch "";
+    k.emit(.{ .kind = .notice, .session_id = q.session_id, .parent_session_id = q.parent_session_id, .agent = q.agent, .tool_name = q.tool, .tool_id = perm_id, .text = text, .raw = raw });
 }
 
 /// The agent was cancelled before the client answered.
@@ -655,7 +692,7 @@ pub const openapi_spec =
     \\      "Session": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "cwd": {"type": "string"}, "head": {"type": "string"}, "events": {"type": "integer"}, "created_ns": {"type": "integer"}}},
     \\      "Event": {"type": "object", "properties": {"id": {"type": "string"}, "kind": {"type": "string", "enum": ["user", "assistant", "tool_result", "inner_tool_call", "tools_activated", "compaction", "plugin_load", "plugin_reload", "steer", "agent_spawn", "agent_report"]}, "ts_ns": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "tainted": {"type": "boolean"}, "payload": {"type": "object"}}},
     \\      "Child": {"type": "object", "description": "A sub-agent session started by this session", "properties": {"id": {"type": "string"}, "agent": {"type": "string"}, "title": {"type": "string"}, "state": {"type": "string", "enum": ["queued", "running", "done"]}, "events": {"type": "integer"}, "spawn_event": {"type": "string"}}},
-    \\      "Update": {"type": "object", "description": "Data of every /events message", "properties": {"session_id": {"type": "string"}, "text": {"type": "string"}, "tool_id": {"type": "string"}, "tool_name": {"type": "string"}, "is_error": {"type": "boolean"}, "parent_session_id": {"type": "string", "description": "set for a sub-agent's session"}, "parent_tool_id": {"type": "string", "description": "the parent's agent tool call"}, "root_session_id": {"type": "string"}, "agent": {"type": "string"}, "depth": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}}},
+    \\      "Update": {"type": "object", "description": "Data of every /events message", "properties": {"session_id": {"type": "string"}, "text": {"type": "string"}, "tool_id": {"type": "string"}, "tool_name": {"type": "string"}, "is_error": {"type": "boolean"}, "parent_session_id": {"type": "string", "description": "set for a sub-agent's session"}, "parent_tool_id": {"type": "string", "description": "the parent's agent tool call"}, "root_session_id": {"type": "string"}, "agent": {"type": "string"}, "depth": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}, "raw": {"type": "string", "description": "JSON details: a tool_call's input; a permission notice's {permission_id, command, diff, rules}"}}},
     \\      "TurnResult": {"type": "object", "properties": {"session_id": {"type": "string"}, "model": {"type": "string"}, "stop_reason": {"type": "string"}, "steps": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}, "error": {"type": ["string", "null"]}}},
     \\      "Error": {"type": "object", "properties": {"error": {"type": "string"}}}
     \\    }
@@ -669,10 +706,11 @@ pub const openapi_spec =
     \\    },
     \\    "/session/{id}": {"get": {"summary": "Session with its current branch (root to head)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "session", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/Session"}, {"type": "object", "properties": {"path": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}}}}]}}}}, "404": {"description": "not found"}}}},
     \\    "/session/{id}/tree": {"get": {"summary": "Event tree (text)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "tree", "content": {"text/plain": {}}}}}},
-    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn. Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "wait": {"type": "boolean", "default": false}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text or unknown model"}, "409": {"description": "a turn is already running on this session"}}}},
+    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn (slash commands and @-mentions in the text are expanded). Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "wait": {"type": "boolean", "default": false}, "images": {"type": "array", "description": "images sent with the text (PNG, JPEG, GIF, WebP; at most 5 MB each)", "items": {"type": "object", "required": ["media_type", "data"], "properties": {"media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text, unknown model or invalid image"}, "409": {"description": "a turn is already running on this session"}}}},
     \\    "/session/{id}/cancel": {"post": {"summary": "Cancel this session's running turn and the sub-agents it waits on (background sub-agents keep running)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"202": {"description": "cancelling"}, "409": {"description": "no turn is running"}}}},
     \\    "/session/{id}/children": {"get": {"summary": "The sub-agent sessions this session started", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "children", "content": {"application/json": {"schema": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/components/schemas/Child"}}}}}}}}}},
-    \\    "/session/{id}/rewind": {"post": {"summary": "Move the head to an earlier event", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"event_id": {"type": "string"}}}}}}, "responses": {"200": {"description": "moved"}}}},
+    \\    "/session/{id}/rewind": {"post": {"summary": "Move the head to an earlier event and restore the files oi wrote since", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["event_id"], "properties": {"event_id": {"type": "string"}, "files": {"type": "boolean", "default": true, "description": "also restore the workspace files"}, "force": {"type": "boolean", "default": false, "description": "overwrite files changed since oi wrote them"}}}}}}, "responses": {"200": {"description": "moved; lists restored, conflicting and failed files"}, "409": {"description": "the session is busy"}}}},
+    \\    "/commands": {"get": {"summary": "Slash commands the agent expands: /compact, custom commands, skills", "responses": {"200": {"description": "{commands: [{name, description, argument_hint, source}]}"}}}},
     \\    "/session/{id}/checkpoint": {"get": {"summary": "Export a portable checkpoint (no credentials)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "checkpoint document"}}}},
     \\    "/checkpoint": {"post": {"summary": "Import a checkpoint", "requestBody": {"content": {"application/json": {}}}, "responses": {"201": {"description": "imported"}}}},
     \\    "/permission/{id}": {"post": {"summary": "Answer a permission request announced on /events", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"decision": {"type": "string", "enum": ["allow", "always", "reject"]}}}}}}, "responses": {"200": {"description": "recorded"}}}},

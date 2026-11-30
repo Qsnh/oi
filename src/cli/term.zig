@@ -260,6 +260,8 @@ pub const Key = union(enum) {
     ctrl_z,
     ctrl_p,
     ctrl_o,
+    /// Ctrl+V: paste an image from the clipboard.
+    ctrl_v,
     page_up,
     page_down,
     wheel_up: Pos,
@@ -333,6 +335,7 @@ pub const KeyReader = struct {
                 0x06 => .right,
                 0x10 => .ctrl_p,
                 0x0f => .ctrl_o,
+                0x16 => .ctrl_v,
                 0x0e => .down,
                 0x03 => .ctrl_c,
                 0x04 => .ctrl_d,

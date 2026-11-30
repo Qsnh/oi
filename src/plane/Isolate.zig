@@ -552,6 +552,12 @@ fn hostSync(inst: *Isolate, ctx: *js.Context, args: []const js.Value, _: c_int) 
         if (p.registerAgent(inst.handle, v)) |e| return js.throwError(ctx, e);
         return js.undefined_value;
     }
+    if (eql(u8, op, "command") and inst.kind == .plugin) {
+        const v = json.parseOrNull(a, payload) orelse return js.throwError(ctx, "registerCommand: spec must be JSON");
+        const p = inst.plane orelse return js.throwError(ctx, "registerCommand: not a plugin");
+        if (p.registerCommand(inst.handle, v)) |e| return js.throwError(ctx, e);
+        return js.undefined_value;
+    }
     if (eql(u8, op, "config")) {
         const s = std.fmt.allocPrint(a, "{{\"cwd\":{f},\"model\":{f},\"mode\":{f},\"plugin\":{f}}}", .{
             json.fmtString(k.cfg.cwd), json.fmtString(k.cfg.model), json.fmtString(k.cfg.mode.name()), json.fmtString(inst.name),
@@ -651,6 +657,11 @@ const plugin_prelude =
     \\    registerAgent(spec) {
     \\      if (!spec || typeof spec.name !== "string") throw new TypeError("registerAgent: spec.name is required");
     \\      sync("agent", JSON.stringify(spec));
+    \\    },
+    \\    // A slash command: {name, description?, argument_hint?, model?, prompt} where prompt may use $ARGUMENTS, $1..$9
+    \\    registerCommand(spec) {
+    \\      if (!spec || typeof spec.name !== "string" || typeof spec.prompt !== "string") throw new TypeError("registerCommand: spec.name and spec.prompt are required");
+    \\      sync("command", JSON.stringify(spec));
     \\    },
     \\    tools: Object.freeze({
     \\      // -> Promise<{content: string, is_error: boolean}>; gated like any other call.

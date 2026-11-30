@@ -147,6 +147,7 @@ const is_darwin = builtin.os.tag.isDarwin();
 
 /// The stored value, allocated in `a`; null when absent or unavailable.
 pub fn keychainGet(a: Allocator, io: Io, name: []const u8) ?[]const u8 {
+    if (file_store.path()) |p| return file_store.get(a, io, p, name);
     if (is_windows) return win.get(a, name);
     const argv: []const []const u8 = if (is_darwin)
         &.{ "security", "find-generic-password", "-s", "oi", "-a", name, "-w" }
@@ -159,6 +160,7 @@ pub fn keychainGet(a: Allocator, io: Io, name: []const u8) ?[]const u8 {
 }
 
 pub fn keychainSet(a: Allocator, io: Io, name: []const u8, value: []const u8) bool {
+    if (file_store.path()) |p| return file_store.set(a, io, p, name, value);
     if (is_windows) return win.set(a, name, value);
     if (is_darwin) {
         const r = std.process.run(a, io, .{ .argv = &.{ "security", "add-generic-password", "-U", "-s", "oi", "-a", name, "-w", value } }) catch return false;
@@ -182,6 +184,7 @@ pub fn keychainSet(a: Allocator, io: Io, name: []const u8, value: []const u8) bo
 }
 
 pub fn keychainDelete(a: Allocator, io: Io, name: []const u8) bool {
+    if (file_store.path()) |p| return file_store.set(a, io, p, name, null);
     if (is_windows) return win.delete(a, name);
     const argv: []const []const u8 = if (is_darwin)
         &.{ "security", "delete-generic-password", "-s", "oi", "-a", name }
@@ -195,6 +198,7 @@ pub fn keychainDelete(a: Allocator, io: Io, name: []const u8) bool {
 /// and Windows only: macOS has no cheap listing, so callers there check
 /// names one by one.
 pub fn keychainAccounts(a: Allocator, io: Io) []const []const u8 {
+    if (file_store.path()) |p| return file_store.accounts(a, io, p);
     if (is_windows) return win.accounts(a);
     if (is_darwin) return &.{};
     const r = std.process.run(a, io, .{ .argv = &.{ "secret-tool", "search", "--all", "service", "oi" } }) catch return &.{};
@@ -210,6 +214,50 @@ pub fn keychainAccounts(a: Allocator, io: Io) []const []const u8 {
     }
     return out.items;
 }
+
+/// OI_KEYCHAIN_FILE=<path> replaces the OS keychain with a 0600 JSON file
+/// ({"name": "value"}), for tests and headless machines without a secret
+/// service.
+const file_store = struct {
+    fn path() ?[]const u8 {
+        const p = std.c.getenv("OI_KEYCHAIN_FILE") orelse return null;
+        const s = std.mem.span(p);
+        return if (s.len > 0) s else null;
+    }
+
+    fn load(a: Allocator, io: Io, p: []const u8) ?std.json.ObjectMap {
+        const data = Io.Dir.cwd().readFileAlloc(io, p, a, .limited(4 << 20)) catch return null;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, data, .{ .allocate = .alloc_always }) catch return null;
+        return if (v == .object) v.object else null;
+    }
+
+    fn get(a: Allocator, io: Io, p: []const u8, name: []const u8) ?[]const u8 {
+        const m = load(a, io, p) orelse return null;
+        const v = m.get(name) orelse return null;
+        return if (v == .string and v.string.len > 0) v.string else null;
+    }
+
+    /// Stores (or, with a null value, deletes) one item.
+    fn set(a: Allocator, io: Io, p: []const u8, name: []const u8, value: ?[]const u8) bool {
+        var m: std.json.ObjectMap = load(a, io, p) orelse .empty;
+        if (value) |v| {
+            m.put(a, name, .{ .string = v }) catch return false;
+        } else if (!m.orderedRemove(name)) return false;
+        const text = std.json.Stringify.valueAlloc(a, std.json.Value{ .object = m }, .{}) catch return false;
+        const cwd = Io.Dir.cwd();
+        const perms: Io.File.Permissions = if (is_windows) .default_file else .fromMode(0o600);
+        var f = cwd.createFile(io, p, .{ .permissions = perms }) catch return false;
+        defer f.close(io);
+        if (!is_windows) f.setPermissions(io, perms) catch {};
+        f.writeStreamingAll(io, text) catch return false;
+        return true;
+    }
+
+    fn accounts(a: Allocator, io: Io, p: []const u8) []const []const u8 {
+        const m = load(a, io, p) orelse return &.{};
+        return m.keys();
+    }
+};
 
 const win = if (is_windows) struct {
     const windows = std.os.windows;

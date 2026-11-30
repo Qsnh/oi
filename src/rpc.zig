@@ -31,6 +31,9 @@ const util = @import("util.zig");
 const config = @import("config.zig");
 const agent = @import("agent.zig");
 const checkpoint = @import("checkpoint.zig");
+const rewind = @import("rewind.zig");
+const media = @import("media.zig");
+const commands = @import("commands.zig");
 const dispatch = @import("dispatch.zig");
 const plane = @import("plane/plane.zig");
 const catalog = @import("catalog.zig");
@@ -314,14 +317,15 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
                 return q.failData(Code.unsupported_version, "Unsupported protocol version", "{{\"requested\":{d},\"supported\":[{d}]}}", .{ pv.integer, protocol_version });
             }
             r.initialized = true;
-            q.reply("{{\"protocolVersion\":{d},\"info\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}},\"capabilities\":{{\"session\":{{\"prompt\":{{\"embeddedContext\":{{}}}}}}}}}}", .{ protocol_version, json.fmtString(version) });
+            q.reply("{{\"protocolVersion\":{d},\"info\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}},\"capabilities\":{{\"session\":{{\"prompt\":{{\"embeddedContext\":{{}},\"image\":{{}}}}}}}}}}", .{ protocol_version, json.fmtString(version) });
         },
         .@"session/new" => {
             const cwd = json.strOr(params, "cwd", k.cfg.cwd);
             if (!std.fs.path.isAbsolute(cwd)) return q.fail(Code.invalid_params, "cwd must be an absolute path");
             const sid = k.store.createSession(a, cwd, .{}) catch return q.fail(Code.internal, k.store.errmsg());
             const s = try activate(r, sid, cwd, k.model);
-            q.reply("{{\"sessionId\":{f},\"configOptions\":{s},\"availableCommands\":[]}}", .{ json.fmtString(sid), try configOptions(r, a, s) });
+            q.reply("{{\"sessionId\":{f},\"configOptions\":{s},\"availableCommands\":{s}}}", .{ json.fmtString(sid), try configOptions(r, a, s), try availableCommands(k, a, "") });
+            announceCommands(r, s.id);
         },
         .@"session/list" => {
             const want_cwd = json.str(params, "cwd");
@@ -360,7 +364,8 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
             // current-state synchronization: announce children, then the state
             announceChildren(r, a, info.id);
             sendState(r, a, info.id, if (k.scopeOf(info.id) != null) "running" else "idle", "", "");
-            q.reply("{{\"configOptions\":{s},\"availableCommands\":[]}}", .{try configOptions(r, a, s)});
+            q.reply("{{\"configOptions\":{s},\"availableCommands\":{s}}}", .{ try configOptions(r, a, s), try availableCommands(k, a, "") });
+            announceCommands(r, s.id);
         },
         .@"session/close" => {
             const sid = json.str(params, "sessionId");
@@ -395,6 +400,7 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
                 s.model = k.catalog.resolve(value) orelse return q.fail(Code.invalid_params, try std.fmt.allocPrint(a, "unknown model \"{s}\"", .{value}));
             } else if (std.mem.eql(u8, id, "mode")) {
                 k.cfg.mode = config.PermissionMode.parse(value) orelse return q.fail(Code.invalid_params, "mode must be ask, auto or read-only");
+                k.cfg.mode_from_project = false;
             } else if (std.mem.eql(u8, id, "effort")) {
                 for (config.effort_levels) |l| {
                     if (std.mem.eql(u8, l, value)) break;
@@ -447,8 +453,11 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
         .@"_oi/rewind" => {
             const ev = (k.store.getEvent(a, json.str(params, "eventId")) catch null) orelse return q.fail(Code.invalid_params, "unknown eventId");
             if (k.scopeOf(ev.session_id) != null) return q.fail(Code.invalid_params, "the session is busy");
-            k.store.setHead(ev.session_id, ev.id) catch return q.fail(Code.internal, k.store.errmsg());
-            q.reply("{{\"sessionId\":{f},\"head\":{f}}}", .{ json.fmtString(ev.session_id), json.fmtString(ev.id) });
+            const res = rewind.rewind(k, a, ev.session_id, ev.id, .{ .files = json.boolOr(params, "files", true), .force = json.boolean(params, "force") }) catch return q.fail(Code.internal, k.store.errmsg());
+            const o = res.outcome;
+            q.reply("{{\"sessionId\":{f},\"head\":{f},\"restored\":{f},\"conflicts\":{f},\"failed\":{f}}}", .{
+                json.fmtString(ev.session_id), json.fmtString(ev.id), json.fmtValue(try json.from(a, o.restored)), json.fmtValue(try json.from(a, o.conflicts)), json.fmtValue(try json.from(a, o.failed)),
+            });
         },
         .@"_oi/checkpoint/export" => {
             const data = checkpoint.exportSession(k, a, json.str(params, "sessionId")) catch |e| return q.fail(Code.invalid_params, errorText(e));
@@ -509,7 +518,7 @@ fn prompt(r: *Rpc, a: Allocator, q: Request, params: json.Value) Allocator.Error
     const blocks = json.get(params, "prompt") orelse return q.fail(Code.invalid_params, "prompt is required");
     if (blocks != .array or blocks.array.items.len == 0) return q.fail(Code.invalid_params, "prompt must be a non-empty array of content blocks");
     const text = promptText(a, blocks) catch |e| return switch (e) {
-        error.Unsupported => q.fail(Code.invalid_params, "unsupported content block (oi accepts text, resource_link and resource)"),
+        error.Unsupported => q.fail(Code.invalid_params, "unsupported content block (oi accepts text, image, resource_link and resource)"),
         error.OutOfMemory => error.OutOfMemory,
     };
     const raw_key = json.str(params, "idempotencyKey");
@@ -533,7 +542,14 @@ fn prompt(r: *Rpc, a: Allocator, q: Request, params: json.Value) Allocator.Error
 /// message. The turn's state updates follow from the sink.
 fn startTurn(r: *Rpc, s: *Sess, id_json: []const u8, text: []const u8, blocks_json: []const u8, key: []const u8) void {
     const k = r.k;
-    const t = agent.startPrompt(k, .{ .sid = s.id, .text = text, .model = s.model, .effort = s.effort, .key = key }, .init(s, turnDone)) catch |e| {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var why: []const u8 = "";
+    const images = promptImages(sa, json.parseOrNull(sa, blocks_json) orelse .null, &why) catch |e| {
+        return failRaw(r, id_json, Code.invalid_params, if (e == error.Invalid) why else "out of memory");
+    };
+    const t = agent.startPrompt(k, .{ .sid = s.id, .text = text, .model = s.model, .effort = s.effort, .key = key, .blocks = images }, .init(s, turnDone)) catch |e| {
         return failRaw(r, id_json, Code.internal, switch (e) {
             error.Busy => "the session is busy",
             error.OutOfMemory => "out of memory",
@@ -541,8 +557,11 @@ fn startTurn(r: *Rpc, s: *Sess, id_json: []const u8, text: []const u8, blocks_js
         });
     };
     s.turn = t;
-    replyRaw(r, id_json, "{{\"messageId\":{f}}}", .{json.fmtString(t.user_event_id)});
-    update(r, s.id, "{{\"sessionUpdate\":\"user_message\",\"messageId\":{f},\"content\":{s}}}", .{ json.fmtString(t.user_event_id), blocks_json });
+    // a command the kernel handles without a user message (/compact) still
+    // gets a message id; it inserts nothing to echo
+    const mid = if (t.user_event_id.len > 0) t.user_event_id else (util.newId(sa, k.io, "c_") catch "c_");
+    replyRaw(r, id_json, "{{\"messageId\":{f}}}", .{json.fmtString(mid)});
+    if (t.user_event_id.len > 0) update(r, s.id, "{{\"sessionUpdate\":\"user_message\",\"messageId\":{f},\"content\":{s}}}", .{ json.fmtString(mid), blocks_json });
 }
 
 fn turnDone(s: *Sess, k: *Kernel, _: Kernel.Result) void {
@@ -603,12 +622,91 @@ fn promptText(a: Allocator, blocks: json.Value) error{ OutOfMemory, Unsupported 
             try b.appendSlice(a, json.str(blk, "text"));
         } else if (std.mem.eql(u8, t, "resource")) {
             const res = json.get(blk, "resource") orelse json.emptyObject();
+            // an embedded image travels as an image block (promptImages)
+            if (json.str(res, "blob").len > 0 and media.Format.fromMediaType(json.str(res, "mimeType")) != null) continue;
             try b.print(a, "\n\n<resource uri={f}>\n{s}\n</resource>", .{ json.fmtString(json.str(res, "uri")), json.str(res, "text") });
         } else if (std.mem.eql(u8, t, "resource_link")) {
             try b.print(a, "\n\n(see {s})", .{json.str(blk, "uri")});
-        } else return error.Unsupported;
+        } else if (!std.mem.eql(u8, t, "image")) return error.Unsupported;
     }
     return b.items;
+}
+
+/// The images of an ACP prompt (image blocks, embedded image resources)
+/// as canonical blocks.
+fn promptImages(a: Allocator, blocks: json.Value, why: *[]const u8) error{ OutOfMemory, Invalid }!json.Value {
+    var list: std.ArrayList(json.Value) = .empty;
+    for (json.items(blocks)) |blk| {
+        const t = json.str(blk, "type");
+        if (std.mem.eql(u8, t, "image")) {
+            try list.append(a, try json.object(a, .{ .media_type = json.str(blk, "mimeType"), .data = json.str(blk, "data") }));
+        } else if (std.mem.eql(u8, t, "resource")) {
+            const res = json.get(blk, "resource") orelse continue;
+            if (json.str(res, "blob").len > 0 and media.Format.fromMediaType(json.str(res, "mimeType")) != null) {
+                try list.append(a, try json.object(a, .{ .media_type = json.str(res, "mimeType"), .data = json.str(res, "blob") }));
+            }
+        }
+    }
+    return agent.imageBlocks(a, list.items, why);
+}
+
+/// Custom commands, skills and /compact as ACP `availableCommands`, plus
+/// `extra` (a JSON fragment of more entries, e.g. MCP prompts).
+fn availableCommands(k: *Kernel, a: Allocator, extra: []const u8) Allocator.Error![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.append(a, '[');
+    var n: usize = 0;
+    for (commands.builtin) |c| {
+        try b.print(a, "{s}{{\"name\":{f},\"description\":{f},\"input\":{{\"hint\":{f}}}}}", .{ if (n > 0) "," else "", json.fmtString(c.name), json.fmtString(c.description), json.fmtString(c.args) });
+        n += 1;
+    }
+    for (k.commands.list.items) |c| {
+        try b.print(a, ",{{\"name\":{f},\"description\":{f},\"input\":{{\"hint\":{f}}}}}", .{ json.fmtString(c.name), json.fmtString(c.description), json.fmtString(c.argument_hint) });
+    }
+    for (k.skills.list.items) |sk| {
+        if (k.commands.find(sk.name) != null) continue;
+        try b.print(a, ",{{\"name\":{f},\"description\":{f},\"input\":{{\"hint\":\"[task]\"}}}}", .{ json.fmtString(sk.name), json.fmtString(util.firstLine(sk.description, 200)) });
+    }
+    if (extra.len > 0) {
+        try b.append(a, ',');
+        try b.appendSlice(a, extra);
+    }
+    try b.append(a, ']');
+    return b.items;
+}
+
+/// Sends `available_commands_update` once MCP prompts are listed.
+fn announceCommands(r: *Rpc, sid: []const u8) void {
+    const k = r.k;
+    const e = k.ext orelse return;
+    const Ann = struct {
+        r: *Rpc,
+        sid: []u8,
+        fn done(an: *@This(), kk: *Kernel, res: Kernel.Result) void {
+            defer {
+                kk.gpa.free(an.sid);
+                kk.gpa.destroy(an);
+            }
+            var scratch: std.heap.ArenaAllocator = .init(kk.gpa);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            const v = json.parseOrNull(a, res.text) orelse return;
+            if (json.arr(v, "commands").len == 0) return;
+            var extra: std.ArrayList(u8) = .empty;
+            for (json.arr(v, "commands"), 0..) |c, i| {
+                extra.print(a, "{s}{{\"name\":{f},\"description\":{f},\"input\":{{\"hint\":{f}}}}}", .{ if (i > 0) "," else "", json.fmtString(json.str(c, "name")), json.fmtString(json.str(c, "description")), json.fmtString(json.str(c, "argument_hint")) }) catch return;
+            }
+            const all = availableCommands(kk, a, extra.items) catch return;
+            if (an.r.sessions.get(an.sid) == null) return;
+            update(an.r, an.sid, "{{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":{s}}}", .{all});
+        }
+    };
+    const an = k.gpa.create(Ann) catch return;
+    an.* = .{ .r = r, .sid = k.gpa.dupe(u8, sid) catch {
+        k.gpa.destroy(an);
+        return;
+    } };
+    e.vtable.list_commands(e.ptr, .init(an, Ann.done));
 }
 
 // ---- state, usage, config ---------------------------------------------------------
@@ -790,18 +888,23 @@ fn ask(r: *Rpc, k: *Kernel, q: Kernel.Ask) void {
     const id = r.next_id;
     r.perms.put(r.gpa, id, q.id) catch return k.answer(q.id, .no);
     r.asks.put(r.gpa, q.id, .{ .req = id, .sid = r.gpa.dupe(u8, q.session_id) catch "" }) catch {};
-    const always = std.fmt.allocPrint(a, "Always allow {s}", .{q.tool}) catch "Always allow";
+    const rules_text = std.mem.join(a, ", ", q.rules) catch "";
+    const always = std.fmt.allocPrint(a, "Always allow {s}", .{rules_text}) catch "Always allow";
+    // a write or edit carries the diff it would make
+    const diff_content = if (q.diff.len > 0) (std.fmt.allocPrint(a, ",\"content\":[{{\"type\":\"content\",\"content\":{{\"type\":\"text\",\"text\":{f}}}}}]", .{json.fmtString(std.fmt.allocPrint(a, "```diff\n{s}\n```", .{std.mem.trimEnd(u8, q.diff, "\n")}) catch "")}) catch "") else "";
     const subj = (if (q.command.len > 0 and q.call_id.len > 0)
         std.fmt.allocPrint(a, "{{\"type\":\"command\",\"command\":{f},\"cwd\":{f},\"toolCallId\":{f}}}", .{ json.fmtString(q.command), json.fmtString(q.cwd), json.fmtString(q.call_id) })
     else if (q.command.len > 0)
         std.fmt.allocPrint(a, "{{\"type\":\"command\",\"command\":{f},\"cwd\":{f}}}", .{ json.fmtString(q.command), json.fmtString(q.cwd) })
     else
-        std.fmt.allocPrint(a, "{{\"type\":\"tool_call\",\"toolCall\":{{\"toolCallId\":{f},\"name\":{f},\"title\":{f},\"kind\":\"{s}\"}}}}", .{
-            json.fmtString(if (q.call_id.len > 0) q.call_id else (std.fmt.allocPrint(a, "perm-{d}", .{id}) catch "perm")), json.fmtString(q.tool), json.fmtString(q.summary), toolKind(q.tool),
+        std.fmt.allocPrint(a, "{{\"type\":\"tool_call\",\"toolCall\":{{\"toolCallId\":{f},\"name\":{f},\"title\":{f},\"kind\":\"{s}\"{s}}}}}", .{
+            json.fmtString(if (q.call_id.len > 0) q.call_id else (std.fmt.allocPrint(a, "perm-{d}", .{id}) catch "perm")), json.fmtString(q.tool), json.fmtString(q.summary), toolKind(q.tool), diff_content,
         })) catch "null";
+    // no reusable rule: no "always" option
+    const always_opt = if (q.rules.len > 0) (std.fmt.allocPrint(a, ",{{\"optionId\":\"always\",\"name\":{f},\"kind\":\"allow_always\"}}", .{json.fmtString(always)}) catch "") else "";
     sendState(r, a, q.session_id, "requires_action", "", "");
-    send(r, "{{\"jsonrpc\":\"2.0\",\"id\":\"oi-{d}\",\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":{f},\"title\":{f},\"description\":{f},\"subject\":{s},\"options\":[{{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}},{{\"optionId\":\"always\",\"name\":{f},\"kind\":\"allow_always\"}},{{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}}]}}}}", .{
-        id, json.fmtString(q.session_id), json.fmtString(util.firstLine(q.summary, 200)), json.fmtString(q.label), subj, json.fmtString(always),
+    send(r, "{{\"jsonrpc\":\"2.0\",\"id\":\"oi-{d}\",\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":{f},\"title\":{f},\"description\":{f},\"subject\":{s},\"options\":[{{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}}{s},{{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}}]}}}}", .{
+        id, json.fmtString(q.session_id), json.fmtString(util.firstLine(q.summary, 200)), json.fmtString(q.label), subj, always_opt,
     });
 }
 
@@ -906,7 +1009,9 @@ pub fn stopReason(s: []const u8) []const u8 {
     for (passthrough) |p| if (std.mem.eql(u8, s, p)) return p;
     if (std.mem.eql(u8, s, "max_steps")) return "max_turn_requests";
     if (std.mem.eql(u8, s, "budget")) return "_budget";
-    return "end_turn";
+    // a user_prompt hook blocked the message
+    if (std.mem.eql(u8, s, "blocked")) return "_blocked";
+    return "end_turn"; // includes "compacted" (/compact)
 }
 
 /// ACP ToolKind for a tool name.

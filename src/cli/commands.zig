@@ -82,21 +82,31 @@ pub fn log(c: Ctx) !u8 {
 }
 
 pub fn rewind(c: Ctx) !u8 {
-    if (c.rest.len < 1) {
-        std.debug.print("usage: oi rewind <event-id> [-s session]\n", .{});
+    var target: []const u8 = "";
+    var opts: oi.rewind.Options = .{};
+    for (c.rest) |arg| {
+        if (std.mem.eql(u8, arg, "--no-files")) {
+            opts.files = false;
+        } else if (std.mem.eql(u8, arg, "--force")) {
+            opts.force = true;
+        } else target = arg;
+    }
+    if (target.len == 0) {
+        std.debug.print("usage: oi rewind <event-id> [-s session] [--no-files] [--force]\n", .{});
         return 2;
     }
-    const ev = try c.k.store.getEvent(c.arena, c.rest[0]) orelse return err("no event {s}", .{c.rest[0]});
+    const ev = try c.k.store.getEvent(c.arena, target) orelse return err("no event {s}", .{target});
     if (c.session.len > 0) {
         const info = try c.k.store.getSession(c.arena, c.session);
         if (info == null or !std.mem.eql(u8, info.?.id, ev.session_id)) return err("that event belongs to another session", .{});
     }
-    c.k.store.setHead(ev.session_id, ev.id) catch |e| return err("{s}", .{@errorName(e)});
+    const res = oi.rewind.rewind(c.k, c.arena, ev.session_id, ev.id, opts) catch |e| return err("{s}", .{@errorName(e)});
     var so: Stdout = .{};
     const w = so.init(c.io());
     try w.print("session {s} head → {s} ({s})\n", .{ ev.session_id, oi.checkpoint.shortId(ev.id), ev.kind });
+    if (res.summary.len > 0) try w.print("{s}\n", .{res.summary});
     try w.flush();
-    return 0;
+    return if (res.outcome.conflicts.len > 0 or res.outcome.failed.len > 0) 1 else 0;
 }
 
 pub fn checkpoint(c: Ctx) !u8 {

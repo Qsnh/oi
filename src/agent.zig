@@ -20,6 +20,9 @@ const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
 const Turn = @import("Turn.zig");
 const subagent = @import("subagent.zig");
+const search = @import("search.zig");
+const skills = @import("skills.zig");
+const media = @import("media.zig");
 const Model = @import("catalog.zig").Model;
 const Event = Store.Event;
 
@@ -59,7 +62,28 @@ pub const PromptOptions = struct {
     effort: ?[]const u8 = null,
     /// Idempotency key digest stored on the user event.
     key: []const u8 = "",
+    /// Images sent with the text (canonical image blocks; see `imageBlocks`).
+    blocks: json.Value = .null,
+    /// Expand slash commands and @-mentions (default for typed prompts).
+    expand: bool = true,
 };
+
+/// Canonical image blocks from client-supplied images
+/// ([{"media_type"|"mimeType", "data"}]), validated. The error names the
+/// first bad image.
+pub fn imageBlocks(a: Allocator, list: []const json.Value, why: *[]const u8) error{ OutOfMemory, Invalid }!json.Value {
+    if (list.len == 0) return .null;
+    var out = json.emptyArray(a);
+    for (list, 0..) |iv, i| {
+        const mt = json.strOr(iv, "media_type", json.str(iv, "mimeType"));
+        const img = media.fromBase64(a, mt, json.str(iv, "data")) catch |e| {
+            why.* = std.fmt.allocPrint(a, "image {d}: {s}", .{ i + 1, media.describeError(e) }) catch "invalid image";
+            return error.Invalid;
+        };
+        try json.push(&out, try media.block(a, img));
+    }
+    return out;
+}
 
 /// Appends a human message and runs the loop until the model ends its
 /// turn, pumping the kernel meanwhile (other turns keep advancing).
@@ -74,7 +98,7 @@ pub fn promptWith(k: *Kernel, a: Allocator, opts: PromptOptions) TurnResult {
     k.cancel.reset();
     const scope = Scope.create(k, .{ .sid = opts.sid, .model = opts.model }) catch return .{ .stop_reason = "error", .err = "out of memory" };
     defer scope.release();
-    const t = Turn.start(k, scope, .{ .text = opts.text }) catch |e| return .{ .stop_reason = "error", .err = switch (e) {
+    const t = Turn.start(k, scope, .{ .text = opts.text, .blocks = opts.blocks, .expand = opts.expand }) catch |e| return .{ .stop_reason = "error", .err = switch (e) {
         error.OutOfMemory => "out of memory",
         error.Busy => "a turn is already running on this session",
         error.Store => a.dupe(u8, k.store.errmsg()) catch "store error",
@@ -132,7 +156,7 @@ pub fn startPrompt(k: *Kernel, opts: PromptOptions, on_done: Kernel.Cont) Turn.E
     if (k.scopeOf(opts.sid) != null) return error.Busy;
     const scope = try Scope.create(k, .{ .sid = opts.sid, .model = opts.model, .effort = opts.effort });
     defer scope.release();
-    return Turn.start(k, scope, .{ .text = opts.text, .on_done = on_done, .key = opts.key });
+    return Turn.start(k, scope, .{ .text = opts.text, .on_done = on_done, .key = opts.key, .blocks = opts.blocks, .expand = opts.expand });
 }
 
 pub fn recordAssistant(k: *Kernel, a: Allocator, s: *const Scope, res: llm.Result, message_id: []const u8) !void {
@@ -262,9 +286,9 @@ const MsgBuilder = struct {
     fn appendEvents(b: *MsgBuilder, events: []const Event) Allocator.Error!void {
         const eql = std.mem.eql;
         for (events) |ev| {
-            if (eql(u8, ev.kind, "user") or eql(u8, ev.kind, "steer")) {
+            if (eql(u8, ev.kind, "user") or eql(u8, ev.kind, "steer") or eql(u8, ev.kind, "context")) {
                 const v = json.parseOrNull(b.a, ev.payload) orelse continue;
-                try b.push("user", try textBlocks(b.a, json.str(v, "text")));
+                try b.push("user", try userBlocks(b.a, v));
             } else if (eql(u8, ev.kind, "assistant")) {
                 const v = json.parseOrNull(b.a, ev.payload) orelse continue;
                 if (eql(u8, json.str(v, "stop_reason"), "refusal")) continue; // discard declined partial output
@@ -304,7 +328,9 @@ const MsgBuilder = struct {
                 } else continue; // orphaned result (rewound past its tool_use)
                 _ = b.pending.orderedRemove(idx);
                 var blocks = json.emptyArray(b.a);
-                try json.push(&blocks, try resultBlock(b.a, id, json.str(v, "content"), json.boolean(v, "is_error")));
+                var blk = try resultBlock(b.a, id, json.str(v, "content"), json.boolean(v, "is_error"));
+                if (json.arr(v, "images").len > 0) try blk.object.put(b.a, "images", json.get(v, "images").?);
+                try json.push(&blocks, blk);
                 try b.push("user", blocks);
             }
         }
@@ -331,6 +357,16 @@ fn resultBlock(a: Allocator, id: []const u8, content: []const u8, is_error: bool
         .content = content,
         .is_error = if (is_error) @as(?bool, true) else null,
     });
+}
+
+/// A user (or steer / hook context) event's content: its text, then the
+/// blocks attached to it (images, @-mentioned files).
+fn userBlocks(a: Allocator, v: json.Value) Allocator.Error!json.Value {
+    var arr = json.emptyArray(a);
+    const text = json.str(v, "text");
+    if (text.len > 0) try json.push(&arr, try llm.textBlock(a, text));
+    for (json.arr(v, "blocks")) |blk| try json.push(&arr, blk);
+    return arr;
 }
 
 pub fn textBlocks(a: Allocator, text: []const u8) Allocator.Error!json.Value {
@@ -397,11 +433,12 @@ pub fn needsCompaction(k: *const Kernel, path: []const Event) bool {
 /// The summary request: the same system prompt, tools and history as the
 /// loop's own requests, with the instruction appended, so the call reads
 /// the cached prefix instead of paying for the whole conversation again.
-pub fn compactionRequest(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) Allocator.Error!llm.Request {
+pub fn compactionRequest(k: *Kernel, a: Allocator, s: *Scope, path: []const Event, focus: []const u8) Allocator.Error!llm.Request {
     var mb: MsgBuilder = .init(a);
     mb.msgs = try buildMessages(a, path);
     var instr: std.ArrayList(u8) = .empty;
     try instr.appendSlice(a, compact_prompt);
+    if (focus.len > 0) try instr.print(a, "\nThe user asked the summary to focus on: {s}", .{focus});
     // background agents outlive the compacted context: keep them in the summary
     var first = true;
     for (k.agents.childrenOf(a, s.sid)) |c| {
@@ -467,8 +504,9 @@ pub fn systemPrompt(k: *Kernel, a: Allocator, s_in: *Scope) Allocator.Error![]co
 fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
     try w.writeAll(if (s.isRoot()) base_prompt else subagent_prompt);
     try w.writeAll("\n\n" ++ gate.taint_policy);
+    try w.writeAll("\n\nUse grep and glob to search the code; use bash for builds, tests and git.");
     if (k.ext != null) {
-        try w.writeAll("\n\nOnly a few tools are loaded up front. Call tool_search to discover more (plugin and MCP tools); found tools become callable on your next turn. Use codemode to chain several tool calls, loops, or filtering in one step.");
+        try w.writeAll(" Only a few tools are loaded up front. Call tool_search to discover more (web_fetch and web_search, plugin and MCP tools); found tools become callable on your next turn. Use codemode to chain several tool calls, loops, or filtering in one step.");
     }
     // The date is the session's start date, not today's: the system prompt
     // sits at the front of the cached prefix and must not change mid-session.
@@ -501,6 +539,7 @@ fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
         const data = util.readFile(a, k.io, p, 1 << 20) orelse continue;
         try w.print("\n\n<agents-md path=\"{s}\">\n{s}\n</agents-md>", .{ p, data });
     }
+    try w.writeAll(try skills.promptSection(a, &k.skills));
     if (k.ext) |e| try e.vtable.extra_prompt(e.ptr, w);
     if (s.instructions.len > 0) try w.print("\n\n<agent-profile name=\"{s}\">\n{s}\n</agent-profile>", .{ s.agent, s.instructions });
 }
@@ -514,16 +553,24 @@ fn osName() []const u8 {
     };
 }
 
-/// Turn-1 surface: the four core tools, `agent` (when this scope may spawn),
+/// Turn-1 surface: the core tools (read, write, edit, bash, grep, glob),
+/// `skill` when skills are installed, `agent` (when this scope may spawn),
 /// the two meta tools once the QuickJS plane is up, plus anything
 /// tool_search activated on this path, narrowed to the scope's allowlist.
+/// Without the plane there is no tool_search, so the deferred built-ins
+/// (web_fetch, web_search, bash_output, bash_kill) are listed directly.
 /// A forked sub-agent sees its parent's list unchanged (dispatch still
 /// refuses what it may not call).
 pub fn activeTools(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) Allocator.Error!json.Value {
     const ps = promptScope(s);
     var list = json.parse(a, tools.schema) catch return error.OutOfMemory; // the schema is a valid literal
+    try json.push(&list, json.parse(a, search.grep_schema) catch return error.OutOfMemory);
+    try json.push(&list, json.parse(a, search.glob_schema) catch return error.OutOfMemory);
+    if (k.skills.list.items.len > 0) try json.push(&list, try skills.toolSchema(a));
     if (subagent.offered(k, ps)) try json.push(&list, try subagent.toolSchema(k, a));
-    if (k.ext) |e| e.vtable.extra_tools(e.ptr, a, path, &list);
+    if (k.ext) |e| {
+        e.vtable.extra_tools(e.ptr, a, path, &list);
+    } else for (dispatch.deferred_core) |d| try json.push(&list, json.parse(a, d.schema) catch return error.OutOfMemory);
     if (ps != s or s.isRoot()) return list;
     var out = json.emptyArray(a);
     for (json.items(list)) |t| {

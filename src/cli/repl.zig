@@ -63,7 +63,9 @@ pub const list = [_]Command{
     .{ .name = "tools", .desc = "List the tools the model can see right now" },
     .{ .name = "plugins", .desc = "List loaded plugins" },
     .{ .name = "agents", .args = "[stop <id|all>]", .desc = "List sub-agent types and this session's sub-agents, or stop running ones" },
-    .{ .name = "reload", .desc = "Hot-reload all plugins" },
+    .{ .name = "reload", .desc = "Hot-reload plugins, agent profiles, commands and skills" },
+    .{ .name = "shells", .args = "[kill <id>]", .desc = "List background shells, or stop one" },
+    .{ .name = "skills", .desc = "List installed skills (run one with /<name>)" },
     .{ .name = "exit", .aliases = &.{"quit"}, .desc = "Exit oi" },
 };
 
@@ -73,6 +75,15 @@ pub fn find(name: []const u8) ?*const Command {
         for (c.aliases) |a| if (std.mem.eql(u8, a, name)) return c;
     }
     return null;
+}
+
+/// A slash command the kernel expands (custom commands, skills, /compact,
+/// MCP prompts): sent to the agent as a prompt.
+pub fn isKernelCommand(k: *Kernel, line: []const u8) bool {
+    const sp = oi.commands.split(line);
+    if (sp.name.len == 0) return false;
+    return oi.commands.isBuiltin(sp.name) or k.commands.find(sp.name) != null or
+        k.skills.find(sp.name) != null or (std.mem.startsWith(u8, sp.name, "mcp__") and k.ext != null);
 }
 
 pub fn is(c: ?*const Command, name: []const u8) bool {
@@ -125,6 +136,33 @@ pub const Session = struct {
     keyed: []const []const u8 = &.{},
     keyed_arena: ?std.heap.ArenaAllocator = null,
     keyed_at: i64 = 0,
+    /// MCP prompts as menu entries (label = command name, `current` = takes
+    /// arguments); kernel arena. Listed on demand.
+    mcp_commands: []Choice = &.{},
+    mcp_state: enum { idle, fetching, done } = .idle,
+
+    /// Lists MCP prompts for the command menu (asynchronously).
+    pub fn fetchMcpCommands(s: *Session) void {
+        const e = s.k.ext orelse {
+            s.mcp_state = .done;
+            return;
+        };
+        s.mcp_state = .fetching;
+        e.vtable.list_commands(e.ptr, .init(s, struct {
+            fn done(ss: *Session, k: *Kernel, r: Kernel.Result) void {
+                ss.mcp_state = .done;
+                const a = k.arena.allocator();
+                const v = json.parseOrNull(a, r.text) orelse return;
+                var out: std.ArrayList(Choice) = .empty;
+                for (json.arr(v, "commands")) |c| {
+                    const hint = json.str(c, "argument_hint");
+                    const desc = if (hint.len > 0) std.fmt.allocPrint(a, "mcp · {s}  {s}", .{ util.firstLine(json.str(c, "description"), 100), hint }) catch "" else std.fmt.allocPrint(a, "mcp · {s}", .{util.firstLine(json.str(c, "description"), 100)}) catch "";
+                    out.append(a, .{ .label = a.dupe(u8, json.str(c, "name")) catch continue, .desc = desc, .current = hint.len > 0 }) catch {};
+                }
+                ss.mcp_commands = out.items;
+            }
+        }.done));
+    }
 
     pub fn deinit(s: *Session) void {
         if (s.keyed_arena) |*ar| ar.deinit();
@@ -202,7 +240,38 @@ pub const Session = struct {
                 const n = try std.fmt.allocPrint(a, "/{s} {s}", .{ c.name, c.args });
                 try w.print("  \x1b[36m{s: <28}\x1b[0m {s}\n", .{ n, c.desc });
             }
+            try w.writeAll("\x1b[1magent commands\x1b[0m\n");
+            for (oi.commands.builtin) |c| {
+                const n = try std.fmt.allocPrint(a, "/{s} {s}", .{ c.name, c.args });
+                try w.print("  \x1b[36m{s: <28}\x1b[0m {s}\n", .{ n, c.description });
+            }
+            for (k.commands.list.items) |c| {
+                const n = try std.fmt.allocPrint(a, "/{s} {s}", .{ c.name, c.argument_hint });
+                try w.print("  \x1b[36m{s: <28}\x1b[0m {s}\n", .{ n, util.firstLine(c.description, 100) });
+            }
+            for (k.skills.list.items) |sk| {
+                const n = try std.fmt.allocPrint(a, "/{s} [task]", .{sk.name});
+                try w.print("  \x1b[36m{s: <28}\x1b[0m skill: {s}\n", .{ n, util.firstLine(sk.description, 90) });
+            }
+            try w.writeAll("  \x1b[2m@path attaches a file (@path:10-20 a range); ctrl+v pastes an image\x1b[0m\n");
             try w.print("\x1b[1mkeys\x1b[0m\x1b[2m{s}\x1b[0m\n", .{help_keys});
+        } else if (eql(u8, name, "shells")) {
+            const rest = util.trimSpace(line[first.len..]);
+            if (std.mem.startsWith(u8, rest, "kill")) {
+                const id = util.trimSpace(rest[4..]);
+                const v = try json.object(a, .{ .id = id });
+                const out = oi.shells.kill(k, a, "", v);
+                try w.print("{s}\n", .{out.content});
+                return false;
+            }
+            const list_text = oi.shells.describe(k, a);
+            try w.writeAll(if (list_text.len > 0) list_text else "no background shells\n");
+        } else if (eql(u8, name, "skills")) {
+            if (k.skills.list.items.len == 0) {
+                try w.writeAll("no skills installed (add folders with a SKILL.md to .oi/skills or ~/.config/oi/skills)\n");
+                return false;
+            }
+            for (k.skills.list.items) |sk| try w.print("  \x1b[36m{s}\x1b[0m  {s}\n  \x1b[2m{s}\x1b[0m\n", .{ sk.name, util.firstLine(sk.description, 120), sk.path });
         } else if (eql(u8, name, "tree")) {
             if (s.sid.len == 0) {
                 try w.writeAll("no session yet\n");
@@ -210,23 +279,34 @@ pub const Session = struct {
             }
             checkpoint.renderTree(k, a, s.sid, w) catch |e| try w.print("{s}\n", .{@errorName(e)});
         } else if (eql(u8, name, "rewind")) {
-            if (arg.len == 0 or s.sid.len == 0) {
-                try w.writeAll("usage: /rewind <event-id>\n");
+            var target: []const u8 = "";
+            var opts: oi.rewind.Options = .{};
+            var rw = std.mem.tokenizeAny(u8, line[first.len..], " \t\r\n");
+            while (rw.next()) |word| {
+                if (eql(u8, word, "--no-files")) {
+                    opts.files = false;
+                } else if (eql(u8, word, "--force")) {
+                    opts.force = true;
+                } else target = word;
+            }
+            if (target.len == 0 or s.sid.len == 0) {
+                try w.writeAll("usage: /rewind <event-id> [--no-files] [--force]\n");
                 return false;
             }
-            const ev = (k.store.getEvent(a, arg) catch null) orelse {
-                try w.print("no event {s} in this session\n", .{arg});
+            const ev = (k.store.getEvent(a, target) catch null) orelse {
+                try w.print("no event {s} in this session\n", .{target});
                 return false;
             };
             if (!eql(u8, ev.session_id, s.sid)) {
-                try w.print("no event {s} in this session\n", .{arg});
+                try w.print("no event {s} in this session\n", .{target});
                 return false;
             }
-            k.store.setHead(s.sid, ev.id) catch |e| {
+            const res = oi.rewind.rewind(k, a, s.sid, ev.id, opts) catch |e| {
                 try w.print("{s}\n", .{@errorName(e)});
                 return false;
             };
             try w.print("head → {s} ({s}). The next message starts a new branch.\n", .{ checkpoint.shortId(ev.id), ev.kind });
+            if (res.summary.len > 0) try w.print("{s}\n", .{res.summary});
         } else if (eql(u8, name, "new")) {
             s.sid = "";
             try w.writeAll("new session\n");
@@ -310,6 +390,7 @@ pub const Session = struct {
                 return false;
             };
             k.cfg.mode = m;
+            k.cfg.mode_from_project = false;
             try w.print("permission mode → {s}\n", .{m.name()});
         } else if (eql(u8, name, "agents")) {
             if (std.mem.startsWith(u8, arg, "stop")) {

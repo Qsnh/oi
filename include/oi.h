@@ -58,6 +58,8 @@ struct oi_ask {
     const char *agent;              /* "" for the root agent */
     const char *tool;
     const char *summary;
+    const char *diff;               /* unified diff of a write / edit, else "" */
+    const char *rules;              /* rules OI_ALLOW_ALWAYS saves, comma-separated ("" = none fits) */
 };
 enum oi_answer { OI_DENY = 0, OI_ALLOW = 1, OI_ALLOW_ALWAYS = 2 };
 /* Called on the oi_prompt thread; return an enum oi_answer. Without one,

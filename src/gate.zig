@@ -12,6 +12,7 @@ const config = @import("config.zig");
 const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
 const sandbox = @import("sandbox.zig");
+const rules = @import("rules.zig");
 
 pub const Decision = enum { allow, deny, ask };
 
@@ -20,6 +21,8 @@ pub const Verdict = struct {
     reason: []const u8 = "",
     /// One-line description shown when asking.
     summary: []const u8 = "",
+    /// Rules an "always allow" answer would save.
+    suggest: []const []const u8 = &.{},
 };
 
 pub const ToolClass = enum {
@@ -31,6 +34,8 @@ pub const ToolClass = enum {
     shell,
     /// MCP servers: unknown side effects.
     remote,
+    /// In-process network access (web_fetch, web_search).
+    net,
     /// tool_search, codemode (inner calls are gated individually).
     meta,
     /// Trusted local plugin code.
@@ -40,51 +45,89 @@ pub const ToolClass = enum {
 /// Paths that are never readable by tools, even in auto mode.
 const sensitive_dirs = [_][]const u8{ ".ssh", ".aws", ".gnupg", ".config/gh", ".docker", ".kube", ".password-store", ".local/share/keyrings" };
 
-/// Decides a call made in scope `s`: the scope's effective permission mode
-/// (the strictest of the live config and every ceiling up its agent
-/// chain), its write roots and the sandbox policy.
+/// Decides a call made in scope `s`: hard limits first (credential
+/// stores, write roots, read-only mode, the sandbox policy), then the
+/// permission rules (deny > ask > allow), then the scope's effective
+/// permission mode (the strictest of the live config and every ceiling up
+/// its agent chain).
 pub fn check(k: *Kernel, a: Allocator, s: *const Scope, class: ToolClass, name: []const u8, input: json.Value) Allocator.Error!Verdict {
     const cfg = &k.cfg;
     const mode = s.mode();
     const read_only_reason = if (s.isRoot()) "the session is read-only" else "this agent is read-only";
+    const home = util.homeDir(k.env);
     switch (class) {
-        .meta, .plugin => return .{ .decision = .allow },
+        .meta, .plugin => {
+            // rules may still deny (or ask for) a meta or plugin tool by name
+            return byRules(k, a, .{ .tool = name, .kind = .other }, .allow, "", true);
+        },
         .read => {
             const abs = try canonicalPath(a, k.io, k.env, s.cwd, json.str(input, "path"));
             if (isSensitive(a, k.env, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "reading {s} is blocked by policy (credential store)", .{abs}) };
-            return .{ .decision = .allow };
+            const summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, relToCwd(s.cwd, abs) });
+            return byRules(k, a, .{ .tool = name, .kind = .path, .subject = abs, .cwd = s.cwd, .home = home }, .allow, summary, true);
         },
         .write => {
             const abs = try canonicalPath(a, k.io, k.env, s.cwd, json.str(input, "path"));
             if (mode == .read_only) return .{ .decision = .deny, .reason = read_only_reason };
             if (!try inRoots(a, s, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "{s} is outside the workspace write roots", .{abs}) };
             if (isSensitive(a, k.env, abs)) return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "writing {s} is blocked by policy", .{abs}) };
-            return .{ .decision = byMode(k, mode, name), .summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, relToCwd(s.cwd, abs) }) };
+            const summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, relToCwd(s.cwd, abs) });
+            return byRules(k, a, .{ .tool = name, .kind = .path, .subject = abs, .cwd = s.cwd, .home = home }, byMode(mode), summary, false);
         },
         .shell => {
             if (cfg.sandbox == .require and (!sandbox.available() or k.self_exe.len == 0)) {
                 return .{ .decision = .deny, .reason = "sandbox=require but no OS sandbox (or sandbox helper) is available" };
             }
-            const summary = try std.fmt.allocPrint(a, "bash: {s}", .{util.firstLine(json.str(input, "command"), 160)});
+            const cmd = json.str(input, "command");
+            const summary = try std.fmt.allocPrint(a, "bash: {s}", .{util.firstLine(cmd, 160)});
+            const call: rules.Call = .{ .tool = name, .kind = .shell, .subject = cmd, .cwd = s.cwd, .home = home };
             if (mode == .read_only) {
                 // The OS sandbox makes a shell with no write roots read-only
-                // whatever the command does: no approval needed.
-                if (try s.readOnlyShell(a)) return .{ .decision = .allow, .summary = summary };
+                // whatever the command does: no approval needed (deny rules
+                // still apply).
+                if (try s.readOnlyShell(a)) return byRules(k, a, call, .allow, summary, true);
                 return .{ .decision = .deny, .reason = read_only_reason };
             }
-            return .{ .decision = byMode(k, mode, name), .summary = summary };
+            return byRules(k, a, call, byMode(mode), summary, false);
         },
         .remote => {
             if (mode == .read_only) return .{ .decision = .deny, .reason = read_only_reason };
             const args = try json.stringify(a, input);
-            return .{ .decision = byMode(k, mode, name), .summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, util.firstLine(args, 160) }) };
+            const summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, util.firstLine(args, 160) });
+            return byRules(k, a, .{ .tool = name, .kind = .other }, byMode(mode), summary, false);
+        },
+        .net => {
+            if (!s.network()) return .{ .decision = .deny, .reason = "network access is off for this agent" };
+            const is_fetch = std.mem.eql(u8, name, "web_fetch");
+            const subject = if (is_fetch) json.str(input, "url") else json.str(input, "query");
+            const summary = try std.fmt.allocPrint(a, "{s} {s}", .{ name, util.firstLine(subject, 160) });
+            // a GET has no side effects in the workspace: read-only agents
+            // may fetch, but still with approval
+            const default: Decision = if (mode == .auto) .allow else .ask;
+            // allow rules refine ask mode; they never loosen read-only
+            return byRules(k, a, .{ .tool = name, .kind = if (is_fetch) .url else .other, .subject = subject }, default, summary, mode == .read_only);
         },
     }
 }
 
-fn byMode(k: *Kernel, mode: config.PermissionMode, name: []const u8) Decision {
-    if (mode == .auto or k.always_allow.contains(name)) return .allow;
-    return .ask;
+/// Applies the permission rules to a call whose hard limits passed.
+/// `default` is the mode's decision; `deny_ask_only` keeps allow rules
+/// from mattering (calls that are allowed anyway).
+fn byRules(k: *Kernel, a: Allocator, call: rules.Call, default: Decision, summary: []const u8, deny_ask_only: bool) Allocator.Error!Verdict {
+    var v: Verdict = .{ .decision = default, .summary = summary };
+    if (try k.cfg.permissions.decide(a, call)) |r| switch (r.effect) {
+        .deny => return .{ .decision = .deny, .reason = try std.fmt.allocPrint(a, "denied by permission rule {s}", .{r.text}) },
+        .ask => v.decision = .ask,
+        .allow => if (!deny_ask_only) {
+            v.decision = .allow;
+        },
+    };
+    if (v.decision == .ask) v.suggest = try rules.suggest(a, call);
+    return v;
+}
+
+fn byMode(mode: config.PermissionMode) Decision {
+    return if (mode == .auto) .allow else .ask;
 }
 
 pub fn inRoots(a: Allocator, s: *const Scope, abs: []const u8) Allocator.Error!bool {
