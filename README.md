@@ -54,3 +54,7 @@ oi -m openai/gpt-6.2-sol        # any provider/model
 ```sh
 zig build -Doptimize=small      # needs only Zig 0.17.1 (mise install)
 ```
+
+## License
+
+MIT © [egoist](https://github.com/egoist)
