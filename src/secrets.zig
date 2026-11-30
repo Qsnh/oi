@@ -1,6 +1,7 @@
 //! Secret discipline:
-//!  * credentials come from the OS keychain or from named env refs, never
-//!    from plaintext config;
+//!  * credentials come from the OS keychain (or, on a machine without one,
+//!    its 0600 stand-in file) or from named env refs, never from plaintext
+//!    config;
 //!  * every known secret value is scrubbed from tool output before it is
 //!    logged or shown to the model;
 //!  * secret env vars are stripped from the environment of shell and MCP
@@ -142,88 +143,163 @@ pub fn redact(s: *Set, a: Allocator, io: Io, text: []const u8) Allocator.Error![
 // Linux: libsecret's `secret-tool`; macOS: `security`; Windows: Credential
 // Manager (generic credentials named "oi:<account>"). Items live under
 // service "oi" with the given account name.
+//
+// A machine without a keychain (a container, a VM, a headless server with
+// no secret service) still has to keep a key: an item the OS keychain does
+// not take goes to <data dir>/secrets.json, a 0600 file. An item in that
+// file wins over the keychain, so it is dropped once the keychain takes
+// the item.
 
 const is_windows = builtin.os.tag == .windows;
 const is_darwin = builtin.os.tag.isDarwin();
 
 /// The stored value, allocated in `a`; null when absent or unavailable.
 pub fn keychainGet(a: Allocator, io: Io, name: []const u8) ?[]const u8 {
-    if (file_store.path()) |p| return file_store.get(a, io, p, name);
-    if (is_windows) return win.get(a, name);
-    const argv: []const []const u8 = if (is_darwin)
-        &.{ "security", "find-generic-password", "-s", "oi", "-a", name, "-w" }
-    else
-        &.{ "secret-tool", "lookup", "service", "oi", "account", name };
-    const r = std.process.run(a, io, .{ .argv = argv, .environ_map = platform.inherited_env }) catch return null;
-    if (!(r.term == .exited and r.term.exited == 0)) return null;
-    const v = std.mem.trimEnd(u8, r.stdout, "\r\n");
-    return if (v.len > 0) v else null;
+    if (file_store.override()) |p| return file_store.get(a, io, p, name);
+    if (file_store.fallback(a)) |p| if (file_store.get(a, io, p, name)) |v| return v;
+    return os.get(a, io, name);
 }
 
 pub fn keychainSet(a: Allocator, io: Io, name: []const u8, value: []const u8) bool {
-    if (file_store.path()) |p| return file_store.set(a, io, p, name, value);
-    if (is_windows) return win.set(a, name, value);
-    if (is_darwin) {
-        const r = std.process.run(a, io, .{ .argv = &.{ "security", "add-generic-password", "-U", "-s", "oi", "-a", name, "-w", value }, .environ_map = platform.inherited_env }) catch return false;
-        return r.term == .exited and r.term.exited == 0;
+    if (file_store.override()) |p| return file_store.set(a, io, p, name, value);
+    const fb = file_store.fallback(a);
+    if (os.set(a, io, name, value)) {
+        if (fb) |p| _ = file_store.set(a, io, p, name, null);
+        return true;
     }
-    const label = std.fmt.allocPrint(a, "oi: {s}", .{name}) catch return false;
-    var child = std.process.spawn(io, .{
-        .argv = &.{ "secret-tool", "store", "--label", label, "service", "oi", "account", name },
-        .environ_map = platform.inherited_env,
-        .stdin = .pipe,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch return false;
-    if (child.stdin) |f| {
-        var w = f.writerStreaming(io, &.{});
-        w.interface.writeAll(value) catch {};
-        f.close(io);
-        child.stdin = null;
-    }
-    const term = child.wait(io) catch return false;
-    return term == .exited and term.exited == 0;
+    return if (fb) |p| file_store.set(a, io, p, name, value) else false;
 }
 
 pub fn keychainDelete(a: Allocator, io: Io, name: []const u8) bool {
-    if (file_store.path()) |p| return file_store.set(a, io, p, name, null);
-    if (is_windows) return win.delete(a, name);
-    const argv: []const []const u8 = if (is_darwin)
-        &.{ "security", "delete-generic-password", "-s", "oi", "-a", name }
-    else
-        &.{ "secret-tool", "clear", "service", "oi", "account", name };
-    const r = std.process.run(a, io, .{ .argv = argv, .environ_map = platform.inherited_env }) catch return false;
-    return r.term == .exited and r.term.exited == 0;
+    if (file_store.override()) |p| return file_store.set(a, io, p, name, null);
+    const in_file = if (file_store.fallback(a)) |p| file_store.set(a, io, p, name, null) else false;
+    return os.delete(a, io, name) or in_file;
 }
 
-/// Account names stored under service "oi", from one keychain query. Linux
-/// and Windows only: macOS has no cheap listing, so callers there check
-/// names one by one.
+/// Account names stored under service "oi". The OS keychain is listed on
+/// Linux and Windows only: macOS has no cheap listing, so callers there
+/// check names one by one.
 pub fn keychainAccounts(a: Allocator, io: Io) []const []const u8 {
-    if (file_store.path()) |p| return file_store.accounts(a, io, p);
-    if (is_windows) return win.accounts(a);
-    if (is_darwin) return &.{};
-    const r = std.process.run(a, io, .{ .argv = &.{ "secret-tool", "search", "--all", "service", "oi" }, .environ_map = platform.inherited_env }) catch return &.{};
-    if (!(r.term == .exited and r.term.exited == 0)) return &.{};
-    // secret-tool prints attributes to stderr and secrets to stdout
+    if (file_store.override()) |p| return file_store.accounts(a, io, p);
+    const in_os = os.accounts(a, io);
+    const in_file = if (file_store.fallback(a)) |p| file_store.accounts(a, io, p) else return in_os;
+    if (in_file.len == 0) return in_os;
     var out: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, r.stderr, '\n');
-    const marker = "attribute.account = ";
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, marker)) {
-            out.append(a, std.mem.trim(u8, line[marker.len..], " \t\r")) catch break;
-        }
+    out.appendSlice(a, in_file) catch return in_os;
+    for (in_os) |x| {
+        for (in_file) |y| {
+            if (std.mem.eql(u8, x, y)) break;
+        } else out.append(a, x) catch break;
     }
     return out.items;
 }
 
-/// OI_KEYCHAIN_FILE=<path> replaces the OS keychain with a 0600 JSON file
-/// ({"name": "value"}), for tests and headless machines without a secret
-/// service.
+/// Where item `name` is kept, for messages: "the OS keychain", or the path
+/// of the file that stands in for it.
+pub fn storeOf(a: Allocator, io: Io, name: []const u8) []const u8 {
+    if (file_store.override()) |p| return p;
+    if (file_store.fallback(a)) |p| if (file_store.get(a, io, p, name) != null) return p;
+    return "the OS keychain";
+}
+
+/// The files that may hold stored secrets, as the process environment
+/// names them: OI_KEYCHAIN_FILE and the fallback file.
+pub fn storeFiles(a: Allocator, env: *const Environ.Map) [2]?[]const u8 {
+    const override = env.get("OI_KEYCHAIN_FILE") orelse "";
+    return .{
+        if (override.len > 0) override else null,
+        fallbackPath(a, env.get("XDG_DATA_HOME") orelse "", env.get(if (is_windows) "USERPROFILE" else "HOME") orelse ""),
+    };
+}
+
+/// <data dir>/secrets.json, the data dir being config.zig's: $XDG_DATA_HOME/oi,
+/// else ~/.local/share/oi.
+fn fallbackPath(a: Allocator, xdg_data_home: []const u8, home: []const u8) ?[]const u8 {
+    if (xdg_data_home.len > 0) return std.fs.path.join(a, &.{ xdg_data_home, "oi", "secrets.json" }) catch null;
+    if (home.len == 0) return null;
+    return std.fs.path.join(a, &.{ home, ".local", "share", "oi", "secrets.json" }) catch null;
+}
+
+const os = struct {
+    fn get(a: Allocator, io: Io, name: []const u8) ?[]const u8 {
+        if (is_windows) return win.get(a, name);
+        const argv: []const []const u8 = if (is_darwin)
+            &.{ "security", "find-generic-password", "-s", "oi", "-a", name, "-w" }
+        else
+            &.{ "secret-tool", "lookup", "service", "oi", "account", name };
+        const r = std.process.run(a, io, .{ .argv = argv, .environ_map = platform.inherited_env }) catch return null;
+        if (!(r.term == .exited and r.term.exited == 0)) return null;
+        const v = std.mem.trimEnd(u8, r.stdout, "\r\n");
+        return if (v.len > 0) v else null;
+    }
+
+    fn set(a: Allocator, io: Io, name: []const u8, value: []const u8) bool {
+        if (is_windows) return win.set(a, name, value);
+        if (is_darwin) {
+            const r = std.process.run(a, io, .{ .argv = &.{ "security", "add-generic-password", "-U", "-s", "oi", "-a", name, "-w", value }, .environ_map = platform.inherited_env }) catch return false;
+            return r.term == .exited and r.term.exited == 0;
+        }
+        const label = std.fmt.allocPrint(a, "oi: {s}", .{name}) catch return false;
+        var child = std.process.spawn(io, .{
+            .argv = &.{ "secret-tool", "store", "--label", label, "service", "oi", "account", name },
+            .environ_map = platform.inherited_env,
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch return false;
+        if (child.stdin) |f| {
+            var w = f.writerStreaming(io, &.{});
+            w.interface.writeAll(value) catch {};
+            f.close(io);
+            child.stdin = null;
+        }
+        const term = child.wait(io) catch return false;
+        return term == .exited and term.exited == 0;
+    }
+
+    fn delete(a: Allocator, io: Io, name: []const u8) bool {
+        if (is_windows) return win.delete(a, name);
+        const argv: []const []const u8 = if (is_darwin)
+            &.{ "security", "delete-generic-password", "-s", "oi", "-a", name }
+        else
+            &.{ "secret-tool", "clear", "service", "oi", "account", name };
+        const r = std.process.run(a, io, .{ .argv = argv, .environ_map = platform.inherited_env }) catch return false;
+        return r.term == .exited and r.term.exited == 0;
+    }
+
+    fn accounts(a: Allocator, io: Io) []const []const u8 {
+        if (is_windows) return win.accounts(a);
+        if (is_darwin) return &.{};
+        const r = std.process.run(a, io, .{ .argv = &.{ "secret-tool", "search", "--all", "service", "oi" }, .environ_map = platform.inherited_env }) catch return &.{};
+        if (!(r.term == .exited and r.term.exited == 0)) return &.{};
+        // secret-tool prints attributes to stderr and secrets to stdout
+        var out: std.ArrayList([]const u8) = .empty;
+        var lines = std.mem.splitScalar(u8, r.stderr, '\n');
+        const marker = "attribute.account = ";
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, marker)) {
+                out.append(a, std.mem.trim(u8, line[marker.len..], " \t\r")) catch break;
+            }
+        }
+        return out.items;
+    }
+};
+
+/// A 0600 JSON file ({"name": "value"}) holding keychain items.
 const file_store = struct {
-    fn path() ?[]const u8 {
-        const p = std.c.getenv("OI_KEYCHAIN_FILE") orelse return null;
-        const s = std.mem.span(p);
+    /// OI_KEYCHAIN_FILE=<path>: this file replaces the OS keychain, for
+    /// tests and for machines that should never use one.
+    fn override() ?[]const u8 {
+        return envVar("OI_KEYCHAIN_FILE");
+    }
+
+    /// The file that takes the items the OS keychain does not.
+    fn fallback(a: Allocator) ?[]const u8 {
+        return fallbackPath(a, envVar("XDG_DATA_HOME") orelse "", envVar(if (is_windows) "USERPROFILE" else "HOME") orelse "");
+    }
+
+    fn envVar(name: [*:0]const u8) ?[]const u8 {
+        const s = std.mem.span(std.c.getenv(name) orelse return null);
         return if (s.len > 0) s else null;
     }
 
@@ -239,7 +315,8 @@ const file_store = struct {
         return if (v == .string and v.string.len > 0) v.string else null;
     }
 
-    /// Stores (or, with a null value, deletes) one item.
+    /// Stores (or, with a null value, deletes) one item. The file is
+    /// replaced by a rename, so a reader never sees half of it.
     fn set(a: Allocator, io: Io, p: []const u8, name: []const u8, value: ?[]const u8) bool {
         var m: std.json.ObjectMap = load(a, io, p) orelse .empty;
         if (value) |v| {
@@ -247,11 +324,23 @@ const file_store = struct {
         } else if (!m.orderedRemove(name)) return false;
         const text = std.json.Stringify.valueAlloc(a, std.json.Value{ .object = m }, .{}) catch return false;
         const cwd = Io.Dir.cwd();
+        if (std.fs.path.dirname(p)) |dir| cwd.createDirPath(io, dir) catch {};
+        const tmp = std.fmt.allocPrint(a, "{s}.{d}.tmp", .{ p, platform.pid() }) catch return false;
         const perms: Io.File.Permissions = if (is_windows) .default_file else .fromMode(0o600);
-        var f = cwd.createFile(io, p, .{ .permissions = perms }) catch return false;
-        defer f.close(io);
-        if (!is_windows) f.setPermissions(io, perms) catch {};
-        f.writeStreamingAll(io, text) catch return false;
+        {
+            var f = cwd.createFile(io, tmp, .{ .permissions = perms }) catch return false;
+            defer f.close(io);
+            // a leftover file keeps its mode on open; tighten it
+            if (!is_windows) f.setPermissions(io, perms) catch {};
+            f.writeStreamingAll(io, text) catch {
+                cwd.deleteFile(io, tmp) catch {};
+                return false;
+            };
+        }
+        cwd.rename(tmp, cwd, p, io) catch {
+            cwd.deleteFile(io, tmp) catch {};
+            return false;
+        };
         return true;
     }
 

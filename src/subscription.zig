@@ -339,7 +339,7 @@ pub fn refreshShared(k: *Kernel, a: Allocator, kind: Kind, stale_token: []const 
     var l = load(a, io, kind) orelse return .{ .err = notSignedIn(a, kind) };
     if (!eql(u8, l.access_token, stale_token) and !l.stale(oauth.nowS(io))) return .{ .ok = l };
     if (refresh(k, a, kind, &l)) |e| return .{ .err = e };
-    if (!save(a, io, kind, l)) return .{ .err = "cannot write the refreshed sign-in to the OS keychain" };
+    if (!save(a, io, kind, l)) return .{ .err = "cannot store the refreshed sign-in (the OS keychain refused it and the fallback file is not writable)" };
     return .{ .ok = l };
 }
 
@@ -529,7 +529,7 @@ pub fn finish(k: *Kernel, a: Allocator, p: *Pending) Outcome(Login) {
 fn store(k: *Kernel, a: Allocator, kind: Kind, v: json.Value) Outcome(Login) {
     var l: Login = .{};
     if (applyTokens(a, kind, &l, v, oauth.nowS(k.io))) |e| return .{ .err = e };
-    if (!save(a, k.io, kind, l)) return .{ .err = "cannot write the OS keychain (is secret-tool / security available?)" };
+    if (!save(a, k.io, kind, l)) return .{ .err = "cannot store the sign-in (the OS keychain refused it and the fallback file is not writable)" };
     if (fetchModels(k, a, kind, l)) |e| std.log.debug("{s} models: {s}", .{ kind.info().id, e });
     return .{ .ok = l };
 }

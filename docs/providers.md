@@ -8,6 +8,8 @@ Anthropic, OpenAI, Google, DeepSeek, OpenCode Zen, OpenRouter, Ollama and LM Stu
 
 Run `/provider` in the UI, or `oi secret set <provider>`. The key is stored in your OS keychain.
 
+On a machine without a keychain (a container, a VM, a server with no secret service), oi stores the key in `~/.local/share/oi/secrets.json` instead, a file only your user can read, and tells you so. Sign-ins and `{"keychain": "name"}` references use the same file there. Set `OI_KEYCHAIN_FILE=<path>` to always use a file of your choice.
+
 oi also reads each provider's usual environment variable, such as `GEMINI_API_KEY`. A key set in config wins over the environment, which wins over the keychain.
 
 - Ollama and LM Studio on localhost need no key.
