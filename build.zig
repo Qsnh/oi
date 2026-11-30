@@ -9,6 +9,15 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
 
+    // The web UI (`oi serve --web`): web/dist/index.html.gz once `bun run
+    // build:web` has run, else a page that says how to build it, so a plain
+    // `zig build` still needs nothing but Zig.
+    b.dependOnDirectoryContents(b.path("web"));
+    const web_dist = exists(b, "web/dist");
+    if (web_dist) b.dependOnDirectoryContents(b.path("web/dist"));
+    const web_built = web_dist and exists(b, "web/dist/index.html.gz");
+    options.addOption(bool, "web_ui_gzip", web_built);
+
     // quickjs-ng and SQLite, compiled from third_party/ and linked statically.
     const cdeps = b.addLibrary(.{
         .name = "oi_c",
@@ -35,6 +44,7 @@ pub fn build(b: *std.Build) void {
     });
     oi.addImport("c", c_mod);
     oi.addOptions("build_options", options);
+    oi.addAnonymousImport("web_ui", .{ .root_source_file = b.path(if (web_built) "web/dist/index.html.gz" else "src/web_placeholder.html") });
     oi.linkLibrary(cdeps);
 
     // ./zig-out/bin/oi
@@ -80,6 +90,11 @@ pub fn build(b: *std.Build) void {
     e2e.step.dependOn(lib_step);
     e2e.has_side_effects = true;
     b.step("e2e", "Run the end-to-end suite (tests/e2e.sh)").dependOn(&e2e.step);
+}
+
+fn exists(b: *std.Build, sub_path: []const u8) bool {
+    b.root.access(b.graph.io, sub_path, .{}) catch return false;
+    return true;
 }
 
 fn addCSources(b: *std.Build, m: *std.Build.Module) void {

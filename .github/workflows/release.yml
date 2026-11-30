@@ -38,6 +38,16 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
+      - uses: oven-sh/setup-bun@v2
+
+      # zig build embeds web/dist/index.html.gz when it exists (oi serve --web)
+      - name: Build the web UI
+        run: |
+          bun install --frozen-lockfile
+          bun run build:web
+          bun --filter web typecheck
+          test -f web/dist/index.html.gz
+
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y sqlite3
 

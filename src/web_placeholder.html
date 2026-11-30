@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oi</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #e9e6de; color: #0e0e0c; font: 15px/1.6 ui-sans-serif, system-ui, sans-serif; }
+  main { max-width: 32rem; padding: 2rem; }
+  code { font-family: ui-monospace, Menlo, monospace; background: #e1ddd3; padding: 0.1em 0.35em; }
+  @media (prefers-color-scheme: dark) { body { background: #0e0e0c; color: #e9e6de; } code { background: #1c1c19; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>oi</h1>
+  <p>This build of oi has no web UI. Build it, then rebuild oi:</p>
+  <p><code>bun install &amp;&amp; bun run build:web &amp;&amp; zig build</code></p>
+  <p>The HTTP API works as usual; see <code>/openapi.json</code>.</p>
+</main>
+</body>
+</html>

@@ -141,17 +141,48 @@ pub fn checkpoint(c: Ctx) !u8 {
 }
 
 pub fn serve(c: Ctx) !u8 {
-    var port: u16 = 4096;
+    var opts: oi.serve.Options = .{ .models = serveModels };
+    var allow: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < c.rest.len) : (i += 1) {
         if (std.mem.eql(u8, c.rest[i], "--port") and i + 1 < c.rest.len) {
-            port = std.fmt.parseInt(u16, c.rest[i + 1], 10) catch return err("--port needs a number", .{});
+            opts.port = std.fmt.parseInt(u16, c.rest[i + 1], 10) catch return err("--port needs a number", .{});
+            i += 1;
+        } else if (std.mem.eql(u8, c.rest[i], "--web")) {
+            opts.web = true;
+        } else if (std.mem.eql(u8, c.rest[i], "--token")) {
+            opts.require_token = true;
+        } else if (std.mem.eql(u8, c.rest[i], "--host")) {
+            // bare --host: every interface, like vite
+            if (i + 1 < c.rest.len and !std.mem.startsWith(u8, c.rest[i + 1], "-")) {
+                opts.host = c.rest[i + 1];
+                i += 1;
+            } else opts.host = "0.0.0.0";
+        } else if (std.mem.eql(u8, c.rest[i], "--allow-host") and i + 1 < c.rest.len) {
+            try allow.append(c.arena, c.rest[i + 1]);
             i += 1;
         }
     }
+    opts.allow_hosts = allow.items;
     var diag: Kernel.Diagnostic = .{};
     oi.plane.start(c.k, &diag) catch return err("{s}", .{diag.message()});
-    return oi.serve.run(c.k, port);
+    return oi.serve.run(c.k, opts);
+}
+
+/// GET /models for `oi serve`: the rows `oi models` shows by default
+/// (providers with credentials, plus the default model's provider).
+fn serveModels(k: *Kernel, a: Allocator) Allocator.Error![]const u8 {
+    const rows = try modelRows(k, a, "", false, oi.secrets.keychainAccounts(a, k.io));
+    var b: std.ArrayList(u8) = .empty;
+    try b.print(a, "{{\"current\":{f},\"models\":[", .{oi.json.fmtString(try k.model.ref(a))});
+    for (rows, 0..) |r, n| {
+        const pname = if (k.catalog.providers.get(r.m.provider)) |p| p.name else r.m.provider;
+        try b.print(a, "{s}{{\"id\":{f},\"name\":{f},\"provider\":{f},\"provider_name\":{f},\"connected\":{}}}", .{
+            if (n > 0) "," else "", oi.json.fmtString(r.ref), oi.json.fmtString(r.m.name), oi.json.fmtString(r.m.provider), oi.json.fmtString(pname), r.cred,
+        });
+    }
+    try b.appendSlice(a, "]}");
+    return b.items;
 }
 
 pub fn replay(c: Ctx) !u8 {

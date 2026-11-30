@@ -36,7 +36,10 @@ const usage =
     \\  oi replay <session> [--plugin a.js ...] [--vs b.js ...] [--deep]
     \\                                  re-run a recorded session against other plugins
     \\  oi rpc                          JSON-RPC 2.0 (ACP) agent over stdio
-    \\  oi serve [--port N]             local HTTP daemon (OpenAPI 3.1 + SSE)
+    \\  oi serve [--port N] [--web]     local HTTP daemon (OpenAPI 3.1 + SSE); --web adds the web UI
+    \\           [--token] [--host [IP]] [--allow-host NAME]
+    \\                                  --token: require a token on this machine too; --host: listen on
+    \\                                  the network and Tailscale too (always needs the token)
     \\  oi secret set <name>            store a secret in the OS keychain (reads stdin)
     \\  oi mcp list|login|logout [server]
     \\                                  MCP servers and their status; OAuth login for HTTP servers

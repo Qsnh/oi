@@ -152,6 +152,19 @@ fn migrate(db: sqlite.Db) !void {
             \\COMMIT;
         );
     }
+    if (v < 3) {
+        // v3: projects a client added or removed (the rest come from session cwds)
+        try db.exec(
+            \\BEGIN;
+            \\CREATE TABLE IF NOT EXISTS projects (
+            \\  path     TEXT PRIMARY KEY,
+            \\  added_ns INTEGER NOT NULL,
+            \\  removed  INTEGER NOT NULL DEFAULT 0
+            \\);
+            \\PRAGMA user_version = 3;
+            \\COMMIT;
+        );
+    }
 }
 
 pub fn close(s: *Store) void {
@@ -213,6 +226,56 @@ pub fn listSessions(s: *Store, a: Allocator, limit: usize) Error![]SessionInfo {
     defer st.deinit();
     while (try st.step()) try out.append(a, try readSession(a, &st));
     return out.toOwnedSlice(a);
+}
+
+/// Root sessions in one working directory, newest first.
+pub fn listSessionsIn(s: *Store, a: Allocator, cwd: []const u8, limit: usize) Error![]SessionInfo {
+    var out: std.ArrayList(SessionInfo) = .empty;
+    var st = try s.db.prepare(session_cols ++ " WHERE parent_session IS NULL AND cwd = ? ORDER BY id DESC LIMIT ?", .{ cwd, limit });
+    defer st.deinit();
+    while (try st.step()) try out.append(a, try readSession(a, &st));
+    return out.toOwnedSlice(a);
+}
+
+// ---- projects ---------------------------------------------------------------
+
+pub const Project = struct {
+    /// The working directory.
+    path: []const u8,
+    /// Root sessions in it.
+    sessions: i64,
+    /// The newest session's start, or when the project was added.
+    last_ns: i64,
+};
+
+/// Projects: every directory root sessions ran in plus the ones added
+/// explicitly, minus the removed ones; most recently used first.
+pub fn listProjects(s: *Store, a: Allocator) Error![]Project {
+    var out: std.ArrayList(Project) = .empty;
+    var st = try s.db.prepare(
+        \\WITH used AS (
+        \\  SELECT cwd AS path, COUNT(*) AS n, MAX(created_ns) AS last FROM sessions
+        \\  WHERE parent_session IS NULL GROUP BY cwd
+        \\)
+        \\SELECT p.path, COALESCE(u.n, 0), MAX(COALESCE(u.last, 0), p.added_ns) FROM projects p
+        \\  LEFT JOIN used u ON u.path = p.path WHERE p.removed = 0
+        \\UNION ALL
+        \\SELECT u.path, u.n, u.last FROM used u WHERE u.path NOT IN (SELECT path FROM projects)
+        \\ORDER BY 3 DESC
+    , .{});
+    defer st.deinit();
+    while (try st.step()) try out.append(a, .{ .path = try a.dupe(u8, st.text(0)), .sessions = st.int(1), .last_ns = st.int(2) });
+    return out.toOwnedSlice(a);
+}
+
+/// Adds a project (or brings a removed one back).
+pub fn addProject(s: *Store, dir: []const u8) Error!void {
+    try s.db.run("INSERT INTO projects(path, added_ns, removed) VALUES (?, ?, 0) ON CONFLICT(path) DO UPDATE SET removed = 0, added_ns = excluded.added_ns", .{ dir, util.nowNs(s.io) });
+}
+
+/// Hides a project from the list; its sessions are kept.
+pub fn removeProject(s: *Store, dir: []const u8) Error!void {
+    try s.db.run("INSERT INTO projects(path, added_ns, removed) VALUES (?, ?, 1) ON CONFLICT(path) DO UPDATE SET removed = 1", .{ dir, util.nowNs(s.io) });
 }
 
 /// The sub-agent sessions a session spawned, oldest first.

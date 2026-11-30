@@ -5,10 +5,21 @@
 //! answer even while a turn runs. Mutating routes are executed on the main
 //! thread, which owns the Kernel, through a command queue.
 //!
-//! Security: binds 127.0.0.1 only; every route except /health needs
-//! `Authorization: Bearer <token>` (random per start, or OI_SERVE_TOKEN;
-//! printed and written to <data_dir>/serve.json with 0600 perms); the Host
-//! header must be a loopback name to defeat DNS rebinding.
+//! Security: binds 127.0.0.1 unless `--host` says otherwise. The Host
+//! header must be a loopback name to defeat DNS rebinding, and a browser
+//! request from another site (its Origin) is refused, so web pages cannot
+//! drive the daemon. On loopback no token is needed unless asked for
+//! (`--token`, OI_SERVE_TOKEN); listening beyond loopback always needs one.
+//! With a token, every route except /health needs `Authorization: Bearer
+//! <token>` (or ?token=); it is printed and written to <data_dir>/serve.json
+//! with 0600 perms.
+//! Bound elsewhere (`--host`), IP-literal Hosts (which rebinding cannot
+//! produce) and `--allow-host` names are accepted too.
+//!
+//! Web UI (`--web`): GET / and /s/{id} answer with the embedded single-page
+//! app (web/, built into web/dist/index.html.gz). The page itself needs no
+//! token; it reads one from the URL fragment printed at start and sends it
+//! like any other client. It may not be framed (clickjacking approvals).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,7 +35,31 @@ const rewind = @import("rewind.zig");
 const commands = @import("commands.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
-const version = @import("build_options").version;
+const build_options = @import("build_options");
+const version = build_options.version;
+
+/// The web UI: gzipped HTML from `bun run build:web`, or a plain page that
+/// explains how to build it.
+const web_page = @embedFile("web_ui");
+
+pub const Options = struct {
+    port: u16 = 4096,
+    /// The address to listen on ("" = 127.0.0.1). Anything but loopback
+    /// makes the daemon reachable from other machines.
+    host: []const u8 = "",
+    /// Host header names accepted besides loopback and IP literals when
+    /// listening beyond loopback (a LAN or Tailscale name).
+    allow_hosts: []const []const u8 = &.{},
+    /// Require a bearer token on loopback too (`--token`). Always on with
+    /// `host` beyond loopback or OI_SERVE_TOKEN set.
+    require_token: bool = false,
+    /// Also serve the web UI.
+    web: bool = false,
+    /// GET /models: the models a client may pick from, as JSON
+    /// ({current, models: [{id, name, provider, provider_name, connected}]}); runs on the
+    /// main thread. Null lists every model in the catalog.
+    models: ?*const fn (k: *Kernel, a: Allocator) Allocator.Error![]const u8 = null,
+};
 
 const Server = struct {
     k: *Kernel,
@@ -32,16 +67,53 @@ const Server = struct {
     gpa: Allocator,
     token: []const u8,
     port: u16,
+    opts: Options,
 
     cmd_mu: Io.Mutex = .init,
     cmd_cond: Io.Condition = .init,
     cmds: std.ArrayList(*Cmd) = .empty,
 
     perm_mu: Io.Mutex = .init,
-    /// Open approval requests: permission id ("p<n>") -> kernel ask id.
-    perms: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Open approval requests by permission id ("p<n>").
+    perms: std.StringArrayHashMapUnmanaged(Pending) = .empty,
 
     conns: Io.Group = .init,
+    /// Listening beyond loopback (`--host`).
+    exposed: bool = false,
+
+    busy_mu: Io.Mutex = .init,
+    /// Root sessions with a turn running (GET /session reports them).
+    busy: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Kernel sink (main thread): follows turns starting and ending.
+    fn track(srv: *Server, u: Kernel.Update) void {
+        if (u.parent_session_id.len > 0) return;
+        if (u.kind != .turn_start and u.kind != .turn_end) return;
+        srv.busy_mu.lockUncancelable(srv.io);
+        defer srv.busy_mu.unlock(srv.io);
+        if (u.kind == .turn_start) {
+            if (srv.busy.contains(u.session_id)) return;
+            const key = srv.gpa.dupe(u8, u.session_id) catch return;
+            srv.busy.put(srv.gpa, key, {}) catch srv.gpa.free(key);
+        } else if (srv.busy.fetchRemove(u.session_id)) |kv| {
+            srv.gpa.free(kv.key);
+        }
+    }
+
+    fn isBusy(srv: *Server, sid: []const u8) bool {
+        srv.busy_mu.lockUncancelable(srv.io);
+        defer srv.busy_mu.unlock(srv.io);
+        return srv.busy.contains(sid);
+    }
+};
+
+/// An approval request waiting for a client.
+const Pending = struct {
+    /// The kernel's ask id.
+    ask: u32,
+    /// Its `permission` notice as /events sends it (data JSON), for
+    /// GET /permission: a client that connects later still sees it.
+    update: []u8,
 };
 
 /// A kernel operation queued for the main thread. The connection job that
@@ -54,7 +126,7 @@ const Cmd = struct {
     result: []u8 = &.{},
     done: Io.Event = .unset,
 
-    const Kind = enum { new, prompt, rewind, @"export", import, cancel, children, commands };
+    const Kind = enum { new, prompt, rewind, @"export", import, cancel, children, commands, models, add_project, remove_project };
 };
 
 /// A turn started by POST /session/{id}/prompt.
@@ -86,40 +158,87 @@ const Running = struct {
 };
 
 /// Runs the daemon until the process is killed.
-pub fn run(k: *Kernel, port: u16) u8 {
+pub fn run(k: *Kernel, opts: Options) u8 {
     const io = k.io;
     const gpa = k.gpa;
     const a = k.arena.allocator();
-    var srv: Server = .{ .k = k, .io = io, .gpa = gpa, .token = "", .port = port };
+    const port = opts.port;
+    var srv: Server = .{ .k = k, .io = io, .gpa = gpa, .token = "", .port = port, .opts = opts };
 
     var tok: [16]u8 = undefined;
     io.random(&tok);
     srv.token = a.dupe(u8, &std.fmt.bytesToHex(tok, .lower)) catch return 1;
     const env_tok = util.getenv(k.env, "OI_SERVE_TOKEN");
     if (env_tok.len > 0) srv.token = env_tok;
+    const want_token = opts.require_token or env_tok.len > 0;
 
-    const addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    const addr: net.IpAddress = if (opts.host.len == 0) .{ .ip4 = .loopback(port) } else net.IpAddress.parse(opts.host, port) catch {
+        std.debug.print("oi serve: --host needs an IP address (such as 0.0.0.0 or 100.64.0.1), not \"{s}\"\n", .{opts.host});
+        return 1;
+    };
     var listener = addr.listen(io, .{ .reuse_address = true }) catch |e| {
-        std.debug.print("oi serve: cannot listen on 127.0.0.1:{d}: {s}\n", .{ port, @errorName(e) });
+        std.debug.print("oi serve: cannot listen on {s}:{d}: {s}\n", .{ if (opts.host.len > 0) opts.host else "127.0.0.1", port, @errorName(e) });
         return 1;
     };
     defer listener.deinit(io);
     srv.port = listener.socket.address.getPort();
+    const exposed = opts.host.len > 0 and !isLoopbackHost(opts.host) and !std.mem.eql(u8, opts.host, "::1");
+    srv.exposed = exposed;
+    // beyond loopback the network can reach it: a token, always
+    if (!want_token and !exposed) srv.token = "";
+    // where this machine's own clients connect
+    const any = std.mem.eql(u8, opts.host, "0.0.0.0") or std.mem.eql(u8, opts.host, "::");
+    const local = if (!exposed or any) "127.0.0.1" else if (std.mem.findScalar(u8, opts.host, ':') != null) (std.fmt.allocPrint(a, "[{s}]", .{opts.host}) catch return 1) else opts.host;
 
     const info_path = util.join(a, &.{ k.cfg.data_dir, "serve.json" }) catch return 1;
-    const info = std.fmt.allocPrint(a, "{{\"url\":\"http://127.0.0.1:{d}\",\"token\":{f},\"pid\":{d}}}", .{ srv.port, json.fmtString(srv.token), pid() }) catch return 1;
+    const info = std.fmt.allocPrint(a, "{{\"url\":\"http://{s}:{d}\",\"token\":{f},\"pid\":{d}}}", .{ local, srv.port, json.fmtString(srv.token), pid() }) catch return 1;
     writePrivate(io, k.cfg.data_dir, info_path, info) catch |e| {
         std.debug.print("oi serve: cannot write {s}: {s}\n", .{ info_path, @errorName(e) });
     };
     {
         var buf: [1024]u8 = undefined;
         var w = Io.File.stdout().writer(io, &buf);
-        w.interface.print("oi serve: http://127.0.0.1:{d}  (token {s}, also in {s})\n", .{ srv.port, srv.token, info_path }) catch {};
+        if (srv.token.len > 0) {
+            w.interface.print("oi serve: http://{s}:{d}  (token {s}, also in {s})\n", .{ local, srv.port, srv.token, info_path }) catch {};
+        } else {
+            w.interface.print("oi serve: http://{s}:{d}\n", .{ local, srv.port }) catch {};
+        }
         w.interface.writeAll("  OpenAPI: GET /openapi.json · stream: GET /events · prompt: POST /session/{id}/prompt\n") catch {};
+        // the fragment never reaches a server or a Referer header
+        if (opts.web) {
+            if (srv.token.len > 0) {
+                w.interface.print("  web UI: http://{s}:{d}/#token={s}\n", .{ local, srv.port, srv.token }) catch {};
+            } else {
+                w.interface.print("  web UI: http://{s}:{d}/\n", .{ local, srv.port }) catch {};
+            }
+        }
+        if (srv.token.len == 0) {
+            w.interface.writeAll("  warning: no token. Any program or user on this machine can use this port to run commands as you\n" ++
+                "  (other websites cannot: their requests are refused). Start with --token to require one.\n") catch {};
+        }
+        if (exposed) {
+            // like vite --host: every address other devices can use
+            const path = if (opts.web) "/" else "";
+            if (any) {
+                const addrs = networkAddrs(a);
+                for (addrs) |na| {
+                    w.interface.print("  {s} http://{s}:{d}{s}{s}{s}\n", .{
+                        if (na.tailscale) "Tailscale:" else "Network:  ", na.ip, srv.port, path, if (opts.web) "#token=" else "", if (opts.web) srv.token else "",
+                    }) catch {};
+                }
+                if (addrs.len == 0) w.interface.print("  Network:   http://<this machine's address>:{d}{s}\n", .{ srv.port, path }) catch {};
+            } else {
+                w.interface.print("  Network:   http://{s}:{d}{s}{s}{s}\n", .{ local, srv.port, path, if (opts.web) "#token=" else "", if (opts.web) srv.token else "" }) catch {};
+            }
+            w.interface.print("  warning: listening on {s}: anyone who can reach this port and has the token can run commands here,\n" ++
+                "  and plain HTTP shows the token to the network. Prefer a private network (Tailscale, a VPN) or a TLS proxy.\n", .{opts.host}) catch {};
+        }
         w.interface.flush() catch {};
     }
 
     k.asker = .init(&srv, ask, dismiss);
+    const tracker = k.subscribe(.init(&srv, Server.track));
+    defer k.unsubscribe(tracker);
     defer k.asker = null;
     var acceptor = io.concurrent(acceptLoop, .{ &srv, &listener }) catch {
         std.debug.print("oi serve: cannot start the accept loop\n", .{});
@@ -247,6 +366,31 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
             cmd.status = 202;
             cmd.result = try std.fmt.allocPrint(gpa, "{{\"session_id\":{f},\"model\":{f},\"status\":\"running\"}}", .{ json.fmtString(info.id), json.fmtString(run_state.model) });
         },
+        .add_project, .remove_project => {
+            const r = if (cmd.kind == .add_project) k.store.addProject(cmd.arg) else k.store.removeProject(cmd.arg);
+            r catch {
+                cmd.status = 500;
+                cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(k.store.errmsg())});
+                return false;
+            };
+            cmd.result = try std.fmt.allocPrint(gpa, "{{\"path\":{f}}}", .{json.fmtString(cmd.arg)});
+        },
+        .models => {
+            if (srv.opts.models) |f| {
+                cmd.result = try gpa.dupe(u8, try f(k, a));
+                return false;
+            }
+            var b: std.ArrayList(u8) = .empty;
+            try b.print(a, "{{\"current\":{f},\"models\":[", .{json.fmtString(try k.model.ref(a))});
+            var n: usize = 0;
+            for (k.catalog.providers.values()) |p| for (p.models.values()) |m| {
+                if (m.api == .unsupported) continue;
+                try b.print(a, "{s}{{\"id\":{f},\"name\":{f},\"provider\":{f},\"provider_name\":{f},\"connected\":true}}", .{ if (n > 0) "," else "", json.fmtString(try m.ref(a)), json.fmtString(m.name), json.fmtString(p.id), json.fmtString(p.name) });
+                n += 1;
+            };
+            try b.appendSlice(a, "]}");
+            cmd.result = try gpa.dupe(u8, b.items);
+        },
         .commands => {
             var b: std.ArrayList(u8) = .empty;
             try b.appendSlice(a, "{\"commands\":[");
@@ -347,6 +491,8 @@ const Req = struct {
     query: []const u8,
     host: []const u8 = "",
     authorization: []const u8 = "",
+    accept_encoding: []const u8 = "",
+    origin: []const u8 = "",
     body: []const u8 = "",
 };
 
@@ -375,15 +521,22 @@ fn connection(srv: *Server, stream: net.Stream) void {
     while (it.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "host")) req.host = a.dupe(u8, h.value) catch return;
         if (std.ascii.eqlIgnoreCase(h.name, "authorization")) req.authorization = a.dupe(u8, h.value) catch return;
+        if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) req.accept_encoding = a.dupe(u8, h.value) catch return;
+        if (std.ascii.eqlIgnoreCase(h.name, "origin")) req.origin = a.dupe(u8, h.value) catch return;
     }
     const has_body = request.head.content_length != null or request.head.transfer_encoding == .chunked;
+    if ((request.head.content_length orelse 0) > max_body) {
+        return respondJson(&request, 413, "{\"error\":\"request body over 32 MB\"}");
+    }
     if (has_body) {
         var body_buf: [8192]u8 = undefined;
         const r = request.readerExpectContinue(&body_buf) catch return;
-        req.body = r.allocRemaining(a, .limited(32 * 1024 * 1024)) catch return;
+        req.body = r.allocRemaining(a, .limited(max_body)) catch return respondJson(&request, 413, "{\"error\":\"request body over 32 MB\"}");
     }
     route(srv, a, &request, req);
 }
+
+const max_body = 32 * 1024 * 1024;
 
 fn respond(request: *http.Server.Request, status: u16, content_type: []const u8, body: []const u8) void {
     request.respond(body, .{
@@ -398,6 +551,118 @@ fn respondJson(request: *http.Server.Request, status: u16, body: []const u8) voi
 }
 
 /// True for the names a browser uses for this machine.
+/// Browsers name the page that made a request in Origin. Allowed: none (not
+/// a browser, or a top-level navigation), this server itself, and pages
+/// served from this machine (a dev server proxying the API).
+fn originAllowed(origin: []const u8, host: []const u8) bool {
+    if (origin.len == 0) return true;
+    // "null" (sandboxed frames, file://) is someone else's page
+    const sep = std.mem.find(u8, origin, "://") orelse return false;
+    const o = origin[sep + 3 ..];
+    if (std.ascii.eqlIgnoreCase(o, host)) return true;
+    return std.ascii.eqlIgnoreCase(hostName(o), "localhost") or std.mem.eql(u8, hostName(o), "127.0.0.1") or std.mem.eql(u8, hostName(o), "[::1]");
+}
+
+test originAllowed {
+    try std.testing.expect(originAllowed("", "127.0.0.1:4096"));
+    try std.testing.expect(originAllowed("http://127.0.0.1:4096", "127.0.0.1:4096"));
+    try std.testing.expect(originAllowed("http://localhost:5173", "127.0.0.1:4096"));
+    try std.testing.expect(originAllowed("http://192.168.1.5:4096", "192.168.1.5:4096"));
+    try std.testing.expect(!originAllowed("https://evil.example", "127.0.0.1:4096"));
+    try std.testing.expect(!originAllowed("http://localhost.evil.example", "127.0.0.1:4096"));
+    try std.testing.expect(!originAllowed("null", "127.0.0.1:4096"));
+}
+
+/// An address of this machine other devices may reach.
+const NetAddr = struct {
+    ip: []const u8,
+    /// In Tailscale's range (100.64.0.0/10).
+    tailscale: bool,
+};
+
+/// This machine's IPv4 addresses on interfaces that are up, loopback
+/// excluded (empty where interfaces cannot be listed).
+fn networkAddrs(a: Allocator) []const NetAddr {
+    if (builtin.os.tag == .windows) return &.{};
+    return posixAddrs(a) catch &.{};
+}
+
+// struct ifaddrs: the same layout on Linux (glibc, musl) and the BSDs
+const Ifaddrs = extern struct {
+    next: ?*Ifaddrs,
+    name: [*:0]const u8,
+    flags: c_uint,
+    addr: ?*std.c.sockaddr,
+    netmask: ?*std.c.sockaddr,
+    ifu: ?*anyopaque,
+    data: ?*anyopaque,
+};
+extern "c" fn getifaddrs(list: *?*Ifaddrs) c_int;
+extern "c" fn freeifaddrs(list: ?*Ifaddrs) void;
+
+fn posixAddrs(a: Allocator) Allocator.Error![]const NetAddr {
+    const iff_up = 0x1;
+    const iff_loopback = 0x8;
+    var list: ?*Ifaddrs = null;
+    if (getifaddrs(&list) != 0) return &.{};
+    defer freeifaddrs(list);
+    var out: std.ArrayList(NetAddr) = .empty;
+    var it = list;
+    while (it) |ifa| : (it = ifa.next) {
+        const sa = ifa.addr orelse continue;
+        if (sa.family != std.c.AF.INET) continue;
+        if (ifa.flags & iff_up == 0 or ifa.flags & iff_loopback != 0) continue;
+        // container and VM bridges: other devices never reach them
+        const name = std.mem.span(ifa.name);
+        const virtual = [_][]const u8{ "docker", "br-", "veth", "virbr", "cni", "flannel", "podman" };
+        if (for (virtual) |v| {
+            if (std.mem.startsWith(u8, name, v)) break true;
+        } else false) continue;
+        const in: *const std.c.sockaddr.in = @ptrCast(@alignCast(sa));
+        const b = std.mem.asBytes(&in.addr);
+        try out.append(a, .{
+            .ip = try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }),
+            .tailscale = b[0] == 100 and b[1] & 0xc0 == 64,
+        });
+    }
+    // the LAN first, Tailscale after, like vite
+    std.mem.sort(NetAddr, out.items, {}, struct {
+        fn lt(_: void, x: NetAddr, y: NetAddr) bool {
+            return !x.tailscale and y.tailscale;
+        }
+    }.lt);
+    return out.items;
+}
+
+/// The Host header without its port (IPv6 literals keep their brackets).
+fn hostName(host: []const u8) []const u8 {
+    if (host.len == 0) return host;
+    if (host[0] == '[') return host[0 .. (std.mem.findScalar(u8, host, ']') orelse host.len - 1) + 1];
+    return if (std.mem.findScalarLast(u8, host, ':')) |i| host[0..i] else host;
+}
+
+/// Loopback always; listening beyond it, also IP literals (DNS rebinding
+/// needs a name) and the names given with --allow-host.
+fn hostAllowed(exposed: bool, allow_hosts: []const []const u8, host: []const u8) bool {
+    if (isLoopbackHost(host)) return true;
+    if (!exposed) return false;
+    const name = hostName(host);
+    const bare = std.mem.trim(u8, name, "[]");
+    if (net.IpAddress.parse(bare, 0)) |_| return true else |_| {}
+    for (allow_hosts) |h| if (std.ascii.eqlIgnoreCase(h, name)) return true;
+    return false;
+}
+
+test hostAllowed {
+    const allow = [_][]const u8{"box.tail1234.ts.net"};
+    try std.testing.expect(hostAllowed(false, &allow, "localhost:4096"));
+    try std.testing.expect(!hostAllowed(false, &allow, "192.168.1.5:4096"));
+    try std.testing.expect(hostAllowed(true, &allow, "192.168.1.5:4096"));
+    try std.testing.expect(hostAllowed(true, &allow, "[fd7a::1]:4096"));
+    try std.testing.expect(hostAllowed(true, &allow, "Box.tail1234.ts.net:4096"));
+    try std.testing.expect(!hostAllowed(true, &allow, "evil.example:4096"));
+}
+
 pub fn isLoopbackHost(host: []const u8) bool {
     if (host.len == 0) return true;
     // strip the port; IPv6 literals keep their brackets
@@ -419,14 +684,19 @@ pub fn queryParam(query: []const u8, key: []const u8) []const u8 {
 }
 
 fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) void {
-    if (!isLoopbackHost(req.host)) return respondJson(request, 403, "{\"error\":\"bad Host header\"}");
+    if (!hostAllowed(srv.exposed, srv.opts.allow_hosts, req.host)) return respondJson(request, 403, "{\"error\":\"bad Host header\"}");
     if (std.mem.eql(u8, req.path, "/health")) {
-        const body = std.fmt.allocPrint(a, "{{\"ok\":true,\"name\":\"oi\",\"version\":{f}}}", .{json.fmtString(version)}) catch return;
+        const body = std.fmt.allocPrint(a, "{{\"ok\":true,\"name\":\"oi\",\"version\":{f},\"token\":{}}}", .{ json.fmtString(version), srv.token.len > 0 }) catch return;
         return respondJson(request, 200, body);
     }
-    const bearer = std.fmt.allocPrint(a, "Bearer {s}", .{srv.token}) catch return;
-    if (!std.mem.eql(u8, req.authorization, bearer) and !std.mem.eql(u8, queryParam(req.query, "token"), srv.token)) {
-        return respondJson(request, 401, "{\"error\":\"missing or bad bearer token (see serve.json)\"}");
+    if (srv.opts.web and req.method == .GET and isWebRoute(req.path)) return webPage(a, request, req);
+    // a browser on another site: never, token or not (CSRF)
+    if (!originAllowed(req.origin, req.host)) return respondJson(request, 403, "{\"error\":\"cross-site request refused\"}");
+    if (srv.token.len > 0) {
+        const bearer = std.fmt.allocPrint(a, "Bearer {s}", .{srv.token}) catch return;
+        if (!std.mem.eql(u8, req.authorization, bearer) and !std.mem.eql(u8, queryParam(req.query, "token"), srv.token)) {
+            return respondJson(request, 401, "{\"error\":\"missing or bad bearer token (see serve.json)\"}");
+        }
     }
 
     var parts = std.mem.splitScalar(u8, std.mem.trim(u8, req.path, "/"), '/');
@@ -440,8 +710,9 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
     if (get and eql(u8, first, "openapi.json")) return respondJson(request, 200, openapi_spec);
     if (get and eql(u8, first, "events")) return events(srv, request, queryParam(req.query, "session"));
     if (get and eql(u8, first, "commands")) return command(srv, request, .{ .kind = .commands }, 200);
+    if (get and eql(u8, first, "models")) return command(srv, request, .{ .kind = .models }, 200);
     if (eql(u8, first, "session")) {
-        if (get and sid.len == 0) return withStore(srv, a, request, sid, listSessions);
+        if (get and sid.len == 0) return withStore(srv, a, request, req.query, listSessions);
         if (post and sid.len == 0) {
             const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
             return command(srv, request, .{ .kind = .new, .arg = json.str(v, "cwd") }, 201);
@@ -463,6 +734,25 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
             return command(srv, request, .{ .kind = .rewind, .sid = sid, .arg = req.body }, 200);
         }
     }
+    if (eql(u8, first, "project") and sid.len == 0) {
+        if (get) return withStore(srv, a, request, "", listProjects);
+        const delete = req.method == .DELETE;
+        if (post or delete) {
+            const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
+            // a removed project's directory may be gone already
+            const path = (if (post) projectPath(srv, a, json.str(v, "path")) else absPath(srv, a, json.str(v, "path"))) catch |e| {
+                const msg = std.fmt.allocPrint(a, "{{\"error\":{f}}}", .{json.fmtString(switch (e) {
+                    error.NotAbsolute => "path must be absolute (or start with ~)",
+                    error.NotADirectory => "not a directory",
+                    error.OutOfMemory => "out of memory",
+                })}) catch return;
+                return respondJson(request, 400, msg);
+            };
+            return command(srv, request, .{ .kind = if (post) .add_project else .remove_project, .arg = path }, if (post) 201 else 200);
+        }
+    }
+    if (post and eql(u8, first, "upload") and sid.len == 0) return upload(srv, a, request, req);
+    if (get and eql(u8, first, "fs") and sid.len == 0) return listDirs(srv, a, request, urlDecode(a, queryParam(req.query, "path")) catch return, eql(u8, queryParam(req.query, "files"), "1"));
     if (post and eql(u8, first, "checkpoint") and sid.len == 0) return command(srv, request, .{ .kind = .import, .arg = req.body }, 201);
     if (post and eql(u8, first, "permission") and sid.len > 0) {
         const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
@@ -471,14 +761,52 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
             return respondJson(request, 400, "{\"error\":\"decision must be allow|always|reject\"}");
         }
         srv.perm_mu.lockUncancelable(srv.io);
-        const kv = srv.perms.fetchRemove(sid);
+        const kv = srv.perms.fetchOrderedRemove(sid);
         srv.perm_mu.unlock(srv.io);
         const e = kv orelse return respondJson(request, 404, "{\"error\":\"no such permission request (answered, expired or cancelled)\"}");
         srv.gpa.free(e.key);
-        srv.k.answer(e.value, if (eql(u8, decision, "allow")) .yes else if (eql(u8, decision, "always")) .always else .no);
+        srv.gpa.free(e.value.update);
+        srv.k.answer(e.value.ask, if (eql(u8, decision, "allow")) .yes else if (eql(u8, decision, "always")) .always else .no);
         return respondJson(request, 200, "{\"ok\":true}");
     }
+    if (get and eql(u8, first, "permission") and sid.len == 0) return listPermissions(srv, a, request);
     respondJson(request, 404, "{\"error\":\"not found\"}");
+}
+
+/// The paths the web UI answers: the app root and a session's page.
+fn isWebRoute(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html") or std.mem.startsWith(u8, path, "/s/");
+}
+
+fn webPage(a: Allocator, request: *http.Server.Request, req: Req) void {
+    const gzipped = build_options.web_ui_gzip;
+    var body: []const u8 = web_page;
+    var gzip = false;
+    if (gzipped) {
+        if (std.ascii.findIgnoreCase(req.accept_encoding, "gzip") != null) {
+            gzip = true;
+        } else {
+            // a client without gzip (plain curl): inflate it here
+            var in: Io.Reader = .fixed(web_page);
+            const window = a.alloc(u8, std.compress.flate.max_window_len) catch return;
+            var d: std.compress.flate.Decompress = .init(&in, .gzip, window);
+            body = d.reader.allocRemaining(a, .unlimited) catch return respond(request, 500, "text/plain", "cannot inflate the web UI");
+        }
+    }
+    const headers = [_]http.Header{
+        .{ .name = "content-type", .value = "text/html; charset=utf-8" },
+        .{ .name = "cache-control", .value = "no-cache" },
+        .{ .name = "x-content-type-options", .value = "nosniff" },
+        .{ .name = "referrer-policy", .value = "no-referrer" },
+        // the page can approve commands: never inside another site's frame
+        .{ .name = "x-frame-options", .value = "DENY" },
+        .{ .name = "content-security-policy", .value = "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'" },
+        .{ .name = "content-encoding", .value = "gzip" },
+    };
+    request.respond(body, .{
+        .keep_alive = false,
+        .extra_headers = if (gzip) &headers else headers[0 .. headers.len - 1],
+    }) catch {};
 }
 
 /// Runs `cmd` on the main thread and sends its result; a 200 becomes `ok_status`.
@@ -489,7 +817,7 @@ fn command(srv: *Server, request: *http.Server.Request, cmd_in: Cmd, ok_status: 
     respondJson(request, if (cmd.status == 200) ok_status else cmd.status, cmd.result);
 }
 
-const ReadRoute = fn (s: *Store, a: Allocator, request: *http.Server.Request, sid: []const u8) anyerror!void;
+const ReadRoute = fn (srv: *Server, s: *Store, a: Allocator, request: *http.Server.Request, sid: []const u8) anyerror!void;
 
 /// Runs a read-only route on its own SQLite connection.
 fn withStore(srv: *Server, a: Allocator, request: *http.Server.Request, sid: []const u8, comptime f: ReadRoute) void {
@@ -499,32 +827,198 @@ fn withStore(srv: *Server, a: Allocator, request: *http.Server.Request, sid: []c
         return respondJson(request, 500, body);
     };
     defer s.close();
-    f(&s, a, request, sid) catch |e| {
+    f(srv, &s, a, request, sid) catch |e| {
         const body = std.fmt.allocPrint(a, "{{\"error\":{f}}}", .{json.fmtString(@errorName(e))}) catch return;
         respondJson(request, 500, body);
     };
 }
 
-fn listSessions(s: *Store, a: Allocator, request: *http.Server.Request, _: []const u8) !void {
+/// GET /session[?cwd=dir][&limit=n]: root sessions, newest first.
+fn listSessions(srv: *Server, s: *Store, a: Allocator, request: *http.Server.Request, query: []const u8) !void {
+    const limit = std.math.clamp(std.fmt.parseInt(usize, queryParam(query, "limit"), 10) catch 100, 1, 2000);
+    const cwd = try urlDecode(a, queryParam(query, "cwd"));
+    const list = if (cwd.len > 0) try s.listSessionsIn(a, cwd, limit) else try s.listSessions(a, limit);
     var aw: Io.Writer.Allocating = .init(a);
     const w = &aw.writer;
     try w.writeAll("{\"sessions\":[");
-    for (try s.listSessions(a, 100), 0..) |info, i| {
+    for (list, 0..) |info, i| {
         if (i > 0) try w.writeByte(',');
-        try w.print("{{\"id\":{f},\"title\":{f},\"cwd\":{f},\"head\":{f},\"events\":{d},\"created_ns\":{d}}}", .{
-            json.fmtString(info.id), json.fmtString(info.title), json.fmtString(info.cwd), json.fmtString(info.head), info.n_events, info.created_ns,
+        try w.print("{{\"id\":{f},\"title\":{f},\"cwd\":{f},\"head\":{f},\"events\":{d},\"created_ns\":{d},\"running\":{}}}", .{
+            json.fmtString(info.id), json.fmtString(info.title), json.fmtString(info.cwd), json.fmtString(info.head), info.n_events, info.created_ns, srv.isBusy(info.id),
         });
     }
     try w.writeAll("]}");
     respondJson(request, 200, aw.written());
 }
 
-fn showSession(s: *Store, a: Allocator, request: *http.Server.Request, sid: []const u8) !void {
+/// GET /project: projects, most recently used first, and where a session
+/// starts when no project is given.
+fn listProjects(srv: *Server, s: *Store, a: Allocator, request: *http.Server.Request, _: []const u8) !void {
+    var aw: Io.Writer.Allocating = .init(a);
+    const w = &aw.writer;
+    try w.print("{{\"default\":{f},\"home\":{f},\"projects\":[", .{ json.fmtString(srv.k.cfg.cwd), json.fmtString(util.homeDir(srv.k.env)) });
+    for (try s.listProjects(a), 0..) |p, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{{\"path\":{f},\"name\":{f},\"sessions\":{d},\"last_ns\":{d}}}", .{
+            json.fmtString(p.path), json.fmtString(std.fs.path.basename(p.path)), p.sessions, p.last_ns,
+        });
+    }
+    try w.writeAll("]}");
+    respondJson(request, 200, aw.written());
+}
+
+/// `~` expanded and `..` resolved; absolute paths only.
+fn absPath(srv: *Server, a: Allocator, raw: []const u8) error{ NotAbsolute, OutOfMemory }![]const u8 {
+    const p = std.mem.trim(u8, raw, " \t\r\n");
+    const home = util.homeDir(srv.k.env);
+    const full = if (std.mem.eql(u8, p, "~"))
+        home
+    else if (std.mem.startsWith(u8, p, "~/") or std.mem.startsWith(u8, p, "~\\"))
+        try util.join(a, &.{ home, p[2..] })
+    else
+        p;
+    if (full.len == 0 or !std.fs.path.isAbsolute(full)) return error.NotAbsolute;
+    return std.fs.path.resolveAlloc(a, &.{full});
+}
+
+/// A project's directory: absolute, existing. (Removing takes any path.)
+fn projectPath(srv: *Server, a: Allocator, raw: []const u8) error{ NotAbsolute, NotADirectory, OutOfMemory }![]const u8 {
+    const p = try absPath(srv, a, raw);
+    var d = Io.Dir.cwd().openDir(srv.io, p, .{}) catch return error.NotADirectory;
+    d.close(srv.io);
+    return p;
+}
+
+/// GET /fs?path=dir[&files=1]: the directories in `dir` (default: home),
+/// and with files=1 its other entries too, for folder and file pickers.
+fn listDirs(srv: *Server, a: Allocator, request: *http.Server.Request, raw: []const u8, with_files: bool) void {
+    const io = srv.io;
+    const path = absPath(srv, a, if (raw.len > 0) raw else "~") catch |e| return respondJson(request, 400, if (e == error.NotAbsolute) "{\"error\":\"path must be absolute (or start with ~)\"}" else "{\"error\":\"out of memory\"}");
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |e| {
+        const body = std.fmt.allocPrint(a, "{{\"error\":{f},\"path\":{f}}}", .{ json.fmtString(switch (e) {
+            error.FileNotFound => "no such directory",
+            error.NotDir => "not a directory",
+            error.AccessDenied, error.PermissionDenied => "permission denied",
+            else => @errorName(e),
+        }), json.fmtString(path) }) catch return;
+        return respondJson(request, 404, body);
+    };
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var files: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const is_dir = switch (entry.kind) {
+            .directory => true,
+            // a link to a directory counts
+            .sym_link => blk: {
+                var sub = dir.openDir(io, entry.name, .{}) catch break :blk false;
+                sub.close(io);
+                break :blk true;
+            },
+            else => false,
+        };
+        if (is_dir) {
+            names.append(a, a.dupe(u8, entry.name) catch break) catch break;
+        } else if (with_files) {
+            files.append(a, a.dupe(u8, entry.name) catch break) catch break;
+        }
+        if (names.items.len + files.items.len >= 5000) break;
+    }
+    const order = struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            // visible first, then case-insensitive
+            const hx = x.len > 0 and x[0] == '.';
+            const hy = y.len > 0 and y[0] == '.';
+            if (hx != hy) return hy;
+            return std.ascii.lessThanIgnoreCase(x, y);
+        }
+    }.lt;
+    std.mem.sort([]const u8, names.items, {}, order);
+    std.mem.sort([]const u8, files.items, {}, order);
+    var aw: Io.Writer.Allocating = .init(a);
+    const w = &aw.writer;
+    const parent = std.fs.path.dirname(path) orelse "";
+    w.print("{{\"path\":{f},\"parent\":{f},\"home\":{f},\"sep\":{f},\"dirs\":[", .{
+        json.fmtString(path), json.fmtString(parent), json.fmtString(util.homeDir(srv.k.env)), json.fmtString(std.fs.path.sep_str),
+    }) catch return;
+    for (names.items, 0..) |n, i| w.print("{s}{f}", .{ if (i > 0) "," else "", json.fmtString(n) }) catch return;
+    w.writeAll("],\"files\":[") catch return;
+    for (files.items, 0..) |n, i| w.print("{s}{f}", .{ if (i > 0) "," else "", json.fmtString(n) }) catch return;
+    w.writeAll("]}") catch return;
+    respondJson(request, 200, aw.written());
+}
+
+/// POST /upload?name=file: the body, saved under <data_dir>/uploads where
+/// the agent can read it (`@path`), for clients on another device.
+fn upload(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) void {
+    const name = uploadName(a, urlDecode(a, queryParam(req.query, "name")) catch return) catch return;
+    var id: [8]u8 = undefined;
+    srv.io.random(&id);
+    const dir = util.join(a, &.{ srv.k.cfg.data_dir, "uploads", &std.fmt.bytesToHex(id, .lower) }) catch return;
+    const path = util.join(a, &.{ dir, name }) catch return;
+    writePrivate(srv.io, dir, path, req.body) catch |e| {
+        const body = std.fmt.allocPrint(a, "{{\"error\":{f}}}", .{json.fmtString(@errorName(e))}) catch return;
+        return respondJson(request, 500, body);
+    };
+    const body = std.fmt.allocPrint(a, "{{\"path\":{f},\"name\":{f},\"size\":{d}}}", .{ json.fmtString(path), json.fmtString(name), req.body.len }) catch return;
+    respondJson(request, 201, body);
+}
+
+/// A file name safe to create: the last path segment, no control
+/// characters, not empty or a dot name, at most 200 bytes.
+fn uploadName(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    var base = raw;
+    if (std.mem.findLastAny(u8, base, "/\\")) |i| base = base[i + 1 ..];
+    var out: std.ArrayList(u8) = .empty;
+    for (base) |c| if (c >= 0x20 and c != 0x7f and c != ':') try out.append(a, c);
+    var n = std.mem.trim(u8, out.items, " .");
+    if (n.len == 0) n = "file";
+    return n[0..@min(n.len, 200)];
+}
+
+test uploadName {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("passwd", try uploadName(a, "../../etc/passwd"));
+    try std.testing.expectEqualStrings("file", try uploadName(a, ".."));
+    try std.testing.expectEqualStrings("my notes.txt", try uploadName(a, "C:\\x\\my notes.txt"));
+    try std.testing.expectEqualStrings("file", try uploadName(a, ""));
+}
+
+/// Percent-decodes a query value (`+` is a space).
+fn urlDecode(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.findAny(u8, s, "%+") == null) return s;
+    var out: std.ArrayList(u8) = try .initCapacity(a, s.len);
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '+') {
+            out.appendAssumeCapacity(' ');
+        } else if (c == '%' and i + 2 < s.len + 1 and i + 3 <= s.len) {
+            if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |b| {
+                out.appendAssumeCapacity(b);
+                i += 2;
+            } else |_| out.appendAssumeCapacity(c);
+        } else out.appendAssumeCapacity(c);
+    }
+    return out.items;
+}
+
+test urlDecode {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const x = try urlDecode(arena.allocator(), "%2Fhome%2Fme+x%zz");
+    try std.testing.expectEqualStrings("/home/me x%zz", x);
+}
+
+fn showSession(srv: *Server, s: *Store, a: Allocator, request: *http.Server.Request, sid: []const u8) !void {
     const info = (try s.getSession(a, sid)) orelse return respondJson(request, 404, "{\"error\":\"no such session\"}");
     var aw: Io.Writer.Allocating = .init(a);
     const w = &aw.writer;
-    try w.print("{{\"id\":{f},\"title\":{f},\"cwd\":{f},\"head\":{f},\"path\":[", .{
-        json.fmtString(info.id), json.fmtString(info.title), json.fmtString(info.cwd), json.fmtString(info.head),
+    try w.print("{{\"id\":{f},\"title\":{f},\"cwd\":{f},\"head\":{f},\"running\":{},\"path\":[", .{
+        json.fmtString(info.id), json.fmtString(info.title), json.fmtString(info.cwd), json.fmtString(info.head), srv.isBusy(info.id),
     });
     for (try s.path(a, info.head), 0..) |ev, i| {
         if (i > 0) try w.writeByte(',');
@@ -536,13 +1030,27 @@ fn showSession(s: *Store, a: Allocator, request: *http.Server.Request, sid: []co
     respondJson(request, 200, aw.written());
 }
 
-fn showTree(s: *Store, a: Allocator, request: *http.Server.Request, sid: []const u8) !void {
+fn showTree(_: *Server, s: *Store, a: Allocator, request: *http.Server.Request, sid: []const u8) !void {
     var aw: Io.Writer.Allocating = .init(a);
     checkpoint.renderStoreTree(s, a, sid, &aw.writer) catch |e| switch (e) {
         error.NoSession => return respond(request, 404, "text/plain", "no such session"),
         else => |x| return x,
     };
     respond(request, 200, "text/plain; charset=utf-8", aw.written());
+}
+
+/// GET /permission: the open approval requests, oldest first.
+fn listPermissions(srv: *Server, a: Allocator, request: *http.Server.Request) void {
+    var b: std.ArrayList(u8) = .empty;
+    b.appendSlice(a, "{\"permissions\":[") catch return;
+    srv.perm_mu.lockUncancelable(srv.io);
+    for (srv.perms.values(), 0..) |p, i| {
+        if (i > 0) b.append(a, ',') catch break;
+        b.appendSlice(a, p.update) catch break;
+    }
+    srv.perm_mu.unlock(srv.io);
+    b.appendSlice(a, "]}") catch return;
+    respondJson(request, 200, b.items);
 }
 
 // ---- SSE fan-out ------------------------------------------------------------------
@@ -562,18 +1070,24 @@ const Subscriber = struct {
         // a session filter also matches its sub-agents' sessions
         if (sub.filter.len > 0 and u.session_id.len > 0 and !std.mem.startsWith(u8, u.session_id, sub.filter) and
             !(u.root_session_id.len > 0 and std.mem.startsWith(u8, u.root_session_id, sub.filter))) return;
-        const kind = u.kind.name();
-        const msg = std.fmt.allocPrint(sub.gpa, "event: {s}\ndata: {{\"session_id\":{f},\"text\":{f},\"tool_id\":{f},\"tool_name\":{f},\"is_error\":{},\"parent_session_id\":{f},\"parent_tool_id\":{f},\"root_session_id\":{f},\"agent\":{f},\"depth\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d},\"raw\":{f}}}\n\n", .{
-            kind,                                json.fmtString(u.session_id),     json.fmtString(u.text),            json.fmtString(u.tool_id), json.fmtString(u.tool_name), u.is_error,
-            json.fmtString(u.parent_session_id), json.fmtString(u.parent_tool_id), json.fmtString(u.root_session_id), json.fmtString(u.agent),   u.depth,                     u.tokens_in,
-            u.tokens_out,                        u.cost_usd,                       json.fmtString(u.raw),
-        }) catch return;
+        const data = updateJson(sub.gpa, u) catch return;
+        defer sub.gpa.free(data);
+        const msg = std.fmt.allocPrint(sub.gpa, "event: {s}\ndata: {s}\n\n", .{ u.kind.name(), data }) catch return;
         sub.mu.lockUncancelable(sub.io);
         sub.queue.append(sub.gpa, msg) catch sub.gpa.free(msg);
         sub.mu.unlock(sub.io);
         sub.cond.signal(sub.io);
     }
 };
+
+/// The data of an /events message (the Update schema).
+fn updateJson(gpa: Allocator, u: Kernel.Update) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(gpa, "{{\"session_id\":{f},\"text\":{f},\"tool_id\":{f},\"tool_name\":{f},\"is_error\":{},\"parent_session_id\":{f},\"parent_tool_id\":{f},\"root_session_id\":{f},\"agent\":{f},\"depth\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d},\"raw\":{f}}}", .{
+        json.fmtString(u.session_id),        json.fmtString(u.text),           json.fmtString(u.tool_id),         json.fmtString(u.tool_name), u.is_error,
+        json.fmtString(u.parent_session_id), json.fmtString(u.parent_tool_id), json.fmtString(u.root_session_id), json.fmtString(u.agent),     u.depth,
+        u.tokens_in,                         u.tokens_out,                     u.cost_usd,                        json.fmtString(u.raw),
+    });
+}
 
 fn events(srv: *Server, request: *http.Server.Request, filter: []const u8) void {
     const io = srv.io;
@@ -638,14 +1152,6 @@ fn events(srv: *Server, request: *http.Server.Request, filter: []const u8) void 
 fn ask(srv: *Server, k: *Kernel, q: Kernel.Ask) void {
     var pid_buf: [16]u8 = undefined;
     const perm_id = std.fmt.bufPrint(&pid_buf, "p{d}", .{q.id}) catch unreachable;
-    const key = srv.gpa.dupe(u8, perm_id) catch return k.answer(q.id, .no);
-    srv.perm_mu.lockUncancelable(srv.io);
-    srv.perms.put(srv.gpa, key, q.id) catch {
-        srv.perm_mu.unlock(srv.io);
-        srv.gpa.free(key);
-        return k.answer(q.id, .no);
-    };
-    srv.perm_mu.unlock(srv.io);
     var text_buf: [1024]u8 = undefined;
     const label = if (q.label.len > 0) (std.fmt.allocPrint(srv.gpa, "[{s}] ", .{q.label}) catch "") else "";
     defer if (label.len > 0) srv.gpa.free(label);
@@ -655,7 +1161,24 @@ fn ask(srv: *Server, k: *Kernel, q: Kernel.Ask) void {
     defer raw_arena.deinit();
     const ra = raw_arena.allocator();
     const raw = json.stringify(ra, json.object(ra, .{ .permission_id = perm_id, .command = q.command, .diff = q.diff, .rules = json.from(ra, q.rules) catch json.emptyArray(ra) }) catch json.emptyObject()) catch "";
-    k.emit(.{ .kind = .notice, .session_id = q.session_id, .parent_session_id = q.parent_session_id, .agent = q.agent, .tool_name = q.tool, .tool_id = perm_id, .text = text, .raw = raw });
+    // a sub-agent's request belongs to the session the user is watching
+    const root = if (k.scopeOf(q.session_id)) |sc| sc.root().sid else q.session_id;
+    const u: Kernel.Update = .{ .kind = .notice, .session_id = q.session_id, .parent_session_id = q.parent_session_id, .root_session_id = root, .agent = q.agent, .tool_name = q.tool, .tool_id = perm_id, .text = text, .raw = raw };
+
+    const key = srv.gpa.dupe(u8, perm_id) catch return k.answer(q.id, .no);
+    const data = updateJson(srv.gpa, u) catch {
+        srv.gpa.free(key);
+        return k.answer(q.id, .no);
+    };
+    srv.perm_mu.lockUncancelable(srv.io);
+    srv.perms.put(srv.gpa, key, .{ .ask = q.id, .update = data }) catch {
+        srv.perm_mu.unlock(srv.io);
+        srv.gpa.free(key);
+        srv.gpa.free(data);
+        return k.answer(q.id, .no);
+    };
+    srv.perm_mu.unlock(srv.io);
+    k.emit(u);
 }
 
 /// The agent was cancelled before the client answered.
@@ -663,9 +1186,12 @@ fn dismiss(srv: *Server, id: u32) void {
     var pid_buf: [16]u8 = undefined;
     const perm_id = std.fmt.bufPrint(&pid_buf, "p{d}", .{id}) catch return;
     srv.perm_mu.lockUncancelable(srv.io);
-    const kv = srv.perms.fetchRemove(perm_id);
+    const kv = srv.perms.fetchOrderedRemove(perm_id);
     srv.perm_mu.unlock(srv.io);
-    if (kv) |e| srv.gpa.free(e.key);
+    if (kv) |e| {
+        srv.gpa.free(e.key);
+        srv.gpa.free(e.value.update);
+    }
 }
 
 test isLoopbackHost {
@@ -676,17 +1202,21 @@ test isLoopbackHost {
     try std.testing.expect(!isLoopbackHost("localhost.evil.example:80"));
     try std.testing.expectEqualStrings("abc", queryParam("x=1&token=abc", "token"));
     try std.testing.expectEqualStrings("", queryParam("tokenx=1", "token"));
+    try std.testing.expect(isWebRoute("/"));
+    try std.testing.expect(isWebRoute("/s/abc"));
+    try std.testing.expect(!isWebRoute("/session"));
+    try std.testing.expect(!isWebRoute("/events"));
 }
 
 pub const openapi_spec =
     \\{
     \\  "openapi": "3.1.0",
-    \\  "info": {"title": "oi agent harness", "version": "0.1.9", "description": "Local daemon driving the oi session engine. All routes except /health require Authorization: Bearer <token>."},
+    \\  "info": {"title": "oi agent harness", "version": "0.1.9", "description": "Local daemon driving the oi session engine. With a token (--token, OI_SERVE_TOKEN, or --host), all routes except /health require Authorization: Bearer <token>; GET /health says whether one is needed. Requests from other websites (Origin) are refused."},
     \\  "servers": [{"url": "http://127.0.0.1:4096"}],
     \\  "components": {
     \\    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
     \\    "schemas": {
-    \\      "Session": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "cwd": {"type": "string"}, "head": {"type": "string"}, "events": {"type": "integer"}, "created_ns": {"type": "integer"}}},
+    \\      "Session": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "cwd": {"type": "string"}, "head": {"type": "string"}, "events": {"type": "integer"}, "created_ns": {"type": "integer"}, "running": {"type": "boolean", "description": "a turn is running"}}},
     \\      "Event": {"type": "object", "properties": {"id": {"type": "string"}, "kind": {"type": "string", "enum": ["user", "assistant", "tool_result", "inner_tool_call", "tools_activated", "compaction", "plugin_load", "plugin_reload", "steer", "agent_spawn", "agent_report"]}, "ts_ns": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "tainted": {"type": "boolean"}, "payload": {"type": "object"}}},
     \\      "Child": {"type": "object", "description": "A sub-agent session started by this session", "properties": {"id": {"type": "string"}, "agent": {"type": "string"}, "title": {"type": "string"}, "state": {"type": "string", "enum": ["queued", "running", "done"]}, "events": {"type": "integer"}, "spawn_event": {"type": "string"}}},
     \\      "Update": {"type": "object", "description": "Data of every /events message", "properties": {"session_id": {"type": "string"}, "text": {"type": "string"}, "tool_id": {"type": "string"}, "tool_name": {"type": "string"}, "is_error": {"type": "boolean"}, "parent_session_id": {"type": "string", "description": "set for a sub-agent's session"}, "parent_tool_id": {"type": "string", "description": "the parent's agent tool call"}, "root_session_id": {"type": "string"}, "agent": {"type": "string"}, "depth": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}, "raw": {"type": "string", "description": "JSON details: a tool_call's input; a permission notice's {permission_id, command, diff, rules}"}}},
@@ -698,7 +1228,7 @@ pub const openapi_spec =
     \\  "paths": {
     \\    "/health": {"get": {"security": [], "summary": "Liveness", "responses": {"200": {"description": "ok"}}}},
     \\    "/session": {
-    \\      "get": {"summary": "List sessions", "responses": {"200": {"description": "sessions", "content": {"application/json": {"schema": {"type": "object", "properties": {"sessions": {"type": "array", "items": {"$ref": "#/components/schemas/Session"}}}}}}}}},
+    \\      "get": {"summary": "List root sessions, newest first", "parameters": [{"name": "cwd", "in": "query", "schema": {"type": "string"}, "description": "only this project's"}, {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 100, "maximum": 2000}}], "responses": {"200": {"description": "sessions", "content": {"application/json": {"schema": {"type": "object", "properties": {"sessions": {"type": "array", "items": {"$ref": "#/components/schemas/Session"}}}}}}}}},
     \\      "post": {"summary": "Create a session", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"cwd": {"type": "string"}}}}}}, "responses": {"201": {"description": "created", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}}}}}}}}
     \\    },
     \\    "/session/{id}": {"get": {"summary": "Session with its current branch (root to head)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "session", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/Session"}, {"type": "object", "properties": {"path": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}}}}]}}}}, "404": {"description": "not found"}}}},
@@ -707,9 +1237,14 @@ pub const openapi_spec =
     \\    "/session/{id}/cancel": {"post": {"summary": "Cancel this session's running turn and the sub-agents it waits on (background sub-agents keep running)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"202": {"description": "cancelling"}, "409": {"description": "no turn is running"}}}},
     \\    "/session/{id}/children": {"get": {"summary": "The sub-agent sessions this session started", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "children", "content": {"application/json": {"schema": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/components/schemas/Child"}}}}}}}}}},
     \\    "/session/{id}/rewind": {"post": {"summary": "Move the head to an earlier event and restore the files oi wrote since", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["event_id"], "properties": {"event_id": {"type": "string"}, "files": {"type": "boolean", "default": true, "description": "also restore the workspace files"}, "force": {"type": "boolean", "default": false, "description": "overwrite files changed since oi wrote them"}}}}}}, "responses": {"200": {"description": "moved; lists restored, conflicting and failed files"}, "409": {"description": "the session is busy"}}}},
+    \\    "/project": {"get": {"summary": "Projects: the directories sessions ran in plus added ones, most recently used first", "responses": {"200": {"description": "{default, home, projects: [{path, name, sessions, last_ns}]}"}}}, "post": {"summary": "Add a project (an existing directory; ~ is expanded)", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}}}}, "responses": {"201": {"description": "added"}, "400": {"description": "not an absolute path or not a directory"}}}, "delete": {"summary": "Remove a project from the list (its sessions are kept)", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}}}}, "responses": {"200": {"description": "removed"}}}},
+    \\    "/upload": {"post": {"summary": "Save a file where the agent can read it (mention the returned path as @path)", "parameters": [{"name": "name", "in": "query", "schema": {"type": "string"}}], "requestBody": {"content": {"application/octet-stream": {}}}, "responses": {"201": {"description": "{path, name, size}"}, "413": {"description": "over 32 MB"}}}},
+    \\    "/fs": {"get": {"summary": "A directory's subdirectories (and with files=1 its files), for folder and file pickers", "parameters": [{"name": "path", "in": "query", "schema": {"type": "string", "description": "absolute or ~; default ~"}}, {"name": "files", "in": "query", "schema": {"type": "string", "enum": ["1"]}}], "responses": {"200": {"description": "{path, parent, home, sep, dirs: [name], files: [name]}"}, "404": {"description": "missing or unreadable"}}}},
+    \\    "/models": {"get": {"summary": "Models to pick from: those of providers with credentials, and the default", "responses": {"200": {"description": "{current, models: [{id, name, provider, connected}]}"}}}},
     \\    "/commands": {"get": {"summary": "Slash commands the agent expands: /compact, custom commands, skills", "responses": {"200": {"description": "{commands: [{name, description, argument_hint, source}]}"}}}},
     \\    "/session/{id}/checkpoint": {"get": {"summary": "Export a portable checkpoint (no credentials)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "checkpoint document"}}}},
     \\    "/checkpoint": {"post": {"summary": "Import a checkpoint", "requestBody": {"content": {"application/json": {}}}, "responses": {"201": {"description": "imported"}}}},
+    \\    "/permission": {"get": {"summary": "Open permission requests (the data of their /events notices), for clients that connect after they were announced", "responses": {"200": {"description": "{permissions: [Update]}"}}}},
     \\    "/permission/{id}": {"post": {"summary": "Answer a permission request announced on /events", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"decision": {"type": "string", "enum": ["allow", "always", "reject"]}}}}}}, "responses": {"200": {"description": "recorded"}}}},
     \\    "/events": {"get": {"summary": "Server-Sent Events (data: Update): text, thinking, tool_call, tool_result, notice, error, turn_start, turn_end, agent_start, agent_end, agent_status, title. ?session= also matches that session's sub-agents.", "parameters": [{"name": "session", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "event stream", "content": {"text/event-stream": {}}}}}},
     \\    "/openapi.json": {"get": {"summary": "This document", "responses": {"200": {"description": "OpenAPI 3.1"}}}}

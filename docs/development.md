@@ -14,6 +14,18 @@ zig build e2e                   # end-to-end tests (offline, no API key)
 
 Cross-compile with `-Dtarget`, such as `x86_64-windows-gnu`, `aarch64-macos` or `aarch64-linux-musl`. `-Dversion=1.2.3` stamps a version.
 
+## Web UI
+
+`oi serve --web` serves `web/`, a Solid app built into one gzipped HTML file that `zig build` embeds when `web/dist/index.html.gz` exists. Without it, the binary serves a page that says how to build it, so Zig alone still builds oi.
+
+```sh
+bun install
+bun run build:web               # web/dist/index.html.gz, then zig build
+bun run dev:web                 # Vite on :5173, proxying the API to oi serve on :4096
+```
+
+For the dev server, run `oi serve --port 4096` (or set `OI_SERVE_URL`) and open `http://localhost:5173/#token=<token>`.
+
 ## Testing
 
 The end-to-end suite also needs `python3`, `curl`, `sqlite3` and a C compiler. It runs against a scripted mock provider (`OI_MOCK_SCRIPT`, with requests recorded to `OI_MOCK_RECORD`), a local stand-in for all four LLM APIs, fake MCP servers, and the terminal UI driven through a pty.
@@ -22,4 +34,4 @@ A mock script line with `"agent": "<profile>"` answers that sub-agent, and `"del
 
 ## Releases
 
-Push a `v*` tag. `.github/workflows/release.yml` runs the tests, cross-compiles every platform, smoke-tests each one natively, and publishes the binaries, `checksums.txt` and `latest.json`. The install scripts are served by the website (`website/public/install.sh`, `website/public/install.ps1`) and updated with it. Tags with a `-` suffix are prereleases, which the updater ignores.
+Push a `v*` tag. `.github/workflows/release.yml` builds the web UI, runs the tests, cross-compiles every platform, smoke-tests each one natively, and publishes the binaries, `checksums.txt` and `latest.json`. The install scripts are served by the website (`website/public/install.sh`, `website/public/install.ps1`) and updated with it. Tags with a `-` suffix are prereleases, which the updater ignores.

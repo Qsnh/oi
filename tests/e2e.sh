@@ -395,7 +395,7 @@ mock s6 <<'EOF'
 {"text":"slow two","delay_ms":900}
 EOF
 PORT=$((40000 + RANDOM % 20000))
-(cd "$W" && OI_MOCK_SCRIPT="$T/s6.jsonl" OI_SERVE_TOKEN=e2etoken timeout 40 "$OI" --yolo serve --port $PORT > "$T/serve.log" 2>&1) &
+(cd "$W" && OI_MOCK_SCRIPT="$T/s6.jsonl" OI_SERVE_TOKEN=e2etoken timeout 40 "$OI" --yolo serve --port $PORT --web > "$T/serve.log" 2>&1) &
 SERVE=$!
 for _ in $(seq 50); do curl -s "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 0.1; done
 B="http://127.0.0.1:$PORT"; A="Authorization: Bearer e2etoken"
@@ -412,6 +412,21 @@ check "prompt with an unknown model is a 400" '[ "$(curl -s -o /dev/null -w %{ht
 check "OpenAPI 3.1 document" 'curl -s -H "$A" $B/openapi.json | python3 -c "import json,sys; assert json.load(sys.stdin)[\"openapi\"]==\"3.1.0\""'
 check "session path over HTTP" 'curl -s -H "$A" $B/session/$sid | python3 -c "import json,sys; assert [e[\"kind\"] for e in json.load(sys.stdin)[\"path\"]]==[\"user\",\"assistant\",\"tool_result\",\"assistant\"]"'
 check "serve.json is 0600" '[ "$(stat -c %a "$XDG_DATA_HOME/oi/serve.json")" = 600 ]'
+check "web UI served without a token, inflated for plain clients" 'curl -s $B/ | grep -qi "<html" && curl -s $B/s/$sid | grep -qi "<html"'
+check "web UI never framed, gzipped for browsers" 'h=$(curl -s -D - -o /dev/null -H "Accept-Encoding: gzip" $B/); grep -qi "x-frame-options: DENY" <<<"$h" && grep -qi "frame-ancestors" <<<"$h"'
+check "web link printed with the token in the fragment" 'grep -q "web UI: http://127.0.0.1:$PORT/#token=e2etoken" "$T/serve.log"'
+check "API routes still need the token with --web" '[ "$(curl -s -o /dev/null -w %{http_code} $B/models)" = 401 ]'
+check "GET /models lists models and the default" 'curl -s -H "$A" $B/models | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"current\"] and isinstance(d[\"models\"], list)"'
+check "GET /permission lists open requests" 'curl -s -H "$A" $B/permission | python3 -c "import json,sys; assert json.load(sys.stdin)[\"permissions\"]==[]"'
+check "idle sessions are not running" 'curl -s -H "$A" $B/session | python3 -c "import json,sys; assert not any(s[\"running\"] for s in json.load(sys.stdin)[\"sessions\"])"'
+mkdir -p "$T/projects/one two/sub" "$T/projects/one two/.git"
+check "GET /fs lists directories, hidden last" 'curl -s -H "$A" "$B/fs?path=$T/projects/one%20two" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"dirs\"]==[\"sub\",\".git\"], d"'
+touch "$T/projects/one two/readme.md"
+check "GET /fs?files=1 lists files too (for attaching)" 'curl -s -H "$A" "$B/fs?path=$T/projects/one%20two&files=1" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"files\"]==[\"readme.md\"] and \"readme.md\" not in d[\"dirs\"], d"'
+check "GET /fs on a missing directory is a 404" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" "$B/fs?path=$T/nope")" = 404 ]'
+check "POST /project adds a directory; relative paths are refused" 'curl -s -H "$A" -X POST -d "{\"path\":\"$T/projects/one two\"}" $B/project | grep -q "one two" && [ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d "{\"path\":\"rel\"}" $B/project)" = 400 ]'
+check "GET /project lists added projects and session directories" 'curl -s -H "$A" $B/project | python3 -c "import json,sys; d=json.load(sys.stdin); ps=[p[\"path\"] for p in d[\"projects\"]]; assert \"$T/projects/one two\" in ps and \"$W\" in ps and d[\"default\"]==\"$W\", d"'
+check "DELETE /project hides it; sessions filter by cwd" 'curl -s -H "$A" -X DELETE -d "{\"path\":\"$T/projects/one two\"}" $B/project >/dev/null && ! curl -s -H "$A" $B/project | grep -q "one two" && curl -s -H "$A" "$B/session?cwd=$W&limit=1" | python3 -c "import json,sys; s=json.load(sys.stdin)[\"sessions\"]; assert len(s)==1 and all(x[\"cwd\"]==\"$W\" for x in s)"'
 # two sessions run at once: non-blocking prompts (202), turns interleave on one kernel
 s1=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 s2=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
@@ -424,6 +439,23 @@ for _ in $(seq 60); do [ "$(n $s1)" = 2 ] && [ "$(n $s2)" = 2 ] && break; sleep 
 ms=$(( ($(date +%s%N) - t0) / 1000000 ))
 check "non-blocking prompts run concurrently (202, 409 when busy)" '[ "$c1$c2$c3" = 202202409 ] && [ "$(n $s1)" = 2 ] && [ "$(n $s2)" = 2 ] && [ $ms -lt 1700 ]' "codes $c1 $c2 $c3, ${ms}ms"
 kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null
+
+section "M3 · HTTP daemon: tokens, origins, uploads"
+P2=$((PORT + 1)); P3=$((PORT + 2)); P4=$((PORT + 3))
+(cd "$W" && env -u OI_SERVE_TOKEN timeout 20 "$OI" serve --port $P2 --web > "$T/serve-open.log" 2>&1) & S2=$!
+(cd "$W" && env -u OI_SERVE_TOKEN timeout 20 "$OI" serve --port $P3 --token > "$T/serve-tok.log" 2>&1) & S3=$!
+(cd "$W" && env -u OI_SERVE_TOKEN timeout 20 "$OI" serve --port $P4 --host --web > "$T/serve-host.log" 2>&1) & S4=$!
+for p in $P2 $P3 $P4; do for _ in $(seq 50); do curl -s "http://127.0.0.1:$p/health" >/dev/null 2>&1 && break; sleep 0.1; done; done
+O="http://127.0.0.1:$P2"
+check "no token by default on loopback, with a warning" '[ "$(curl -s -o /dev/null -w %{http_code} $O/session)" = 200 ] && curl -s $O/health | grep -q "\"token\":false" && grep -q "warning: no token" "$T/serve-open.log"'
+check "other websites are refused (Origin), same-origin and local pages pass" '[ "$(curl -s -o /dev/null -w %{http_code} -H "Origin: https://evil.example" -X POST -d "{}" $O/session)" = 403 ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Origin: http://127.0.0.1:$P2" $O/session)" = 200 ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Origin: http://localhost:5173" $O/session)" = 200 ]'
+check "--token requires one; a bare --host listens on the network, prints its URLs, and requires one" '[ "$(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$P3/session)" = 401 ] && [ "$(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$P4/session)" = 401 ] && grep -q "warning: listening on 0.0.0.0" "$T/serve-host.log" && grep -Eq "^  (Network|Tailscale): +http://" "$T/serve-host.log"'
+up=$(curl -s -X POST --data-binary "upload-body-31" "$O/upload?name=..%2Fnotes%20a.txt")
+check "POST /upload saves the file privately under the data dir" 'p=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])[\"path\"])" "$up") && [ "$(cat "$p")" = upload-body-31 ] && [ "$(basename "$p")" = "notes a.txt" ] && case "$p" in "$XDG_DATA_HOME/oi/uploads/"*) true;; *) false;; esac && [ "$(stat -c %a "$p")" = 600 ]' "$up"
+head -c 34000000 /dev/zero > "$T/big.bin"
+check "uploads over 32 MB get 413" '[ "$(curl -s -o /dev/null -w %{http_code} -X POST --data-binary @"$T/big.bin" "$O/upload?name=big")" = 413 ]'
+rm -f "$T/big.bin"
+kill $S2 $S3 $S4 2>/dev/null; wait $S2 $S3 $S4 2>/dev/null
 
 section "M3 · liboi C ABI"
 LIBDIR="$ROOT/zig-out/lib"

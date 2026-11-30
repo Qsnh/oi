@@ -24,6 +24,7 @@ oi login codex                  # or sign in with a ChatGPT (or Grok) subscripti
 oi -p "fix the failing test"    # one-shot; answer on stdout
 oi -c                           # continue the latest session in this directory
 oi -m openai/gpt-6.2-sol        # any provider/model
+oi serve --web                  # web UI and HTTP API on 127.0.0.1:4096 (--host: also on your network and tailnet)
 ```
 
 ## Features
@@ -35,7 +36,7 @@ oi -m openai/gpt-6.2-sol        # any provider/model
 - **Rewind.** Move back to any point in a session and the files follow. The next prompt starts a new branch.
 - **Sub-agents.** Delegate tasks to agents that run in parallel, in the background, or in their own git worktree.
 - **Extensible.** MCP servers, skills, custom commands, hooks and JavaScript plugins.
-- **Embeddable.** ACP over stdio for editors, a local HTTP API, and a C library.
+- **Embeddable.** ACP over stdio for editors, a local HTTP API with a web UI, and a C library.
 
 ## Documentation
 
@@ -43,7 +44,7 @@ oi -m openai/gpt-6.2-sol        # any provider/model
 - [Configuration](docs/configuration.md) · [Providers](docs/providers.md) · [Permissions](docs/permissions.md)
 - [Prompts, commands and skills](docs/prompts.md) · [Tools](docs/tools.md) · [Rewind](docs/rewind.md)
 - [Sub-agents](docs/subagents.md) · [Codemode](docs/codemode.md) · [MCP](docs/mcp.md) · [Hooks](docs/hooks.md) · [Plugins](docs/plugins.md)
-- [Integrations](docs/integrations.md): ACP, HTTP, C ABI
+- [Integrations](docs/integrations.md): ACP, HTTP, web UI, C ABI
 - [Security model](docs/security.md) · [Architecture](docs/architecture.md) · [Platforms and limitations](docs/platforms.md)
 - [Development](docs/development.md): building, testing, releases · [Design](DESIGN.md)
 
@@ -51,6 +52,7 @@ oi -m openai/gpt-6.2-sol        # any provider/model
 
 ```sh
 zig build -Doptimize=small      # needs only Zig 0.17.1 (mise install)
+bun install && bun run build:web # optional: the web UI, embedded by the next zig build
 ```
 
 ## License
