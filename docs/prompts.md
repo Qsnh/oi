@@ -30,6 +30,6 @@ Review the changes in $1 for correctness bugs. Context: $ARGUMENTS
 
 A skill is a folder with a `SKILL.md` (frontmatter `name` and `description`, then instructions) and any files it uses. oi looks in `~/.agents/skills/`, `~/.config/oi/skills/`, `.agents/skills/` and `.oi/skills/`.
 
-The model loads a skill when a task matches its description. You can also run one directly with `/name task`. `/skills` lists them.
+The system prompt lists each skill's name, description and path, and the model reads its `SKILL.md` when a task matches. You can also run one directly with `/name task`. `/skills` lists them.
 
 Commands, skills and agent profiles load at startup. Run `/reload` after changing them.

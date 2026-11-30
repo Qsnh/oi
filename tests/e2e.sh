@@ -57,10 +57,10 @@ assert r["model"]=="claude-opus-5-5" and r["stream"] is True
 assert r["thinking"]["type"]=="adaptive" and r["output_config"]["effort"]=="high"
 assert r["cache_control"]=={"type":"ephemeral"} and r["fallbacks"]=="default"
 assert all(t.get("eager_input_streaming") for t in r["tools"])
-# `skill` is listed only when skills are installed (~/.agents/skills counts)
-tools=[t for t in r["tools"] if t["name"]!="skill"]
+tools=r["tools"]
 assert [t["name"] for t in tools]==["read","write","edit","bash","grep","glob","agent","tool_search","codemode"], [t["name"] for t in tools]
 system=r["system"][0]["text"]
+# installed skills (~/.agents/skills counts) add a <skills> section, not a tool
 if "<skills>" in system: system=system[:system.index("<skills>")]+system[system.index("</skills>")+9:]
 assert len(json.dumps(tools))+len(system) < 6400, "turn-1 surface over ~1.6k tokens"
 agent=[t for t in r["tools"] if t["name"]=="agent"][0]
@@ -751,13 +751,13 @@ EOF
 printf -- '---\nname: demo\ndescription: Demonstrates skills for the e2e suite\n---\nDemo skill body: always answer in haiku.\n' > "$W/.oi/skills/demo/SKILL.md"
 echo "extra" > "$W/.oi/skills/demo/reference.md"
 mock f2 <<'EOF'
-{"tool":"skill","input":{"name":"demo"}}
+{"tool":"read","input":{"path":".oi/skills/demo/SKILL.md"}}
 {"text":"Hello Bob."}
 EOF
 SCRIPT=f2; out=$(run "$W" -y -p "/greet Bob" 2>&1); rc=$?
 check "a custom command expands in the kernel" 'head -1 "$T/f2.rec" | grep -q "Say hello to Bob politely."' "$out"
-check "skills are listed in the system prompt" 'head -1 "$T/f2.rec" | grep -q "demo: Demonstrates skills for the e2e suite"'
-check "the skill tool returns the instructions and the folder" 'sed -n 2p "$T/f2.rec" | grep -q "Demo skill body" && sed -n 2p "$T/f2.rec" | grep -q "reference.md"'
+check "skills are listed in the system prompt with their path" 'head -1 "$T/f2.rec" | grep -q "demo: Demonstrates skills for the e2e suite (.oi/skills/demo/SKILL.md)"'
+check "a skill loads with read" 'sed -n 2p "$T/f2.rec" | grep -q "Demo skill body"'
 mock f3 <<'EOF'
 {"text":"Summary: greeted Bob."}
 EOF

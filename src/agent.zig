@@ -539,7 +539,7 @@ fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
         const data = util.readFile(a, k.io, p, 1 << 20) orelse continue;
         try w.print("\n\n<agents-md path=\"{s}\">\n{s}\n</agents-md>", .{ p, data });
     }
-    try w.writeAll(try skills.promptSection(a, &k.skills));
+    try w.writeAll(try skills.promptSection(a, &k.skills, s.cwd, util.homeDir(k.env)));
     if (k.ext) |e| try e.vtable.extra_prompt(e.ptr, w);
     if (s.instructions.len > 0) try w.print("\n\n<agent-profile name=\"{s}\">\n{s}\n</agent-profile>", .{ s.agent, s.instructions });
 }
@@ -554,7 +554,7 @@ fn osName() []const u8 {
 }
 
 /// Turn-1 surface: the core tools (read, write, edit, bash, grep, glob),
-/// `skill` when skills are installed, `agent` (when this scope may spawn),
+/// `agent` (when this scope may spawn),
 /// the two meta tools once the QuickJS plane is up, plus anything
 /// tool_search activated on this path, narrowed to the scope's allowlist.
 /// Without the plane there is no tool_search, so the deferred built-ins
@@ -566,7 +566,6 @@ pub fn activeTools(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) All
     var list = json.parse(a, tools.schema) catch return error.OutOfMemory; // the schema is a valid literal
     try json.push(&list, json.parse(a, search.grep_schema) catch return error.OutOfMemory);
     try json.push(&list, json.parse(a, search.glob_schema) catch return error.OutOfMemory);
-    if (k.skills.list.items.len > 0) try json.push(&list, try skills.toolSchema(a));
     if (subagent.offered(k, ps)) try json.push(&list, try subagent.toolSchema(k, a));
     if (k.ext) |e| {
         e.vtable.extra_tools(e.ptr, a, path, &list);

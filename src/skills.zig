@@ -1,8 +1,9 @@
 //! Skills: folders of task instructions (`<dir>/SKILL.md` plus any files it
-//! refers to) that the model loads on demand. Only each skill's name and
-//! description sit in the system prompt; the `skill` tool returns the full
-//! instructions and the folder's file list when a task needs them. The user
-//! can also invoke a skill directly as `/<name> [args]`.
+//! refers to) that the model loads on demand. Only each skill's name,
+//! description and SKILL.md path sit in the system prompt; the model reads
+//! the file with `read` when a task needs it, so skills add no tool and the
+//! tool list stays the same whether or not any are installed. The user can
+//! also invoke a skill directly as `/<name> [args]`.
 //!
 //! Search order, a later skill replacing an earlier one of the same name:
 //!
@@ -16,13 +17,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const json = @import("json.zig");
 const util = @import("util.zig");
 const frontmatter = @import("frontmatter.zig");
 const commands = @import("commands.zig");
 const Kernel = @import("Kernel.zig");
-
-pub const tool_name = "skill";
 
 pub const Skill = struct {
     name: []const u8,
@@ -106,23 +104,29 @@ pub const Registry = struct {
 };
 
 /// The system-prompt section listing the skills ("" when there are none).
-pub fn promptSection(a: Allocator, r: *const Registry) Allocator.Error![]const u8 {
+/// Each SKILL.md path is relative to `cwd` when under it, `~/`-prefixed when
+/// under `home` (`read` expands both), else absolute.
+pub fn promptSection(a: Allocator, r: *const Registry, cwd: []const u8, home: []const u8) Allocator.Error![]const u8 {
     if (r.list.items.len == 0) return "";
     var b: std.ArrayList(u8) = .empty;
-    try b.appendSlice(a, "\n\n<skills>\nSkills are folders of instructions for specific kinds of tasks. When the task matches a skill's description, call the skill tool with its name before you start, then follow what it returns.\n");
-    for (r.list.items) |s| try b.print(a, "- {s}: {s}\n", .{ s.name, s.description });
+    try b.appendSlice(a, "\n\n<skills>\nSkills are folders of instructions for specific kinds of tasks. When the task matches a skill's description, read its SKILL.md before you start and follow it. Paths in a skill are relative to its folder.\n");
+    for (r.list.items) |s| try b.print(a, "- {s}: {s} ({s})\n", .{ s.name, s.description, try shortPath(a, s.path, cwd, home) });
     try b.appendSlice(a, "</skills>");
     return b.items;
 }
 
-pub fn toolSchema(a: Allocator) Allocator.Error!json.Value {
-    return json.parse(a,
-        \\{"name":"skill","description":"Load a skill listed in <skills>: returns its instructions and the files in its folder.","input_schema":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"string","description":"optional input for the skill"}},"required":["name"]}}
-    ) catch error.OutOfMemory;
+fn shortPath(a: Allocator, p: []const u8, cwd: []const u8, home: []const u8) Allocator.Error![]const u8 {
+    if (under(p, cwd)) return p[cwd.len + 1 ..];
+    if (under(p, home)) return std.fmt.allocPrint(a, "~/{s}", .{p[home.len + 1 ..]});
+    return p;
 }
 
-/// The skill's instructions and folder listing (job thread: file reads only).
-pub fn render(a: Allocator, io: Io, s: Skill, args: []const u8) error{ OutOfMemory, Unreadable }![]const u8 {
+fn under(p: []const u8, dir: []const u8) bool {
+    return dir.len > 0 and p.len > dir.len + 1 and std.mem.startsWith(u8, p, dir) and std.fs.path.isSep(p[dir.len]);
+}
+
+/// The skill's instructions and folder listing, for `/<name>`.
+pub fn render(a: Allocator, io: Io, s: Skill) error{ OutOfMemory, Unreadable }![]const u8 {
     const text = util.readFile(a, io, s.path, 1 << 20) orelse return error.Unreadable;
     const doc = frontmatter.parse(a, text) catch frontmatter.Doc{ .body = text };
     var b: std.ArrayList(u8) = .empty;
@@ -141,7 +145,6 @@ pub fn render(a: Allocator, io: Io, s: Skill, args: []const u8) error{ OutOfMemo
             try b.print(a, "- {s}\n", .{f});
         }
     }
-    if (args.len > 0) try b.print(a, "\nInput for this skill: {s}\n", .{args});
     return b.items;
 }
 

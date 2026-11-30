@@ -14,7 +14,7 @@ and puts an OS-level security boundary under all of them.
 | | |
 |---|---|
 | Binary | about 2.9 MiB stripped (`-Doptimize=small`). quickjs-ng and SQLite are compiled in, TLS is Zig's own, and the Linux (musl) build is fully static. |
-| Turn-1 tools | `read`, `write`, `edit`, `bash`, `grep`, `glob`, `agent`, `tool_search` and `codemode`: about 1.5k tokens together with the system prompt (about 1.2k with sub-agents turned off); `skill` when skills are installed |
+| Turn-1 tools | `read`, `write`, `edit`, `bash`, `grep`, `glob`, `agent`, `tool_search` and `codemode`: about 1.5k tokens together with the system prompt (about 1.2k with sub-agents turned off). Installed skills add a line each to the system prompt, not a tool |
 | JS engine | one quickjs-ng engine for plugins and Codemode; the agent loop is native |
 | Guest syscalls | none: every capability goes through the kernel's gate |
 | Concurrency | any number of turns (root agents on different sessions and their sub-agents) on one kernel pump |

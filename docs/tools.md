@@ -10,7 +10,6 @@
 | `glob` | find files by glob, newest first, respecting `.gitignore` |
 | `web_fetch` | fetch a URL as Markdown, text or an image |
 | `web_search` | search the web |
-| `skill` | load a [skill](prompts.md#skills) |
 | `agent` | start a [sub-agent](subagents.md) |
 | `tool_search`, `codemode` | find more tools; run a script that chains tool calls (see [Codemode](codemode.md)) |
 

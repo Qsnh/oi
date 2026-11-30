@@ -62,7 +62,7 @@ pub fn expand(k: *Kernel, a: Allocator, s: *Scope, text: []const u8, client_bloc
             out.command = trimmed;
             out.model = c.model;
         } else if (k.skills.find(sp.name)) |sk| {
-            const body = skills.render(a, k.io, sk.*, "") catch "";
+            const body = skills.render(a, k.io, sk.*) catch "";
             out.text = if (sp.args.len > 0)
                 try std.fmt.allocPrint(a, "{s}\n\nUse this skill for: {s}", .{ body, sp.args })
             else

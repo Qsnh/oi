@@ -16,7 +16,6 @@ const tools = @import("tools.zig");
 const search = @import("search.zig");
 const web = @import("web.zig");
 const shells = @import("shells.zig");
-const skills = @import("skills.zig");
 const media = @import("media.zig");
 const diff = @import("diff.zig");
 const hooks = @import("hooks.zig");
@@ -98,7 +97,6 @@ pub fn resolve(k: *Kernel, name: []const u8) Resolved {
     if (eql(u8, name, "bash_output")) return .{ .kind = .core, .class = .meta, .name = name, .taint = true, .envelope = true };
     if (eql(u8, name, "bash_kill")) return .{ .kind = .core, .class = .meta, .name = name, .envelope = true };
     if (eql(u8, name, "web_fetch") or eql(u8, name, "web_search")) return .{ .kind = .core, .class = .net, .name = name, .taint = true, .envelope = true };
-    if (eql(u8, name, skills.tool_name) and k.skills.list.items.len > 0) return .{ .kind = .core, .class = .meta, .name = name, .envelope = true };
     // a sub-agent's report is written after reading untrusted data
     if (eql(u8, name, subagent.tool_name)) return .{ .kind = .agent, .class = .meta, .name = name, .taint = true };
     if (k.ext) |e| {
@@ -378,16 +376,6 @@ fn startCore(k: *Kernel, p: *Pending, pc: Cont) void {
         job.search_rules = list.items;
     } else if (eql(u8, name, "web_fetch") or eql(u8, name, "web_search")) {
         job.trusted_hosts = dupeList(pa, k.cfg.permissions.trustedHosts(pa) catch &.{}) catch &.{};
-    } else if (eql(u8, name, skills.tool_name)) {
-        const sk = k.skills.find(json.str(input, "name")) orelse {
-            const names = blk: {
-                var b: std.ArrayList(u8) = .empty;
-                for (k.skills.list.items, 0..) |x, i| b.print(pa, "{s}{s}", .{ if (i > 0) ", " else "", x.name }) catch {};
-                break :blk b.items;
-            };
-            return k.complete(pc, .failure(std.fmt.allocPrint(pa, "unknown skill \"{s}\" (available: {s})", .{ json.str(input, "name"), names }) catch "unknown skill"));
-        };
-        job.skill = .{ .name = pa.dupe(u8, sk.name) catch "", .description = "", .dir = pa.dupe(u8, sk.dir) catch "", .path = pa.dupe(u8, sk.path) catch "" };
     }
     k.spawn(pc, runCore, job);
 }
@@ -418,7 +406,6 @@ pub fn preview(a: Allocator, name: []const u8, input: json.Value) []const u8 {
     if (eql(u8, name, "web_fetch")) return json.str(input, "url");
     if (eql(u8, name, "web_search")) return json.str(input, "query");
     if (eql(u8, name, "bash_output") or eql(u8, name, "bash_kill")) return json.str(input, "id");
-    if (eql(u8, name, skills.tool_name)) return json.str(input, "name");
     if (eql(u8, name, "codemode")) return util.firstLine(json.str(input, "code"), 200);
     if (eql(u8, name, "tool_search")) return json.str(input, "query");
     if (eql(u8, name, subagent.tool_name)) {
@@ -440,7 +427,6 @@ const CoreJob = struct {
     bash: ?tools.BashParams = null,
     trusted_hosts: []const []const u8 = &.{},
     search_rules: []const @import("rules.zig").Rule = &.{},
-    skill: ?skills.Skill = null,
 };
 
 /// The largest file whose before/after contents are kept for rewinding.
@@ -463,10 +449,8 @@ fn runCore(a: Allocator, job: CoreJob) Result {
         web.fetchTool(a, .{ .k = job.k, .cancel = job.cancel, .trusted_hosts = job.trusted_hosts, .search = job.k.cfg.web_search }, job.input)
     else if (eql(u8, n, "web_search"))
         web.searchTool(a, .{ .k = job.k, .cancel = job.cancel, .search = job.k.cfg.web_search }, job.input)
-    else if (eql(u8, n, skills.tool_name)) blk: {
-        const text = skills.render(a, job.env.io, job.skill.?, json.str(job.input, "arguments")) catch |e| break :blk tools.Output.errFmt(a, "cannot load skill: {s}", .{@errorName(e)});
-        break :blk tools.Output{ .content = text };
-    } else tools.bash(a, job.bash.?);
+    else
+        tools.bash(a, job.bash.?);
     return envelopeResult(a, out);
 }
 
