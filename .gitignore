@@ -8,3 +8,6 @@
 *.db-shm
 .oi
 /build/
+
+# website
+node_modules/
