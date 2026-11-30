@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const json = @import("../json.zig");
 const util = @import("../util.zig");
 const llm = @import("../llm.zig");
+const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
 const Kernel = @import("../Kernel.zig");
 const completions = @import("completions.zig");
@@ -65,8 +66,9 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
 
 /// Canonical messages -> Responses `input` items. Reasoning items and item
 /// ids are only replayed to the model that produced them.
-pub fn input(a: Allocator, msgs: json.Value, m: catalog.Model) Allocator.Error!json.Value {
+pub fn input(a: Allocator, msgs_in: json.Value, m: catalog.Model) Allocator.Error!json.Value {
     const src = try m.src(a);
+    const msgs = if (m.images) msgs_in else try media.withoutImages(a, msgs_in);
     var out = json.emptyArray(a);
     for (json.items(msgs)) |msg| {
         const role = json.str(msg, "role");
@@ -79,13 +81,24 @@ pub fn input(a: Allocator, msgs: json.Value, m: catalog.Model) Allocator.Error!j
                 if (eql(u8, t, "tool_result")) {
                     var content = json.str(blk, "content");
                     if (json.boolean(blk, "is_error")) content = try std.fmt.allocPrint(a, "[tool error]\n{s}", .{content});
+                    const imgs = json.arr(blk, "images");
+                    // images returned by the tool: the output becomes a list of parts
+                    const output: json.Value = if (imgs.len == 0) .{ .string = content } else blk: {
+                        var op = json.emptyArray(a);
+                        if (content.len > 0) try json.push(&op, try json.object(a, .{ .type = "input_text", .text = content }));
+                        for (imgs) |iv| if (media.fromJson(iv)) |img| try json.push(&op, try json.object(a, .{ .type = "input_image", .image_url = try media.dataUrl(a, img) }));
+                        break :blk op;
+                    };
                     try json.push(&out, try json.object(a, .{
                         .type = "function_call_output",
                         .call_id = try completions.toolId(a, json.str(blk, "tool_use_id"), 64),
-                        .output = content,
+                        .output = output,
                     }));
                 } else if (eql(u8, t, "text")) {
                     try json.push(&parts, try json.object(a, .{ .type = "input_text", .text = json.str(blk, "text") }));
+                } else if (eql(u8, t, "image")) {
+                    const img = media.ofBlock(blk) orelse continue;
+                    try json.push(&parts, try json.object(a, .{ .type = "input_image", .image_url = try media.dataUrl(a, img) }));
                 }
             }
             if (json.items(parts).len > 0) try json.push(&out, try json.object(a, .{ .role = "user", .content = parts }));

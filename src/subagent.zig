@@ -75,12 +75,12 @@ const builtins = [_]Profile{
     .{
         .name = "explore",
         .description = "read-only codebase search: where is X, how does Y work",
-        .tools = &.{ "read", "bash", "tool_search", "codemode" },
+        .tools = &.{ "read", "grep", "glob", "bash", "tool_search", "codemode", "web_fetch", "web_search" },
         .mode = .read_only,
         .effort = "low",
         .max_steps = 40,
         .body =
-        \\You search and read; you never modify files. Prefer `rg` (ripgrep) and `rg --files` over reading whole directories, and read only the parts of files you need. Quote the exact lines your conclusions rest on, with paths and line numbers.
+        \\You search and read; you never modify files. Use grep and glob rather than reading whole directories, and read only the parts of files you need. Quote the exact lines your conclusions rest on, with paths and line numbers.
         ,
     },
 };

@@ -16,6 +16,7 @@ const term = @import("term.zig");
 const scr = @import("screen.zig");
 const Md = @import("markdown.zig");
 const repl = @import("repl.zig");
+const clipboard = @import("clipboard.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Kernel = oi.Kernel;
@@ -146,8 +147,13 @@ pub const Editor = struct {
     dismissed: bool = false,
     ctrl_c_at: i64 = 0,
     esc_at: i64 = 0,
+    /// Workspace files for the @-mention picker (gpa), and when they were listed.
+    files: std.ArrayList([]const u8) = .empty,
+    files_at: i64 = 0,
+    files_root: []const u8 = "",
 
     pub fn init(e: *Editor, k: *Kernel) void {
+        e.files_root = k.cfg.cwd;
         if (!std.mem.eql(u8, k.cfg.db_path, ":memory:")) {
             e.hist_path = util.join(k.arena.allocator(), &.{ util.dirname(k.cfg.db_path), "history" }) catch "";
             e.historyLoad();
@@ -156,6 +162,8 @@ pub const Editor = struct {
     }
 
     pub fn deinit(e: *Editor) void {
+        for (e.files.items) |f| e.gpa.free(f);
+        e.files.deinit(e.gpa);
         for (e.history.items) |h| e.gpa.free(h);
         e.history.deinit(e.gpa);
         e.draft.deinit(e.gpa);
@@ -209,6 +217,56 @@ pub const Editor = struct {
         defer f.close(e.io);
         const end = f.length(e.io) catch return;
         f.writePositionalAll(e.io, b.items, end) catch {};
+    }
+
+    /// The `@` token the cursor is in: its start and what follows the `@`.
+    fn mentionToken(e: *const Editor, a: Allocator) ?struct { start: usize, query: []const u8 } {
+        var i = e.cur;
+        while (i > 0) {
+            const r = e.draft.items[i - 1];
+            if (r == ' ' or r == '\n' or r == '\t') break;
+            i -= 1;
+        }
+        if (i >= e.draft.items.len or e.draft.items[i] != '@') return null;
+        if (i > 0) {
+            const prev = e.draft.items[i - 1];
+            if (prev != ' ' and prev != '\n' and prev != '\t' and prev != '(') return null;
+        }
+        return .{ .start = i, .query = runesToString(a, e.draft.items[i + 1 .. e.cur]) };
+    }
+
+    /// Lists the workspace (gitignore-aware) for the picker, at most every 15 s.
+    fn ensureFiles(e: *Editor) void {
+        const now = nowMs(e.io);
+        if (e.files.items.len > 0 and now - e.files_at < 15_000) return;
+        e.files_at = now;
+        for (e.files.items) |f| e.gpa.free(f);
+        e.files.clearRetainingCapacity();
+        var arena: std.heap.ArenaAllocator = .init(e.gpa);
+        defer arena.deinit();
+        var w = oi.glob.Walker.init(arena.allocator(), e.io, e.files_root, .{}) catch return;
+        defer w.deinit();
+        var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
+        while (w.next() catch null) |entry| {
+            if (e.files.items.len >= 20_000) break;
+            e.files.append(e.gpa, e.gpa.dupe(u8, entry.rel) catch break) catch break;
+            // directories can be mentioned too
+            var d = std.fs.path.dirnamePosix(entry.rel);
+            while (d) |dir| : (d = std.fs.path.dirnamePosix(dir)) {
+                if (dirs.contains(dir)) break;
+                dirs.put(arena.allocator(), dir, {}) catch break;
+            }
+        }
+        for (dirs.keys()) |dir| e.files.append(e.gpa, std.fmt.allocPrint(e.gpa, "{s}/", .{dir}) catch continue) catch {};
+    }
+
+    /// Replaces the `@` token at the cursor with a mention of `path`.
+    fn completeMention(e: *Editor, a: Allocator, start: usize, path: []const u8) void {
+        const quoted = std.mem.findScalar(u8, path, ' ') != null;
+        const ins = std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ if (quoted) "@\"" else "@", path, if (quoted) "\"" else "", if (std.mem.endsWith(u8, path, "/")) "" else " " }) catch return;
+        e.removeRange(start, e.cur);
+        e.cur = start;
+        e.insertText(ins);
     }
 
     pub fn text(e: *const Editor, a: Allocator) []const u8 {
@@ -289,9 +347,22 @@ pub const Editor = struct {
             },
             .paste => |t| e.insertText(t),
             .enter => {
+                if (menu.visible and menu.mention) {
+                    e.completeMention(a, menu.mention_start, menu.items[e.sel.?].label);
+                    return .none;
+                }
                 if (menu.visible) {
                     const sel = e.sel.?;
                     const item = menu.items[sel];
+                    if (menu.cmd_phase and menu.cmds[sel] == kernel_cmd) {
+                        if (menu.takes_args[sel]) {
+                            e.setDraft(std.fmt.allocPrint(a, "{s} ", .{item.label}) catch return .none);
+                            e.dismissed = true;
+                            return .none;
+                        }
+                        e.setDraft(item.label);
+                        return .submit;
+                    }
                     if (menu.cmd_phase) {
                         const c = &repl.list[menu.cmds[sel]];
                         if (c.choices != null or std.mem.startsWith(u8, c.args, "<")) {
@@ -313,14 +384,22 @@ pub const Editor = struct {
             .newline => e.insertText("\n"),
             .tab => if (menu.visible) {
                 const sel = e.sel.?;
-                if (menu.cmd_phase) {
+                if (menu.mention) {
+                    e.completeMention(a, menu.mention_start, menu.items[sel].label);
+                } else if (menu.cmd_phase and menu.cmds[sel] == kernel_cmd) {
+                    e.setDraft(std.fmt.allocPrint(a, "{s} ", .{menu.items[sel].label}) catch return .none);
+                    e.dismissed = true;
+                } else if (menu.cmd_phase) {
                     const c = repl.list[menu.cmds[sel]];
                     e.setDraft(std.fmt.allocPrint(a, "/{s}{s}", .{ c.name, if (c.args.len > 0) " " else "" }) catch return .none);
                 } else {
                     e.setDraft(std.fmt.allocPrint(a, "/{s} {s}", .{ menu.cmd.?.name, menu.items[sel].label }) catch return .none);
                 }
             },
-            .shift_tab => k.cfg.mode = k.cfg.mode.next(),
+            .shift_tab => {
+                k.cfg.mode = k.cfg.mode.next();
+                k.cfg.mode_from_project = false;
+            },
             .up => {
                 if (menu.visible) {
                     e.sel = (e.sel.? + n - 1) % n;
@@ -422,10 +501,18 @@ pub const Editor = struct {
 
 // ---- the command menu -----------------------------------------------------------------
 
+/// `Menu.cmds` entry of a command the kernel expands (not a `repl.list` one).
+const kernel_cmd = std.math.maxInt(usize);
+
 pub const Menu = struct {
     visible: bool = false,
     /// Choosing a command (no space typed yet).
     cmd_phase: bool = false,
+    /// Completing an @-mention; the token starts at `mention_start`.
+    mention: bool = false,
+    mention_start: usize = 0,
+    /// Command phase: whether the item takes arguments (kernel commands).
+    takes_args: []bool = &.{},
     /// Argument phase: the command being completed.
     cmd: ?*const repl.Command = null,
     items: []Choice = &.{},
@@ -440,9 +527,11 @@ pub const Menu = struct {
 
     /// While a turn runs, argument pickers stay closed: their sources read
     /// the kernel's store, which is busy until the turn ends.
-    fn build(e: *const Editor, s: *repl.Session, a: Allocator, busy: bool) Menu {
+    fn build(e: *Editor, s: *repl.Session, a: Allocator, busy: bool) Menu {
         var m: Menu = .{};
-        if (e.dismissed or e.draft.items.len == 0 or e.draft.items[0] != '/') return m;
+        if (e.dismissed or e.draft.items.len == 0) return m;
+        if (e.mentionToken(a)) |tok| return mentionMenu(e, a, tok.start, tok.query);
+        if (e.draft.items[0] != '/') return m;
         const draft = e.text(a);
         if (std.mem.findScalar(u8, draft, '\n') != null) return m;
         const Ranked = struct { i: usize, r: u8 };
@@ -481,6 +570,7 @@ pub const Menu = struct {
             }
             std.sort.insertion(Ranked, ranked.items, {}, less);
             var cmds: std.ArrayList(usize) = .empty;
+            var takes: std.ArrayList(bool) = .empty;
             for (ranked.items) |x| {
                 const c = repl.list[x.i];
                 var desc = c.desc;
@@ -490,9 +580,28 @@ pub const Menu = struct {
                 }
                 items.append(a, .{ .label = std.fmt.allocPrint(a, "/{s}", .{c.name}) catch c.name, .desc = desc }) catch {};
                 cmds.append(a, x.i) catch {};
+                takes.append(a, c.args.len > 0) catch {};
+            }
+            // commands the agent expands: /compact, custom commands, skills, MCP prompts
+            const K = struct { name: []const u8, desc: []const u8, args: bool };
+            var extra: std.ArrayList(K) = .empty;
+            for (oi.commands.builtin) |c| extra.append(a, .{ .name = c.name, .desc = c.description, .args = false }) catch {};
+            for (s.k.commands.list.items) |c| extra.append(a, .{ .name = c.name, .desc = if (c.argument_hint.len > 0) std.fmt.allocPrint(a, "{s}  {s}", .{ c.description, c.argument_hint }) catch c.description else c.description, .args = c.argument_hint.len > 0 }) catch {};
+            for (s.k.skills.list.items) |sk| extra.append(a, .{ .name = sk.name, .desc = std.fmt.allocPrint(a, "skill · {s}", .{util.firstLine(sk.description, 120)}) catch sk.description, .args = false }) catch {};
+            for (s.mcp_commands) |c| extra.append(a, .{ .name = c.label, .desc = c.desc, .args = c.current }) catch {};
+            var kr: std.ArrayList(Ranked) = .empty;
+            for (extra.items, 0..) |c, i| if (repl.matchRank(c.name, q)) |rr| kr.append(a, .{ .i = i, .r = rr }) catch {};
+            std.sort.insertion(Ranked, kr.items, {}, less);
+            for (kr.items) |x| {
+                const c = extra.items[x.i];
+                if (repl.find(c.name) != null) continue; // a built-in UI command wins
+                items.append(a, .{ .label = std.fmt.allocPrint(a, "/{s}", .{c.name}) catch c.name, .desc = c.desc }) catch {};
+                cmds.append(a, kernel_cmd) catch {};
+                takes.append(a, c.args) catch {};
             }
             m.cmd_phase = true;
             m.cmds = cmds.items;
+            m.takes_args = takes.items;
             m.noun = "Commands";
         }
         m.items = items.items;
@@ -500,6 +609,39 @@ pub const Menu = struct {
         return m;
     }
 };
+
+/// The @-mention picker: workspace files and folders ranked against what
+/// follows the `@` (basename matches first).
+fn mentionMenu(e: *Editor, a: Allocator, start: usize, query: []const u8) Menu {
+    var m: Menu = .{ .mention = true, .mention_start = start, .noun = "Files" };
+    e.ensureFiles();
+    const q = std.ascii.allocLowerString(a, query) catch return m;
+    const Ranked = struct { i: usize, r: u16 };
+    var ranked: std.ArrayList(Ranked) = .empty;
+    for (e.files.items, 0..) |f, i| {
+        const lower = std.ascii.allocLowerString(a, f) catch continue;
+        const base = std.fs.path.basenamePosix(std.mem.trimEnd(u8, lower, "/"));
+        const rb = repl.matchRank(base, q);
+        const rf = repl.matchRank(lower, q);
+        if (rb == null and rf == null) continue;
+        // basename hits beat path hits; shorter paths break ties
+        const score: u16 = @as(u16, if (rb) |x| x else 4 + @as(u16, rf.?)) * 512 + @as(u16, @intCast(@min(f.len, 511)));
+        ranked.append(a, .{ .i = i, .r = score }) catch break;
+    }
+    std.mem.sort(Ranked, ranked.items, {}, struct {
+        fn lt(_: void, x: Ranked, y: Ranked) bool {
+            return x.r < y.r;
+        }
+    }.lt);
+    var items: std.ArrayList(Choice) = .empty;
+    for (ranked.items[0..@min(ranked.items.len, 200)]) |x| {
+        const f = e.files.items[x.i];
+        items.append(a, .{ .label = f, .desc = if (std.mem.endsWith(u8, f, "/")) "folder" else "" }) catch break;
+    }
+    m.items = items.items;
+    m.visible = m.items.len > 0;
+    return m;
+}
 
 // ---- conversation entries -------------------------------------------------------------
 
@@ -510,6 +652,16 @@ const PendingAsk = struct {
     id: u32,
     tool: []const u8,
     text: []const u8,
+    /// What "always" saves ("" when no rule fits the call).
+    rules: []const u8 = "",
+};
+
+/// An image waiting to go out with the next prompt, shown in the draft as
+/// "[image #N]" (gpa strings).
+const PendingImage = struct {
+    n: u32,
+    media_type: []const u8,
+    data: []const u8,
 };
 
 const Entry = struct {
@@ -620,9 +772,13 @@ pub const Ui = struct {
     ask_tool: []const u8 = "",
     ask_text: []const u8 = "",
     ask_sel: usize = 0,
+    ask_rules: []const u8 = "",
     /// Approval requests waiting their turn on screen (several agents can
     /// ask at once). Strings are gpa-owned.
     asks: std.ArrayList(PendingAsk) = .empty,
+    /// Images pasted into the draft.
+    images: std.ArrayList(PendingImage) = .empty,
+    next_image: u32 = 0,
     // API key entry
     key_for: []const u8 = "",
     key_label: []const u8 = "",
@@ -917,13 +1073,24 @@ pub const Ui = struct {
     fn ask(ui: *Ui, k: *Kernel, q: Kernel.Ask) void {
         _ = k;
         const gpa = ui.gpa;
-        const prefix = std.fmt.allocPrint(ui.scratch(), "{s}: ", .{q.tool}) catch "";
+        const sa = ui.scratch();
+        const prefix = std.fmt.allocPrint(sa, "{s}: ", .{q.tool}) catch "";
         const body = if (std.mem.startsWith(u8, q.summary, prefix)) q.summary[prefix.len..] else q.summary;
-        const text = if (q.label.len > 0)
-            std.fmt.allocPrint(gpa, "\x1b[35m{s}\x1b[0m\n{s}", .{ q.label, body }) catch ""
-        else
-            gpa.dupe(u8, body) catch "";
-        ui.asks.append(gpa, .{ .id = q.id, .tool = gpa.dupe(u8, q.tool) catch "", .text = text }) catch return;
+        var b: std.ArrayList(u8) = .empty;
+        if (q.label.len > 0) b.print(sa, "\x1b[35m{s}\x1b[0m\n", .{q.label}) catch {};
+        b.appendSlice(sa, body) catch {};
+        // a write or edit shows what it would change
+        if (q.diff.len > 0) {
+            b.append(sa, '\n') catch {};
+            var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, q.diff, "\n"), '\n');
+            while (lines.next()) |l| {
+                const color: []const u8 = if (std.mem.startsWith(u8, l, "+++") or std.mem.startsWith(u8, l, "---")) "\x1b[1m" else if (std.mem.startsWith(u8, l, "+")) "\x1b[32m" else if (std.mem.startsWith(u8, l, "-")) "\x1b[31m" else if (std.mem.startsWith(u8, l, "@@")) "\x1b[36m" else "\x1b[2m";
+                b.print(sa, "\n{s}{s}\x1b[0m", .{ color, l }) catch break;
+            }
+        }
+        const text = gpa.dupe(u8, b.items) catch "";
+        const rules = std.mem.join(gpa, ", ", q.rules) catch "";
+        ui.asks.append(gpa, .{ .id = q.id, .tool = gpa.dupe(u8, q.tool) catch "", .text = text, .rules = rules }) catch return;
         ui.open = null;
         ui.showAsk();
     }
@@ -934,6 +1101,7 @@ pub const Ui = struct {
             const removed = ui.asks.orderedRemove(i);
             ui.gpa.free(removed.tool);
             ui.gpa.free(removed.text);
+            ui.gpa.free(removed.rules);
             if (i == 0) ui.showAsk();
             return;
         };
@@ -944,12 +1112,14 @@ pub const Ui = struct {
             ui.asking = false;
             ui.ask_tool = "";
             ui.ask_text = "";
+            ui.ask_rules = "";
             return;
         }
         const head = ui.asks.items[0];
         if (ui.asking and ui.ask_text.ptr == head.text.ptr) return;
         ui.ask_tool = head.tool;
         ui.ask_text = head.text;
+        ui.ask_rules = head.rules;
         ui.ask_sel = 0;
         ui.asking = true;
     }
@@ -1023,6 +1193,8 @@ pub const Ui = struct {
                 return;
             },
             .ctrl_z => return ui.suspendUi(),
+            .ctrl_v => return ui.pasteImage(),
+            .paste => |t| if (clipboard.imagePath(ui.scratch(), ui.io, t)) |path| return ui.attachImageFile(path),
             else => {},
         }
         const a = ui.scratch();
@@ -1048,6 +1220,8 @@ pub const Ui = struct {
                 ui.quit = true;
             },
         }
+        // MCP prompts join the command menu once listed (servers start lazily)
+        if (!ui.in_kernel and ui.s.mcp_state == .idle and ui.ed.draft.items.len >= 4 and std.mem.startsWith(u8, ui.ed.text(a), "/mcp")) ui.s.fetchMcpCommands();
         if (ui.foot_pick and (ui.ed.draft.items.len == 0 or ui.ed.dismissed)) { // the picker was used or closed
             ui.ed.setDraft(ui.held);
             ui.ed.dismissed = true;
@@ -1055,6 +1229,65 @@ pub const Ui = struct {
             ui.held = "";
             ui.foot_pick = false;
         }
+    }
+
+    /// Ctrl+V: attaches the clipboard's image to the draft.
+    fn pasteImage(ui: *Ui) void {
+        const bytes = clipboard.readImage(ui.scratch(), ui.io, ui.k.env) orelse {
+            ui.setHint("no image on the clipboard");
+            return;
+        };
+        ui.attachImage(bytes, "clipboard");
+    }
+
+    fn attachImageFile(ui: *Ui, path: []const u8) void {
+        const bytes = util.readFile(ui.scratch(), ui.io, path, oi.media.max_bytes + 1) orelse {
+            ui.setHint("cannot read that image");
+            return;
+        };
+        ui.attachImage(bytes, util.basename(path));
+    }
+
+    fn attachImage(ui: *Ui, bytes: []const u8, from: []const u8) void {
+        const img = oi.media.fromBytes(ui.scratch(), bytes) catch |e| {
+            ui.setHint(ui.fmt("image not attached: {s}", .{oi.media.describeError(e)}));
+            return;
+        };
+        if (!ui.k.model.images) ui.setHint(ui.fmt("{s} does not accept images; it will get a placeholder", .{ui.k.cfg.model}));
+        ui.next_image += 1;
+        ui.images.append(ui.gpa, .{
+            .n = ui.next_image,
+            .media_type = ui.gpa.dupe(u8, img.media_type) catch return,
+            .data = ui.gpa.dupe(u8, img.data) catch return,
+        }) catch return;
+        ui.ed.insertText(ui.fmt("[image #{d}] ", .{ui.next_image}));
+        ui.toastSet(ui.fmt("attached image #{d} from {s}", .{ ui.next_image, from }));
+    }
+
+    fn toastSet(ui: *Ui, t: []const u8) void {
+        ui.toast.clearRetainingCapacity();
+        ui.toast.appendSlice(ui.gpa, t) catch {};
+        ui.toast_at = ui.now();
+    }
+
+    /// The images whose "[image #N]" marker is still in `text`, as
+    /// canonical blocks; all pending images are released.
+    fn takeImages(ui: *Ui, a: Allocator, text: []const u8) json.Value {
+        defer {
+            for (ui.images.items) |img| {
+                ui.gpa.free(img.media_type);
+                ui.gpa.free(img.data);
+            }
+            ui.images.clearRetainingCapacity();
+        }
+        var out = json.emptyArray(a);
+        for (ui.images.items) |img| {
+            const marker = std.fmt.allocPrint(a, "[image #{d}]", .{img.n}) catch continue;
+            if (std.mem.find(u8, text, marker) == null) continue;
+            const blk = oi.media.block(a, .{ .media_type = a.dupe(u8, img.media_type) catch continue, .data = a.dupe(u8, img.data) catch continue }) catch continue;
+            json.push(&out, blk) catch {};
+        }
+        return if (json.items(out).len > 0) out else .null;
     }
 
     fn scrollBy(ui: *Ui, n: i32) void {
@@ -1105,12 +1338,15 @@ pub const Ui = struct {
         defer {
             ui.gpa.free(head.tool);
             ui.gpa.free(head.text);
+            ui.gpa.free(head.rules);
         }
-        ui.k.answer(head.id, answers[p]);
+        // no reusable rule: "always" is a plain yes
+        const choice = if (p == 1 and head.rules.len == 0) 0 else p;
+        ui.k.answer(head.id, answers[choice]);
         const t = head.tool;
-        ui.addText(switch (p) {
+        ui.addText(switch (choice) {
             0 => ui.fmt("\x1b[32m✓" ++ reset ++ " allowed " ++ bold ++ "{s}" ++ reset, .{t}),
-            1 => ui.fmt("\x1b[32m✓" ++ reset ++ " always allowing " ++ bold ++ "{s}" ++ reset ++ " this session", .{t}),
+            1 => ui.fmt("\x1b[32m✓" ++ reset ++ " always allowing " ++ bold ++ "{s}" ++ reset ++ dim ++ " (saved to projects.json)" ++ reset, .{head.rules}),
             else => ui.fmt("\x1b[31m✗" ++ reset ++ " denied " ++ bold ++ "{s}" ++ reset, .{t}),
         }, true);
         ui.asking = false;
@@ -1189,6 +1425,14 @@ pub const Ui = struct {
         var words = std.mem.tokenizeAny(u8, line, " \t\n");
         const first: []const u8 = words.next() orelse "/";
         const cmd = repl.find(first[1..]);
+        if (cmd == null and repl.isKernelCommand(ui.k, line)) {
+            if (ui.in_kernel) {
+                ui.queue.append(ui.gpa, ui.gpa.dupe(u8, line) catch return) catch {};
+                ui.setHint("queued · runs when this turn ends");
+                return;
+            }
+            return ui.runTurn(line);
+        }
         if (ui.in_kernel and repl.is(cmd, "exit")) {
             ui.cancelTurn();
             ui.quit = true;
@@ -1251,7 +1495,8 @@ pub const Ui = struct {
         ui.frame();
         var turn: std.heap.ArenaAllocator = .init(ui.gpa);
         defer turn.deinit();
-        const res = oi.agent.prompt(k, turn.allocator(), ui.s.sid, text);
+        const blocks = ui.takeImages(turn.allocator(), text);
+        const res = oi.agent.promptWith(k, turn.allocator(), .{ .sid = ui.s.sid, .text = text, .blocks = blocks });
         repl.busy.store(false, .seq_cst);
         ui.busy = false;
         ui.in_kernel = false;
@@ -1675,8 +1920,11 @@ pub const Ui = struct {
         const w = b.w;
         var rows: std.ArrayList([]Cell) = .empty;
         scr.layoutAnsi(ui.scratch(), &rows, ui.ask_text, w - 6, 2, .{}) catch {};
-        const cut = rows.items.len > 8;
-        if (cut) rows.shrinkRetainingCapacity(8);
+        // diffs get the room the screen has
+        const room: usize = @intCast(@max(box_y - 6, 8));
+        const cap: usize = if (std.mem.findScalar(u8, ui.ask_text, '\n') != null) room else 8;
+        const cut = rows.items.len > cap;
+        if (cut) rows.shrinkRetainingCapacity(cap);
         const hh: i32 = @as(i32, @intCast(rows.items.len)) + 4;
         const y = @max(1, box_y - hh);
         b.box(0, y, w, hh, .{ .fg = scr.yellow }, .{
@@ -1686,13 +1934,14 @@ pub const Ui = struct {
         });
         for (rows.items, 0..) |r, ii| {
             const i: i32 = @intCast(ii);
-            if (cut and ii == 7) {
+            if (cut and ii == rows.items.len - 1) {
                 _ = b.text(3, y + 1 + i, "…", .{ .fg = scr.gray });
                 continue;
             }
             b.row(3, y + 1 + i, r, w - 6);
         }
-        const labels = [3][]const u8{ "Yes", ui.fmt("Always allow {s}", .{ui.ask_tool}), "No" };
+        const always = if (ui.ask_rules.len > 0) ui.fmt("Always allow {s}", .{util.cutUtf8(ui.ask_rules, 60)}) else "Yes (no reusable rule)";
+        const labels = [3][]const u8{ "Yes", always, "No" };
         var x: i32 = 3;
         const oy = y + hh - 2;
         for (labels, 0..) |l, i| {
@@ -1770,8 +2019,14 @@ pub const Ui = struct {
         for (ui.asks.items) |x| {
             ui.gpa.free(x.tool);
             ui.gpa.free(x.text);
+            ui.gpa.free(x.rules);
         }
         ui.asks.deinit(ui.gpa);
+        for (ui.images.items) |img| {
+            ui.gpa.free(img.media_type);
+            ui.gpa.free(img.data);
+        }
+        ui.images.deinit(ui.gpa);
         ui.clearEntries();
         ui.entries.deinit(ui.gpa);
         for (ui.queue.items) |q| ui.gpa.free(q);
@@ -1867,7 +2122,7 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32) ?u8 {
         var timeout: i32 = 250;
         if (armed(ui.io, ui.ed.ctrl_c_at, 2000) or armed(ui.io, ui.ed.esc_at, 1000) or armed(ui.io, ui.hint_at, 3000) or armed(ui.io, ui.toast_at, 2000)) timeout = 100;
         // background agents keep running while the prompt is idle
-        if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.asks.items.len > 0) {
+        if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.asks.items.len > 0 or ui.s.mcp_state == .fetching) {
             k.pumpFor(20);
             timeout = 30;
         }

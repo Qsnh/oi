@@ -156,3 +156,101 @@ pub fn get(k: *Kernel, a: Allocator, url: []const u8, timeout_s: u32) ![]u8 {
     if (res.status != .ok) return error.HttpStatus;
     return aw.toOwnedSlice();
 }
+
+pub const FetchOptions = struct {
+    method: http.Method = .GET,
+    url: []const u8,
+    headers: []const Header = &.{},
+    /// Request body (POST); `content_type` describes it.
+    body: ?[]const u8 = null,
+    content_type: []const u8 = "application/json",
+    /// Bodies larger than this are cut off (`Fetched.truncated`).
+    max_bytes: usize = 10 << 20,
+    cancel: ?*const Cancel = null,
+};
+
+pub const Fetched = struct {
+    status: u16,
+    /// Lower-cased media type without parameters ("text/html").
+    content_type: []const u8 = "",
+    /// The full Content-Type header (charset included).
+    content_type_raw: []const u8 = "",
+    /// Location of a 3xx response (unresolved).
+    location: []const u8 = "",
+    body: []const u8 = "",
+    truncated: bool = false,
+};
+
+/// One HTTP request into memory, without following redirects (callers
+/// check each hop). Blocking: run it on a job.
+pub fn fetch(k: *Kernel, a: Allocator, opts: FetchOptions) !Fetched {
+    const uri = std.Uri.parse(opts.url) catch return error.InvalidUrl;
+    var extra: std.ArrayList(Header) = .empty;
+    var authorization: http.Client.Request.Headers.Value = .default;
+    var ua_v: []const u8 = try std.fmt.allocPrint(a, "oi/{s}", .{version});
+    for (opts.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            authorization = .{ .override = h.value };
+        } else if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+            ua_v = h.value;
+        } else try extra.append(a, h);
+    }
+    var req = try client(k).request(opts.method, uri, .{
+        .redirect_behavior = .unhandled,
+        .keep_alive = false,
+        .headers = .{
+            .content_type = if (opts.body != null) .{ .override = opts.content_type } else .default,
+            .authorization = authorization,
+            .user_agent = .{ .override = ua_v },
+            .accept_encoding = .{ .override = "gzip, deflate, zstd" },
+        },
+        .extra_headers = extra.items,
+    });
+    defer req.deinit();
+    if (opts.body) |body| {
+        req.transfer_encoding = .{ .content_length = body.len };
+        var bw = try req.sendBodyUnflushed(&.{});
+        try bw.writer.writeAll(body);
+        try bw.end();
+        try req.connection.?.flush();
+    } else {
+        try req.sendBodiless();
+    }
+    var response = try req.receiveHead(&.{});
+    var out: Fetched = .{ .status = @backingInt(response.head.status) };
+    if (response.head.content_type) |ct| {
+        out.content_type_raw = try a.dupe(u8, ct);
+        const semi = std.mem.findScalar(u8, ct, ';') orelse ct.len;
+        out.content_type = try std.ascii.allocLowerString(a, util.trimSpace(ct[0..semi]));
+    }
+    if (response.head.location) |loc| out.location = try a.dupe(u8, loc);
+    if (out.status >= 300 and out.status < 400) return out;
+
+    const decompress_buf: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try a.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try a.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    var transfer_buf: [16 * 1024]u8 = undefined;
+    var decompress: http.Decompress = undefined;
+    const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+    var body: std.ArrayList(u8) = .empty;
+    while (true) {
+        r.fillMore() catch |e| switch (e) {
+            error.EndOfStream => break,
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+        };
+        const chunk = r.buffered();
+        const room = opts.max_bytes -| body.items.len;
+        try body.appendSlice(a, chunk[0..@min(chunk.len, room)]);
+        r.tossBuffered();
+        if (chunk.len > room) {
+            out.truncated = true;
+            break;
+        }
+        if (opts.cancel) |c| if (c.requested()) return error.Canceled;
+    }
+    out.body = body.items;
+    return out;
+}

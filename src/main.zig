@@ -14,6 +14,7 @@ const repl = @import("cli/repl.zig");
 const tui = @import("cli/tui.zig");
 const term = @import("cli/term.zig");
 const update = @import("cli/update.zig");
+const mcp_cmd = @import("cli/mcp_cmd.zig");
 const Md = @import("cli/markdown.zig");
 
 const usage =
@@ -22,9 +23,12 @@ const usage =
     \\usage:
     \\  oi [flags]                      interactive session (full-screen terminal UI)
     \\  oi [flags] -p "prompt"          one-shot: run a turn, print the answer, exit
+    \\        [--output-format text|json|stream-json] [--image file ...]
     \\  oi sessions                     list recent sessions
     \\  oi log [session]                show a session's event tree (● on head path, ◉ head)
-    \\  oi rewind <event> [-s session]  move the head to an earlier event (next turn branches)
+    \\  oi rewind <event> [-s session] [--no-files] [--force]
+    \\                                  move the head to an earlier event and restore the files
+    \\                                  oi wrote since (next turn branches)
     \\  oi checkpoint export <session> [file]
     \\  oi checkpoint import <file>     restore a session exported elsewhere
     \\  oi replay <session> [--plugin a.js ...] [--vs b.js ...] [--deep]
@@ -32,6 +36,8 @@ const usage =
     \\  oi rpc                          JSON-RPC 2.0 (ACP) agent over stdio
     \\  oi serve [--port N]             local HTTP daemon (OpenAPI 3.1 + SSE)
     \\  oi secret set <name>            store a secret in the OS keychain (reads stdin)
+    \\  oi mcp list|login|logout [server]
+    \\                                  MCP servers and their status; OAuth login for HTTP servers
     \\  oi models [query] [--refresh]   list models (built-in + models.dev); --refresh re-downloads
     \\  oi doctor                       report sandbox, runtime and config status
     \\  oi update [--check]             install the latest release (also automatic, daily)
@@ -66,8 +72,12 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// Parsed command line.
+const OutputFormat = enum { text, json, @"stream-json" };
+
 const Cli = struct {
     prompt: []const u8 = "",
+    output: OutputFormat = .text,
+    images: std.ArrayList([]const u8) = .empty,
     session: []const u8 = "",
     cont: bool = false,
     model_flag: bool = false,
@@ -80,7 +90,7 @@ fn fail(comptime fmt: []const u8, args: anytype) u8 {
     return 2;
 }
 
-const command_names = [_][]const u8{ "sessions", "log", "rewind", "checkpoint", "doctor", "secret", "rpc", "serve", "replay", "models", "update" };
+const command_names = [_][]const u8{ "sessions", "log", "rewind", "checkpoint", "doctor", "secret", "rpc", "serve", "replay", "models", "update", "mcp" };
 
 fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
     const io = init.io;
@@ -113,14 +123,21 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
             return 0;
         } else if (eql(u8, a, "-p") or eql(u8, a, "--print")) {
             cli.prompt = value(args, &i) orelse return fail("{s} needs a value", .{a});
+        } else if (eql(u8, a, "--output-format")) {
+            const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            cli.output = std.meta.stringToEnum(OutputFormat, v) orelse return fail("--output-format must be text, json or stream-json", .{});
+        } else if (eql(u8, a, "--image")) {
+            try cli.images.append(arena, value(args, &i) orelse return fail("{s} needs a value", .{a}));
         } else if (eql(u8, a, "-s") or eql(u8, a, "--session")) {
             cli.session = value(args, &i) orelse return fail("{s} needs a value", .{a});
         } else if (eql(u8, a, "-c") or eql(u8, a, "--continue")) {
             cli.cont = true;
         } else if (eql(u8, a, "-y") or eql(u8, a, "--yes")) {
             cfg.mode = .auto;
+            cfg.mode_from_project = false;
         } else if (eql(u8, a, "--read-only")) {
             cfg.mode = .read_only;
+            cfg.mode_from_project = false;
         } else if (eql(u8, a, "-m") or eql(u8, a, "--model")) {
             cfg.model = value(args, &i) orelse return fail("{s} needs a value", .{a});
             cli.model_flag = true;
@@ -185,6 +202,7 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
     if (eql(u8, cli.cmd, "rpc")) return oi.rpc.serve(k);
     if (eql(u8, cli.cmd, "serve")) return commands.serve(ctx);
     if (eql(u8, cli.cmd, "replay")) return commands.replay(ctx);
+    if (eql(u8, cli.cmd, "mcp")) return mcp_cmd.run(k, arena, cli.rest.items);
 
     var line: LineClient = .{ .io = io, .k = k, .tty = Io.File.stdout().isTty(io) catch false, .md = .init(init.gpa) };
     defer line.md.deinit();
@@ -222,13 +240,40 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
         }
     }
 
+    if (cli.images.items.len > 0 and cli.prompt.len == 0) return fail("--image needs a prompt (-p)", .{});
     if (cli.prompt.len > 0) {
         if (sid.len == 0) sid = try k.newSession(arena);
+        var blocks = json.emptyArray(arena);
+        for (cli.images.items) |path| {
+            const bytes = util.readFile(arena, io, path, oi.media.max_bytes + 1) orelse return fail("cannot read image {s}", .{path});
+            const img = oi.media.fromBytes(arena, bytes) catch |e| return fail("{s}: {s}", .{ path, oi.media.describeError(e) });
+            try json.push(&blocks, try oi.media.block(arena, img));
+        }
+        var jsink: JsonSink = .{ .io = io, .stream = cli.output == .@"stream-json" };
+        var jsink_id: u32 = 0;
+        if (cli.output != .text) {
+            // machine-readable output: no human rendering on stdout or stderr
+            k.unsubscribe(line_sink);
+            if (jsink.stream) jsink_id = k.subscribe(.init(&jsink, JsonSink.sink));
+        }
+        defer if (jsink_id != 0) k.unsubscribe(jsink_id);
         repl.busy.store(true, .seq_cst);
-        const res = oi.agent.prompt(k, arena, sid, cli.prompt);
+        const res = oi.agent.promptWith(k, arena, .{ .sid = sid, .text = cli.prompt, .blocks = if (json.items(blocks).len > 0) blocks else .null });
         // one-shot: background agents report back (and the session reacts) before we exit
         oi.agent.waitIdle(k, sid);
         repl.busy.store(false, .seq_cst);
+        if (cli.output != .text) {
+            const answer = oi.subagent.lastReport(k, arena, sid);
+            const failed = res.err.len > 0;
+            const out = try std.fmt.allocPrint(arena, "{{\"type\":\"result\",\"session_id\":{f},\"model\":{f},\"stop_reason\":{f},\"is_error\":{},\"error\":{f},\"result\":{f},\"steps\":{d},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"cache_read_input_tokens\":{d}}},\"cost_usd\":{d}}}\n", .{
+                json.fmtString(sid),    json.fmtString(k.cfg.model), json.fmtString(res.stop_reason), failed,         json.fmtString(res.err),
+                json.fmtString(answer), res.steps,                   res.tokens_in,                   res.tokens_out, res.cache_read,
+                res.cost_usd,
+            });
+            try writeStdout(io, out);
+            if (failed) return 1;
+            return if (std.mem.eql(u8, res.stop_reason, "cancelled")) 130 else 0;
+        }
         line.endLine();
         if (res.err.len > 0) {
             std.debug.print("oi: {s}\n", .{res.err});
@@ -400,7 +445,24 @@ const LineClient = struct {
     fn ask(c: *LineClient, k: *Kernel, q: Kernel.Ask) void {
         var buf: [1024]u8 = undefined;
         const summary = if (q.label.len > 0) (std.fmt.bufPrint(&buf, "[{s}] {s}", .{ q.label, q.summary }) catch q.summary) else q.summary;
-        k.answer(q.id, c.askTty(q.tool, summary));
+        if (q.diff.len > 0) {
+            c.endThink();
+            if (!c.at_bol) c.print("\n");
+            var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, q.diff, "\n"), '\n');
+            while (lines.next()) |l| {
+                const color: []const u8 = if (!c.tty) "" else if (std.mem.startsWith(u8, l, "+++") or std.mem.startsWith(u8, l, "---")) "\x1b[1m" else if (std.mem.startsWith(u8, l, "+")) "\x1b[32m" else if (std.mem.startsWith(u8, l, "-")) "\x1b[31m" else if (std.mem.startsWith(u8, l, "@@")) "\x1b[36m" else "\x1b[2m";
+                std.debug.print("{s}{s}{s}\n", .{ color, l, if (c.tty) "\x1b[0m" else "" });
+            }
+        }
+        if (q.rules.len > 0) {
+            var rb: [512]u8 = undefined;
+            const joined = std.mem.join(k.gpa, ", ", q.rules) catch "";
+            defer k.gpa.free(joined);
+            std.debug.print("{s}(always saves: {s}){s}\n", .{ if (c.tty) "\x1b[2m" else "", std.fmt.bufPrint(&rb, "{s}", .{joined}) catch joined, if (c.tty) "\x1b[0m" else "" });
+        }
+        var ans = c.askTty(q.tool, summary);
+        if (ans == .always and q.rules.len == 0) ans = .yes;
+        k.answer(q.id, ans);
     }
 
     fn askTty(c: *LineClient, tool: []const u8, summary: []const u8) Kernel.AskAnswer {
@@ -422,6 +484,32 @@ const LineClient = struct {
         if (is(ans, "y", "yes")) return .yes;
         if (is(ans, "a", "always")) return .always;
         return .no;
+    }
+};
+
+/// `--output-format stream-json`: one JSON object per line for every
+/// kernel update (and a final `result` line).
+const JsonSink = struct {
+    io: Io,
+    stream: bool,
+
+    fn sink(js: *JsonSink, u: Kernel.Update) void {
+        if (!js.stream) return;
+        var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b: std.ArrayList(u8) = .empty;
+        b.print(a, "{{\"type\":\"{s}\",\"session_id\":{f}", .{ u.kind.name(), json.fmtString(u.session_id) }) catch return;
+        if (u.text.len > 0) b.print(a, ",\"text\":{f}", .{json.fmtString(u.text)}) catch return;
+        if (u.tool_id.len > 0) b.print(a, ",\"tool_id\":{f}", .{json.fmtString(u.tool_id)}) catch return;
+        if (u.tool_name.len > 0) b.print(a, ",\"tool_name\":{f}", .{json.fmtString(u.tool_name)}) catch return;
+        if (u.raw.len > 0 and u.kind == .tool_call) b.print(a, ",\"input\":{s}", .{if (json.parseOrNull(a, u.raw) != null) u.raw else "{}"}) catch {};
+        if (u.is_error) b.appendSlice(a, ",\"is_error\":true") catch return;
+        if (u.parent_session_id.len > 0) b.print(a, ",\"parent_session_id\":{f},\"agent\":{f}", .{ json.fmtString(u.parent_session_id), json.fmtString(u.agent) }) catch return;
+        if (u.message_id.len > 0) b.print(a, ",\"message_id\":{f}", .{json.fmtString(u.message_id)}) catch return;
+        if (u.kind == .turn_end or u.kind == .agent_end) b.print(a, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}},\"cost_usd\":{d}", .{ u.tokens_in, u.tokens_out, u.cost_usd }) catch return;
+        b.appendSlice(a, "}\n") catch return;
+        writeStdout(js.io, b.items) catch {};
     }
 };
 
@@ -453,7 +541,8 @@ fn lineLoop(k: *Kernel, arena: Allocator, line: *LineClient, s: *repl.Session) !
         var turn: std.heap.ArenaAllocator = .init(k.gpa);
         defer turn.deinit();
         const ta = turn.allocator();
-        if (text[0] == '/') {
+        const kernel_cmd = text[0] == '/' and repl.find(oi.commands.split(text).name) == null and repl.isKernelCommand(k, text);
+        if (text[0] == '/' and !kernel_cmd) {
             var ebuf: [4096]u8 = undefined;
             var ew = Io.File.stderr().writerStreaming(k.io, &ebuf);
             const quit = s.run(ta, &ew.interface, text);

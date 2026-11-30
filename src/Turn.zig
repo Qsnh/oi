@@ -27,6 +27,8 @@ const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
 const subagent = @import("subagent.zig");
+const hooks = @import("hooks.zig");
+const expand = @import("expand.zig");
 const TurnResult = agent.TurnResult;
 
 k: *Kernel,
@@ -56,6 +58,16 @@ stream_ctx: StreamCtx = undefined,
 user_event_id: []const u8 = "",
 /// The current step's model message id (clients group deltas by it).
 message_id: []const u8 = "",
+/// `/compact`: this turn only compacts, with these focus instructions.
+compact_only: ?[]const u8 = null,
+/// `/mcp__server__prompt args`: fetched before the first step.
+mcp_prompt: ?expand.McpPrompt = null,
+/// The user message text, for user_prompt hooks ("" when none).
+user_text: []const u8 = "",
+/// Mentions that could not be attached (reported when the turn starts).
+notes: []const u8 = "",
+/// stop hooks that sent the agent back to work this turn.
+stop_continues: u8 = 0,
 
 pub const Options = struct {
     /// A new user message; null continues from the session head (after a
@@ -68,6 +80,10 @@ pub const Options = struct {
     /// Stored on the user event (hex digest of an idempotency key), so a
     /// retried submission can be recognised.
     key: []const u8 = "",
+    /// Content blocks sent with the text (images), canonical shape.
+    blocks: json.Value = .null,
+    /// Expand slash commands and @-mentions (messages typed by a user).
+    expand: bool = false,
 };
 
 pub const Error = error{ OutOfMemory, Busy, Store };
@@ -90,19 +106,42 @@ pub fn start(k: *Kernel, scope: *Scope, opts: Options) Error!*Turn {
         var scratch: std.heap.ArenaAllocator = .init(k.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const payload = (if (opts.key.len > 0)
-            std.fmt.allocPrint(a, "{{\"text\":{f},\"key\":{f}}}", .{ json.fmtString(text), json.fmtString(opts.key) })
+        const ka = t.keep.allocator();
+        const exp: expand.Expanded = if (opts.expand)
+            expand.expand(k, a, scope, text, opts.blocks) catch {
+                t.destroy();
+                return error.OutOfMemory;
+            }
         else
-            std.fmt.allocPrint(a, "{{\"text\":{f}}}", .{json.fmtString(text)})) catch {
-            t.destroy();
-            return error.OutOfMemory;
-        };
-        const ev = k.store.append(a, scope.sid, "user", payload, .{}) catch {
-            t.destroy();
-            return error.Store;
-        };
-        t.user_event_id = t.keep.allocator().dupe(u8, ev.id) catch "";
-        k.store.setTitle(scope.sid, util.firstLine(text, 80));
+            .{ .text = text, .blocks = opts.blocks };
+        if (exp.compact) |note| {
+            t.compact_only = ka.dupe(u8, note) catch "";
+        } else {
+            // a command may pin its own model for this turn
+            if (exp.model.len > 0) if (k.catalog.resolve(exp.model)) |m| {
+                scope.model = m;
+            };
+            var payload = json.object(a, .{ .text = exp.text }) catch {
+                t.destroy();
+                return error.OutOfMemory;
+            };
+            if (exp.blocks != .null) payload.object.put(a, "blocks", exp.blocks) catch {};
+            if (exp.command.len > 0) payload.object.put(a, "command", .{ .string = exp.command }) catch {};
+            if (opts.key.len > 0) payload.object.put(a, "key", .{ .string = opts.key }) catch {};
+            const text_json = json.stringify(a, payload) catch {
+                t.destroy();
+                return error.OutOfMemory;
+            };
+            const ev = k.store.append(a, scope.sid, "user", text_json, .{}) catch {
+                t.destroy();
+                return error.Store;
+            };
+            t.user_event_id = ka.dupe(u8, ev.id) catch "";
+            t.user_text = ka.dupe(u8, exp.text) catch "";
+            t.notes = ka.dupe(u8, exp.notes) catch "";
+            if (exp.mcp_prompt) |mp| t.mcp_prompt = .{ .name = ka.dupe(u8, mp.name) catch "", .args = ka.dupe(u8, mp.args) catch "" };
+            k.store.setTitle(scope.sid, util.firstLine(if (exp.command.len > 0) exp.command else text, 80));
+        }
     }
     scope.retain();
     scope.turn = t;
@@ -120,7 +159,104 @@ pub fn destroy(t: *Turn) void {
 }
 
 fn begin(t: *Turn, k: *Kernel, _: Kernel.Result) void {
-    if (t.scope.isRoot()) k.emitFor(t.scope, .{ .kind = .turn_start, .text = t.user_event_id });
+    const s = t.scope;
+    if (s.isRoot()) k.emitFor(s, .{ .kind = .turn_start, .text = t.user_event_id });
+    if (t.notes.len > 0) k.noticeFor(s, "{s}", .{t.notes});
+    if (t.compact_only != null) return t.startCompaction();
+    t.sessionStart();
+}
+
+// ---- before the first step: hooks and MCP prompts ------------------------------------
+
+/// session_start hooks, once per session and process (root agents).
+fn sessionStart(t: *Turn) void {
+    const k = t.k;
+    const s = t.scope;
+    if (!s.isRoot() or k.started.contains(s.sid) or !hooks.any(k, .session_start)) {
+        markStarted(k, s.sid);
+        return t.userPrompt();
+    }
+    markStarted(k, s.sid);
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const path = k.store.headPath(a, s.sid) catch &.{};
+    const resumed = path.len > @as(usize, if (t.user_event_id.len > 0) 1 else 0);
+    const payload = json.object(a, .{ .event = "session_start", .session_id = s.sid, .source = if (resumed) "resume" else "startup", .cwd = s.cwd }) catch json.emptyObject();
+    hooks.run(k, s, .session_start, payload, "", .init(t, sessionStarted));
+}
+
+fn markStarted(k: *Kernel, sid: []const u8) void {
+    if (sid.len == 0 or k.started.contains(sid)) return;
+    const key = k.gpa.dupe(u8, sid) catch return;
+    k.started.put(k.gpa, key, {}) catch k.gpa.free(key);
+}
+
+fn sessionStarted(t: *Turn, k: *Kernel, r: Kernel.Result) void {
+    t.addContext(k, r.text, "session_start");
+    t.userPrompt();
+}
+
+/// Appends a hook's `context` answer as context the model sees.
+fn addContext(t: *Turn, k: *Kernel, answer: []const u8, source: []const u8) void {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const v = json.parseOrNull(a, answer) orelse return;
+    const ctx = json.str(v, "context");
+    if (ctx.len == 0) return;
+    const text = std.fmt.allocPrint(a, "<hook-context source=\"{s}\">\n{s}\n</hook-context>", .{ source, ctx }) catch return;
+    const payload = std.fmt.allocPrint(a, "{{\"text\":{f},\"source\":{f}}}", .{ json.fmtString(text), json.fmtString(source) }) catch return;
+    _ = k.store.append(a, t.scope.sid, "context", payload, .{}) catch {};
+}
+
+/// user_prompt hooks: may block the message or add context.
+fn userPrompt(t: *Turn) void {
+    const k = t.k;
+    const s = t.scope;
+    if (t.user_text.len == 0 or !hooks.any(k, .user_prompt)) return t.fetchPrompt();
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const payload = json.object(scratch.allocator(), .{ .event = "user_prompt", .session_id = s.sid, .text = t.user_text, .agent = s.agent }) catch json.emptyObject();
+    hooks.run(k, s, .user_prompt, payload, "", .init(t, userPrompted));
+}
+
+fn userPrompted(t: *Turn, k: *Kernel, r: Kernel.Result) void {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const v = json.parseOrNull(scratch.allocator(), r.text) orelse json.emptyObject();
+    const why = json.str(v, "block");
+    if (why.len > 0) {
+        // the message stays in the tree, on an abandoned branch
+        if (k.store.getEvent(scratch.allocator(), t.user_event_id) catch null) |ev| k.store.setHead(t.scope.sid, ev.parent_id) catch {};
+        k.noticeFor(t.scope, "prompt blocked by a user_prompt hook: {s}", .{util.firstLine(why, 300)});
+        return t.finish("blocked", why);
+    }
+    t.addContext(k, r.text, "user_prompt");
+    t.fetchPrompt();
+}
+
+/// `/mcp__server__prompt args`: the prompt's messages become context.
+fn fetchPrompt(t: *Turn) void {
+    const k = t.k;
+    const mp = t.mcp_prompt orelse return t.beginStep();
+    const e = k.ext orelse return t.beginStep();
+    if (!e.vtable.mcp_prompt(e.ptr, mp.name, mp.args, .init(t, promptFetched))) {
+        k.noticeFor(t.scope, "{s} is not an MCP prompt", .{mp.name});
+        return t.beginStep();
+    }
+}
+
+fn promptFetched(t: *Turn, k: *Kernel, r: Kernel.Result) void {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    if (!r.ok) {
+        k.noticeFor(t.scope, "MCP prompt failed: {s}", .{util.firstLine(r.text, 300)});
+        return t.finish("error", r.text);
+    }
+    // {"text": framed prompt messages, "blocks": [images]}
+    _ = k.store.append(a, t.scope.sid, "context", r.text, .{ .tainted = true }) catch {};
     t.beginStep();
 }
 
@@ -166,8 +302,17 @@ fn rootCost(s: *Scope) f64 {
 fn startCompaction(t: *Turn) void {
     const k = t.k;
     const a = t.step_arena.allocator();
-    const req = agent.compactionRequest(k, a, t.scope, t.path) catch return t.startModel();
-    k.noticeFor(t.scope, "compacting context ({d} input tokens)", .{agent.lastInputTokens(t.path)});
+    if (t.compact_only != null) {
+        t.path = k.store.headPath(a, t.scope.sid) catch return t.finish("error", "session vanished");
+        if (agent.buildMessages(a, t.path) catch null) |m| if (json.items(m).len == 0) {
+            k.noticeFor(t.scope, "nothing to compact yet", .{});
+            return t.finish("end_turn", "");
+        };
+    }
+    const req = agent.compactionRequest(k, a, t.scope, t.path, t.compact_only orelse "") catch return if (t.compact_only != null) t.finish("error", "out of memory") else t.startModel();
+    if (t.compact_only != null) {
+        k.noticeFor(t.scope, "compacting the conversation", .{});
+    } else k.noticeFor(t.scope, "compacting context ({d} input tokens)", .{agent.lastInputTokens(t.path)});
     llm.start(k, a, req, .{}, &t.res, .init(t, compacted));
 }
 
@@ -175,10 +320,16 @@ fn compacted(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     const a = t.step_arena.allocator();
     if (t.res.err.len > 0) {
         k.noticeFor(t.scope, "compaction failed: {s}", .{t.res.err});
+        if (t.compact_only != null) return t.finish(if (t.scope.cancel.requested()) "cancelled" else "error", t.res.err);
     } else {
+        const replaced = agent.lastInputTokens(t.path);
         agent.recordCompaction(k, a, t.scope.sid, t.path, t.res) catch {};
         t.total.addUsage(usageOf(t.res));
         t.path = k.store.headPath(a, t.scope.sid) catch t.path;
+        if (t.compact_only != null) {
+            k.noticeFor(t.scope, "compacted ({d} input tokens summarized)", .{replaced});
+            return t.finish("compacted", "");
+        }
     }
     t.res = .{};
     t.startModel();
@@ -259,7 +410,13 @@ fn modelDone(t: *Turn, k: *Kernel, _: Kernel.Result) void {
 
     const uses = agent.toolUses(a, agent.effectiveContent(a, res.content) catch res.content) catch return t.finish("error", "out of memory");
     // after the step budget ran out, the report is the last step
-    if (uses.len == 0) return t.finish(if (t.wrap_up) "max_steps" else res.stop_reason, "");
+    if (uses.len == 0) {
+        if (t.wrap_up) return t.finish("max_steps", "");
+        if (std.mem.eql(u8, res.stop_reason, "end_turn") and hooks.any(k, .stop) and t.stop_continues < hooks.max_stop_continues and t.step + 1 < t.max_steps) {
+            return t.stopHooks(res);
+        }
+        return t.finish(res.stop_reason, "");
+    }
 
     // Run every tool_use in parallel; results are recorded in request order
     // so the history is deterministic regardless of completion order.
@@ -287,6 +444,42 @@ fn modelDone(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     t.settleOne();
 }
 
+/// stop hooks: `{continue: "..."}` sends the agent back to work with
+/// that feedback (at most `hooks.max_stop_continues` times per turn).
+fn stopHooks(t: *Turn, res: llm.Result) void {
+    const k = t.k;
+    const s = t.scope;
+    const a = t.step_arena.allocator();
+    var last: std.ArrayList(u8) = .empty;
+    for (res.contentItems()) |blk| {
+        if (std.mem.eql(u8, json.str(blk, "type"), "text")) last.appendSlice(a, json.str(blk, "text")) catch {};
+    }
+    const payload = json.object(a, .{
+        .event = "stop",
+        .session_id = s.sid,
+        .agent = s.agent,
+        .stop_reason = res.stop_reason,
+        .last_message = last.items,
+        .stop_hook_active = t.stop_continues > 0,
+    }) catch json.emptyObject();
+    hooks.run(k, s, .stop, payload, "", .init(t, stopped));
+}
+
+fn stopped(t: *Turn, k: *Kernel, r: Kernel.Result) void {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const v = json.parseOrNull(a, r.text) orelse json.emptyObject();
+    const more = json.str(v, "continue");
+    if (more.len == 0 or t.scope.cancel.requested()) return t.finish(if (t.scope.cancel.requested()) "cancelled" else "end_turn", "");
+    t.stop_continues += 1;
+    k.noticeFor(t.scope, "a stop hook asked the agent to continue", .{});
+    const text = std.fmt.allocPrint(a, "<stop-hook-feedback>\n{s}\n</stop-hook-feedback>\nAddress this, then finish.", .{more}) catch return t.finish("end_turn", "");
+    const payload = std.fmt.allocPrint(a, "{{\"text\":{f},\"source\":\"stop\"}}", .{json.fmtString(text)}) catch return t.finish("end_turn", "");
+    _ = k.store.append(a, t.scope.sid, "context", payload, .{}) catch return t.finish("end_turn", "");
+    t.nextStep();
+}
+
 fn settleOne(t: *Turn) void {
     t.remaining -= 1;
     if (t.remaining == 0) t.toolsDone();
@@ -305,6 +498,9 @@ fn toolsDone(t: *Turn) void {
         // sub-agent results carry the child session and its usage
         if (json.str(v, "child").len > 0) payload.print(a, ",\"child\":{f}", .{json.fmtString(json.str(v, "child"))}) catch {};
         if (json.get(v, "usage")) |u| payload.print(a, ",\"usage\":{f}", .{json.fmtValue(u)}) catch {};
+        // images for the model; file snapshots for rewinding the workspace
+        if (json.arr(v, "images").len > 0) payload.print(a, ",\"images\":{f}", .{json.fmtValue(json.get(v, "images").?)}) catch {};
+        if (json.arr(v, "files").len > 0) payload.print(a, ",\"files\":{f}", .{json.fmtValue(json.get(v, "files").?)}) catch {};
         payload.append(a, '}') catch {};
         _ = k.store.append(a, s.sid, "tool_result", payload.items, .{ .tainted = true }) catch {};
     }
@@ -337,6 +533,7 @@ fn finish(t: *Turn, stop_reason: []const u8, err: []const u8) void {
     s.turn = null;
     if (s.isRoot()) {
         k.emitFor(s, .{ .kind = .turn_end, .text = r.stop_reason, .is_error = r.err.len > 0, .tokens_in = r.tokens_in, .tokens_out = r.tokens_out, .cost_usd = r.cost_usd });
+        hooks.notify(k, s, "turn_end", r.stop_reason);
     }
     const cont = t.on_done;
     // release before the continuation: it may destroy the turn

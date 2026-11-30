@@ -1,6 +1,14 @@
 //! Configuration: defaults, then ~/.config/oi/config.json, then
-//! <cwd>/.oi/config.json (later files win key by key), then OI_* env vars.
+//! <cwd>/.oi/config.json, then this project's entry in
+//! ~/.config/oi/projects.json (later files win key by key; lists such as
+//! write_roots, permission rules and hooks accumulate), then OI_* env vars.
 //! Command-line flags are applied by the caller on top.
+//!
+//! The project's own .oi/config.json is shared with (and written by) the
+//! repository, so it is not trusted to run commands: its hooks need
+//! approval, and its rules and permission mode cannot approve them.
+//! projects.json lives in the user's config home, keyed by the project's
+//! absolute path; "always allow" answers are saved there.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -8,6 +16,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("json.zig");
 const util = @import("util.zig");
+const rules = @import("rules.zig");
+const web = @import("web.zig");
 
 pub const PermissionMode = enum {
     /// Reads auto-approved; writes, shell and MCP ask.
@@ -103,6 +113,36 @@ pub const Config = struct {
     /// Stop a root turn (and its sub-agents) once its estimated cost
     /// crosses this many USD (0 = no budget).
     budget_usd: f64 = 0,
+    /// The permission mode was set by a project's shared .oi/config.json
+    /// (not by the user's own files, a flag, or a choice made at runtime).
+    mode_from_project: bool = false,
+    /// Allow / ask / deny rules (rules.zig), all files combined.
+    permissions: rules.Set = .{},
+    /// Shell hooks (hooks.zig), all files combined, in file order.
+    hooks: std.ArrayList(HookSpec) = .empty,
+    web_search: web.SearchConfig = .{},
+};
+
+pub const HookEvent = enum {
+    session_start,
+    user_prompt,
+    before_tool,
+    after_tool,
+    stop,
+    notification,
+};
+
+/// One configured shell hook.
+pub const HookSpec = struct {
+    event: HookEvent,
+    command: []const u8,
+    /// Regular expression over the tool name (tool events); "" = every tool.
+    matcher: []const u8 = "",
+    timeout_ms: u32 = 60_000,
+    /// From the user's own files (config.json or projects.json in the config
+    /// home). Hooks from a project's shared .oi/config.json run only after
+    /// approval, like any shell command.
+    trusted: bool = true,
 };
 
 pub const Subagents = enum {
@@ -143,14 +183,18 @@ pub const LoadError = error{ InvalidConfig, OutOfMemory };
 
 /// Applies the user and project config files, then env overrides.
 pub fn load(cfg: *Config, arena: Allocator, io: Io, env: *const std.process.Environ.Map, diag: *Diagnostic) LoadError!void {
-    const files = [_][]const u8{
-        try util.join(arena, &.{ try util.configHome(arena, env), "config.json" }),
-        try util.join(arena, &.{ cfg.cwd, ".oi", "config.json" }),
+    const files = [_]struct { path: []const u8, trusted: bool, project_entry: bool = false }{
+        .{ .path = try util.join(arena, &.{ try util.configHome(arena, env), "config.json" }), .trusted = true },
+        .{ .path = try util.join(arena, &.{ cfg.cwd, ".oi", "config.json" }), .trusted = false },
+        .{ .path = try projectsPath(arena, env), .trusted = true, .project_entry = true },
     };
-    for (files) |p| {
+    for (files) |f| {
+        const p = f.path;
         const data = util.readFile(arena, io, p, 4 << 20) orelse continue;
-        const v = json.parseOrNull(arena, data) orelse return diag.set("{s}: invalid JSON", .{p});
-        applyJson(cfg, arena, v, diag) catch |e| switch (e) {
+        var v = json.parseOrNull(arena, data) orelse return diag.set("{s}: invalid JSON", .{p});
+        // projects.json: only this project's entry
+        if (f.project_entry) v = json.get(v, cfg.cwd) orelse continue;
+        applyJsonIn(cfg, arena, v, f.trusted, if (f.project_entry) cfg.cwd else "", diag) catch |e| switch (e) {
             error.InvalidConfig => {
                 var inner: [512]u8 = undefined;
                 const m = inner[0..diag.len];
@@ -175,9 +219,32 @@ pub fn load(cfg: *Config, arena: Allocator, io: Io, env: *const std.process.Envi
     };
 }
 
+/// The user's per-project settings: {"<absolute project path>": {config}}.
+pub fn projectsPath(a: Allocator, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
+    return util.join(a, &.{ try util.configHome(a, env), "projects.json" });
+}
+
 /// Applies one config document. Strings are borrowed from `v` (arena-owned).
 pub fn applyJson(cfg: *Config, arena: Allocator, v: json.Value, diag: *Diagnostic) LoadError!void {
+    return applyJsonFrom(cfg, arena, v, true, diag);
+}
+
+/// `trusted`: the document is the user's own (its hooks run without asking).
+pub fn applyJsonFrom(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, diag: *Diagnostic) LoadError!void {
+    return applyJsonIn(cfg, arena, v, trusted, "", diag);
+}
+
+/// `base`: relative path rules are anchored there (a projects.json entry).
+fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, base: []const u8, diag: *Diagnostic) LoadError!void {
     if (v != .object) return diag.set("config must be an object", .{});
+    if (json.get(v, "permissions")) |pv| {
+        if (try cfg.permissions.addConfig(arena, pv, trusted, base)) |bad| return diag.set("invalid permission rule \"{s}\" (use tool or tool(pattern))", .{bad});
+    }
+    if (json.get(v, "hooks")) |hv| try applyHooks(cfg, arena, hv, trusted, diag);
+    if (json.get(v, "web_search")) |wv| {
+        cfg.web_search = web.parseSearchConfig(wv) catch
+            return diag.set("web_search must be {{\"provider\": brave|tavily|exa|searxng|duckduckgo, \"url\", \"api_key\": {{\"env\"|\"keychain\": ...}}}} (searxng needs url)", .{});
+    }
     if (json.str(v, "model").len > 0) cfg.model = json.str(v, "model");
     // legacy form {"provider": "openai", "model": "gpt-..."}
     const prov = json.str(v, "provider");
@@ -233,6 +300,7 @@ pub fn applyJson(cfg: *Config, arena: Allocator, v: json.Value, diag: *Diagnosti
     if (json.str(v, "permission_mode").len > 0) {
         const s = json.str(v, "permission_mode");
         cfg.mode = PermissionMode.parse(s) orelse return diag.set("unknown permission_mode \"{s}\"", .{s});
+        cfg.mode_from_project = !trusted;
     }
     if (json.str(v, "sandbox").len > 0) {
         const s = json.str(v, "sandbox");
@@ -241,6 +309,60 @@ pub fn applyJson(cfg: *Config, arena: Allocator, v: json.Value, diag: *Diagnosti
     for (json.arr(v, "write_roots")) |r| {
         if (json.asStr(r)) |s| try cfg.write_roots.append(arena, s);
     }
+}
+
+fn applyHooks(cfg: *Config, arena: Allocator, hv: json.Value, trusted: bool, diag: *Diagnostic) LoadError!void {
+    if (hv != .object) return diag.set("hooks must be an object keyed by event", .{});
+    var it = hv.object.iterator();
+    while (it.next()) |e| {
+        const event = std.meta.stringToEnum(HookEvent, e.key_ptr.*) orelse
+            return diag.set("unknown hook event \"{s}\" (session_start, user_prompt, before_tool, after_tool, stop, notification)", .{e.key_ptr.*});
+        const list = switch (e.value_ptr.*) {
+            .array => |x| x.items,
+            else => return diag.set("hooks.{s} must be a list", .{e.key_ptr.*}),
+        };
+        for (list) |h| {
+            const cmd = if (json.asStr(h)) |str| str else json.str(h, "command");
+            if (cmd.len == 0) return diag.set("hooks.{s}: every hook needs a command", .{e.key_ptr.*});
+            const t = json.intOr(h, "timeout_ms", 60_000);
+            try cfg.hooks.append(arena, .{
+                .event = event,
+                .command = cmd,
+                .matcher = if (h == .object) json.str(h, "matcher") else "",
+                .timeout_ms = @intCast(std.math.clamp(t, 1000, 30 * 60 * 1000)),
+                .trusted = trusted,
+            });
+        }
+    }
+}
+
+/// Saves "always allow" rules to this project's entry in the user's
+/// projects.json (outside the repository). Returns the path.
+pub fn addPermissionRules(arena: Allocator, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, list: []const []const u8) SetError![]const u8 {
+    const target = try projectsPath(arena, env);
+    var root = json.emptyObject();
+    if (util.readFile(arena, io, target, 4 << 20)) |data| {
+        const v = json.parseOrNull(arena, data) orelse return error.NotAnObject;
+        if (v != .object) return error.NotAnObject;
+        root = v;
+    }
+    var entry = json.get(root, cwd) orelse json.emptyObject();
+    if (entry != .object) return error.NotAnObject;
+    var perms = json.get(entry, "permissions") orelse json.emptyObject();
+    if (perms != .object) return error.NotAnObject;
+    var allow = json.get(perms, "allow") orelse json.emptyArray(arena);
+    if (allow != .array) return error.NotAnObject;
+    for (list) |r| {
+        for (allow.array.items) |x| {
+            if (json.asStr(x)) |xs| if (std.mem.eql(u8, xs, r)) break;
+        } else try allow.array.append(.{ .string = r });
+    }
+    try perms.object.put(arena, "allow", allow);
+    try entry.object.put(arena, "permissions", perms);
+    try root.object.put(arena, cwd, entry);
+    const out = try json.stringifyOpts(arena, root, .{ .pretty = true });
+    util.writeFile(io, target, try std.mem.concat(arena, u8, &.{ out, "\n" })) catch return error.WriteFailed;
+    return target;
 }
 
 pub const SetError = error{ NotAnObject, WriteFailed, OutOfMemory };

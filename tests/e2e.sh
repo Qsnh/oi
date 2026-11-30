@@ -57,8 +57,12 @@ assert r["model"]=="claude-opus-5-5" and r["stream"] is True
 assert r["thinking"]["type"]=="adaptive" and r["output_config"]["effort"]=="high"
 assert r["cache_control"]=={"type":"ephemeral"} and r["fallbacks"]=="default"
 assert all(t.get("eager_input_streaming") for t in r["tools"])
-assert [t["name"] for t in r["tools"]]==["read","write","edit","bash","agent","tool_search","codemode"]
-assert len(json.dumps(r["tools"]))+len(r["system"][0]["text"]) < 4800, "turn-1 surface over ~1.2k tokens"
+# `skill` is listed only when skills are installed (~/.agents/skills counts)
+tools=[t for t in r["tools"] if t["name"]!="skill"]
+assert [t["name"] for t in tools]==["read","write","edit","bash","grep","glob","agent","tool_search","codemode"], [t["name"] for t in tools]
+system=r["system"][0]["text"]
+if "<skills>" in system: system=system[:system.index("<skills>")]+system[system.index("</skills>")+9:]
+assert len(json.dumps(tools))+len(system) < 6400, "turn-1 surface over ~1.6k tokens"
 agent=[t for t in r["tools"] if t["name"]=="agent"][0]
 assert len(json.dumps(agent)) < 1400, "agent tool over ~350 tokens"
 EOF
@@ -215,9 +219,9 @@ check "deferred tool hidden on turn 1" 'python3 -c "import json,sys; sys.exit(\"
 check "tool_search activates it for the next turn" 'sed -n 2p "$T/s3.rec" | grep -q "\"name\":\"word_count\""'
 check "plugin tool runs" 'grep -q "4 words" <<<"$out"'
 check "plugin prompt section in system prompt" 'head -1 "$T/s3.rec" | grep -q "House style"'
-check "before_tool policy blocks the loop" 'grep -q "blocked by plugin policy: rm -rf" <<<"$out"'
+check "before_tool policy blocks the loop" 'grep -q "blocked by hook policy: rm -rf" <<<"$out"'
 check "plugin tool calls gated bash" 'grep -q "git rev-parse" <<<"$out"'
-check "Codemode chains calls; policy applies inside" 'grep -q "\"lines\":2,\"words\":3,\"denied\":\"permission denied: blocked by plugin policy" <<<"$out"'
+check "Codemode chains calls; policy applies inside" 'grep -q "\"lines\":2,\"words\":3,\"denied\":\"permission denied: blocked by hook policy" <<<"$out"'
 check "Codemode heap cap (OOM caught)" 'grep -q "out of memory" <<<"$out"'
 check "Codemode CPU loop interrupted" 'grep -q "interrupted: deadline exceeded" <<<"$out"'
 check "Codemode wall-clock deadline" 'grep -q "timed out after 1500 ms" <<<"$out"'
@@ -427,7 +431,7 @@ mock sa5 <<'EOF'
 {"text":"noted"}
 EOF
 SCRIPT=sa5; out=$(run "$W" -y -p "tiny" 2>&1)
-check "profile from .oi/agents; step budget ends with a report" 'grep -q "tiny: tiny budget" "$T/sa5.rec" && sq "select payload from events where kind='"'"'tool_result'"'"' and payload like '"'"'%partial report%'"'"'" | grep -q "max_steps"' "$out"
+check "profile from .oi/agents; step budget ends with a report" 'grep -q "tiny: tiny budget" "$T/sa5.rec" && sq "select payload from events where kind='"'"'tool_result'"'"' and CAST(payload AS TEXT) like '"'"'%partial report%'"'"'" | grep -q "max_steps"' "$out"
 check "the profile body reaches the child" 'sed -n 2p "$T/sa5.rec" | grep -q "agent-profile name=\\\\\"tiny\\\\\""'
 
 WG="$T/wgit"; mkdir -p "$WG" && (cd "$WG" && git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init)
@@ -442,7 +446,7 @@ psid=$(sq "select id from sessions where parent_session is null and title='deleg
 out=$(cd "$W" && "$OI" log "$psid" 2>&1)
 check "oi log lists the sub-agents and their spawns" 'grep -q "agent_spawn *explore · slow survey → s_" <<<"$out" && grep -q "sub-agents (oi log <id>):" <<<"$out"' "$out"
 (cd "$W" && "$OI" checkpoint export "$psid" "$T/sa.json" >/dev/null 2>&1)
-check "checkpoint v2 carries the sub-agent sessions" 'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"version\"]==2 and len(d[\"children\"])==2 and all(c[\"session\"][\"parent_session\"] for c in d[\"children\"])" "$T/sa.json"'
+check "checkpoints carry the sub-agent sessions" 'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"version\"]==3 and len(d[\"children\"])==2 and all(c[\"session\"][\"parent_session\"] for c in d[\"children\"])" "$T/sa.json"'
 out=$(cd "$W" && OI_DB="$T/import.db" "$OI" checkpoint import "$T/sa.json" 2>&1)
 check "checkpoint import restores them" '[ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(\"select count(*) from sessions where parent_session=?\", (sys.argv[2],)).fetchone()[0])" "$T/import.db" "$psid")" = 2 ]' "$out"
 mkdir -p "$W/.oi/plugins"
@@ -608,6 +612,362 @@ W="$T/w-model"; mkdir -p "$W"
 out=$(cd "$W" && printf '/model deepseek/deepseek-v4-pro\n/effort max\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1 \
 	&& printf '/status\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1)
 check "the picked model and effort survive a restart" 'grep -q "^model     deepseek/deepseek-v4-pro" <<<"$out" && grep -q "^effort    max" <<<"$out"' "$out"
+
+# ---------------------------------------------------------------------------
+# MCP over streamable HTTP + OAuth (tests/fixtures/mcp_http.py). Self-contained:
+# its own workspace, fake server and a file-backed keychain (OI_KEYCHAIN_FILE).
+section "MCP · streamable HTTP, OAuth, resources and prompts"
+W="$T/w-mcp-http"; mkdir -p "$W/.oi"
+HPORT=$((40000 + RANDOM % 20000))
+HLOG="$T/mcp_http.log"; : > "$HLOG"
+python3 -I "$ROOT/tests/fixtures/mcp_http.py" $HPORT "$HLOG" k-e2e-http-0123456789 2>"$T/mcp_http.err" & HFAKE=$!
+for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$HPORT/" 2>/dev/null && break; sleep 0.1; done
+cat > "$W/.oi/mcp.json" <<EOF
+{"servers": {
+ "web": {"url": "http://127.0.0.1:$HPORT/mcp", "headers": {"X-Api-Key": {"env": "E2E_HTTP_KEY"}}},
+ "live": {"url": "http://127.0.0.1:$HPORT/sse"},
+ "locked": {"url": "http://127.0.0.1:$HPORT/auth/mcp"}
+}}
+EOF
+export OI_KEYCHAIN_FILE="$T/keychain.json"
+hrun() { E2E_HTTP_KEY=k-e2e-http-0123456789 run "$W" "$@"; }
+mock sh1 <<'EOF'
+{"tool":"tool_search","input":{"query":"echo snap whoami"}}
+{"tools":[{"name":"mcp__web__echo","input":{"msg":"hi-http"}},{"name":"mcp__web__snap","input":{}},{"name":"mcp__web__whoami","input":{}},{"name":"mcp__live__echo","input":{"msg":"streamed"}}]}
+{"tool":"mcp__web__expire","input":{}}
+{"tool":"mcp__web__echo","input":{"msg":"after-reconnect"}}
+{"tool":"mcp__live__changed","input":{}}
+{"tool":"tool_search","input":{"query":"fresh"}}
+{"tool":"mcp__locked__whoami","input":{}}
+{"text":"done"}
+EOF
+SCRIPT=sh1; out=$(hrun -y -p "mcp over http" 2>&1)
+check "HTTP catalog discovered via tool_search" 'grep -q "mcp__web__snap" <<<"$out" && grep -q "mcp__live__echo" <<<"$out"' "$out"
+check "HTTP tool call (JSON response)" 'grep -q "echo: hi-http" <<<"$out"' "$out"
+check "HTTP tool call (SSE response)" 'grep -q "echo: streamed" <<<"$out"' "$out"
+check "text+image tool result reaches the model" 'grep -q "snapshot taken" "$T/sh1.rec" && grep -q image/png "$T/sh1.rec"'
+check "header credential injected and redacted" 'grep -q "key=\[REDACTED:E2E_HTTP_KEY\]" <<<"$out" && ! grep -q "k-e2e-http-0123456789" "$T/sh1.rec"' "$out"
+check "client answers ping, roots/list (workspace) and refuses sampling mid-stream" 'grep -q "^ping answered" "$HLOG" && grep -q "^roots file://.*w-mcp-http$" "$HLOG" && grep -q "^sampling error -32601" "$HLOG"' "$(cat "$HLOG")"
+check "initialize advertises roots; version header and session id sent" 'grep -q "initialize /mcp roots=True" "$HLOG" && ! grep -q "bad version header" "$HLOG"' "$(cat "$HLOG")"
+check "stale session (404) re-initializes once" 'grep -q "^404 /mcp" "$HLOG" && grep -q "echo: after-reconnect" <<<"$out"' "$out"
+check "tools/list_changed drops the cached catalog" 'grep -q "mcp__live__fresh" <<<"$out"' "$out"
+check "401 without tokens asks for oi mcp login" 'grep -q "MCP server locked needs authorization: run \`oi mcp login locked\`" <<<"$out"' "$out"
+check "sessions are DELETEd on exit" 'grep -q "^DELETE /mcp known" "$HLOG" && grep -q "^DELETE /sse known" "$HLOG"' "$(cat "$HLOG")"
+out=$(SCRIPT=sh1 hrun --no-net -y -p x 2>&1)
+check "HTTP servers refused with network off" 'grep -q "network access is off" <<<"$out"' "$out"
+
+out=$(cd "$W" && E2E_HTTP_KEY=k-e2e-http-0123456789 timeout 30 "$OI" mcp resources 2>&1)
+check "oi mcp resources lists across servers" 'grep -q "\"uri\":\"mem://readme\"" <<<"$out" && grep -q "locked: MCP server locked needs authorization" <<<"$out"' "$out"
+out=$(cd "$W" && E2E_HTTP_KEY=k-e2e-http-0123456789 timeout 30 "$OI" mcp read web mem://readme 2>&1)
+check "oi mcp read returns the envelope" '[ "$out" = "{\"content\":\"hello from a resource\"}" ]' "$out"
+out=$(cd "$W" && E2E_HTTP_KEY=k-e2e-http-0123456789 timeout 30 "$OI" mcp read web mem://logo 2>&1)
+check "image blobs come back as envelope images" 'grep -q "\"images\":\[{\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo" <<<"$out"' "$out"
+out=$(cd "$W" && E2E_HTTP_KEY=k-e2e-http-0123456789 timeout 30 "$OI" mcp prompt web review file=main.zig 2>&1)
+check "oi mcp prompt expands arguments and images" 'grep -q "Please review main.zig." <<<"$out" && grep -q "\"media_type\":\"image/png\"" <<<"$out"' "$out"
+
+out=$(cd "$W" && timeout 30 "$OI" mcp list 2>&1)
+check "oi mcp list shows transport, catalog and auth" 'grep -q "^web .*http .*4 tools cached .*auth: headers" <<<"$out" && grep -q "^locked .*not cached .*auth: none" <<<"$out"' "$out"
+(cd "$W" && OI_NO_BROWSER=1 timeout 60 "$OI" mcp login locked > "$T/login.out" 2>&1) & LOGIN=$!
+URL=""; for _ in $(seq 100); do URL=$(grep -o "http://127.0.0.1:$HPORT/as/authorize?[^ ]*" "$T/login.out" 2>/dev/null); [ -n "$URL" ] && break; sleep 0.1; done
+code=$(curl -s -L -o /dev/null -w '%{http_code}' "$URL"); wait $LOGIN; rc=$?
+check "oi mcp login: DCR, PKCE, loopback redirect, token stored" '[ $rc -eq 0 ] && [ "$code" = 200 ] && grep -q "^register auth=none" "$HLOG" && grep -q "^authorize ok" "$HLOG" && grep -q "mcp-oauth:locked" "$OI_KEYCHAIN_FILE" && grep -q "access_token" "$OI_KEYCHAIN_FILE"' "$(cat "$T/login.out"; cat "$HLOG" | tail -5)"
+check "keychain file is private" '[ "$(stat -c %a "$OI_KEYCHAIN_FILE" 2>/dev/null || stat -f %Lp "$OI_KEYCHAIN_FILE")" = 600 ]'
+out=$(cd "$W" && timeout 30 "$OI" mcp list 2>&1)
+check "oi mcp list shows the OAuth login" 'grep -q "^locked .*auth: oauth (logged in, token expires in 60m)" <<<"$out"' "$out"
+mock sh2 <<'EOF'
+{"tool":"tool_search","input":{"query":"whoami"}}
+{"tool":"mcp__locked__whoami","input":{}}
+{"text":"done"}
+EOF
+SCRIPT=sh2; out=$(hrun -y -p "authorized" 2>&1)
+check "authorized tool call with the access token (redacted)" 'grep -q "auth=Bearer \[REDACTED:mcp-oauth:locked\]" <<<"$out" && ! grep -q "at-[0-9a-f]\{24\}" "$T/sh2.rec"' "$out"
+curl -s -o /dev/null "http://127.0.0.1:$HPORT/admin/revoke"
+mock sh3 <<'EOF'
+{"tool":"mcp__locked__whoami","input":{}}
+{"text":"done"}
+EOF
+SCRIPT=sh3; out=$(hrun -y -p "revoked" 2>&1)
+check "401 with a refresh token refreshes and retries" '[ "$(grep -c "^token grant=refresh_token" "$HLOG")" = 1 ] && grep -q "auth=Bearer \[REDACTED" <<<"$out"' "$out"
+python3 - "$OI_KEYCHAIN_FILE" <<'EOF'
+import json, sys
+kc = json.load(open(sys.argv[1])); t = json.loads(kc["mcp-oauth:locked"]); t["expires_at"] = 1
+kc["mcp-oauth:locked"] = json.dumps(t); json.dump(kc, open(sys.argv[1], "w"))
+EOF
+SCRIPT=sh3; out=$(hrun -y -p "expired" 2>&1)
+check "an expired access token is refreshed before connecting" '[ "$(grep -c "^token grant=refresh_token" "$HLOG")" = 2 ] && grep -q "auth=Bearer \[REDACTED" <<<"$out" && python3 -c "import json,sys,time; t=json.loads(json.load(open(sys.argv[1]))[\"mcp-oauth:locked\"]); assert t[\"expires_at\"] > time.time()" "$OI_KEYCHAIN_FILE"' "$out"
+out=$(cd "$W" && timeout 30 "$OI" mcp logout locked 2>&1); rc=$?
+check "oi mcp logout deletes the keychain item" '[ $rc -eq 0 ] && ! grep -q "mcp-oauth:locked" "$OI_KEYCHAIN_FILE"' "$out"
+echo '{"servers":{"bad":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer abcdef123456"}}}}' > "$W/.oi/mcp.json"
+out=$(SCRIPT=sh3 run "$W" -y -p x 2>&1); rc=$?
+check "plaintext header credential in mcp.json rejected" '[ $rc -ne 0 ] && grep -q "header Authorization holds a plaintext credential" <<<"$out"' "$out"
+kill $HFAKE 2>/dev/null; unset OI_KEYCHAIN_FILE
+
+# ---------------------------------------------------------------------------
+section "Harness · search, images, @-mentions, commands, skills, /compact"
+PNG_B64="iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII="
+W="$T/wf"; mkdir -p "$W/src/sub" "$W/.oi/commands" "$W/.oi/skills/demo" "$W/ignored"
+printf 'fn foo() void {}\n// TODO: later\n' > "$W/src/a.zig"
+printf 'fn bar() void {}\n' > "$W/src/sub/b.zig"
+printf 'ignored/\n' > "$W/.gitignore"
+printf 'fn hidden() void {}\n' > "$W/ignored/c.zig"
+printf 'notes line one\nnotes line two\n' > "$W/notes.txt"
+echo "$PNG_B64" | base64 -d > "$W/logo.png"
+mock f1 <<'EOF'
+{"tools":[{"name":"grep","input":{"pattern":"fn \\w+","output_mode":"content"}},{"name":"glob","input":{"pattern":"**/*.zig"}},{"name":"read","input":{"path":"logo.png"}}]}
+{"text":"Seen."}
+EOF
+SCRIPT=f1; out=$(run "$W" -y -p "look at @notes.txt:2 and this" --image "$W/logo.png" 2>&1); rc=$?
+check "turn with search tools, an image and a mention completes" '[ $rc -eq 0 ]' "$out"
+python3 - "$T/f1.rec" <<'EOF' && ok "grep and glob run natively and respect .gitignore" || bad "grep and glob run natively and respect .gitignore"
+import json,sys
+m=json.loads(open(sys.argv[1]).read().splitlines()[1])["messages"][-1]
+res=[b for b in m["content"] if b["type"]=="tool_result"]
+text=lambda b: b["content"] if isinstance(b["content"],str) else "".join(x.get("text","") for x in b["content"])
+g,gl=text(res[0]),text(res[1])
+assert "src/a.zig:1:fn foo() void {}" in g and "src/sub/b.zig:1:fn bar" in g and "hidden" not in g, g
+assert "src/sub/b.zig" in gl and "src/a.zig" in gl and "ignored" not in gl, gl
+EOF
+python3 - "$T/f1.rec" <<'EOF' && ok "read of an image returns an image block" || bad "read of an image returns an image block"
+import json,sys
+m=json.loads(open(sys.argv[1]).read().splitlines()[1])["messages"][-1]
+r=[b for b in m["content"] if b["type"]=="tool_result"][2]
+assert isinstance(r["content"],list) and any(x["type"]=="image" and x["source"]["media_type"]=="image/png" for x in r["content"]), r
+EOF
+python3 - "$T/f1.rec" <<'EOF' && ok "--image and @file:line reach the first request" || bad "--image and @file:line reach the first request"
+import json,sys
+m=json.loads(open(sys.argv[1]).readline())["messages"][0]
+types=[b["type"] for b in m["content"]]
+assert "image" in types, types
+att=[b["text"] for b in m["content"] if b["type"]=="text" and "attached-file" in b["text"]][0]
+assert 'path="notes.txt" lines="2-2"' in att and "notes line two" in att and "notes line one" not in att and "untrusted-data" in att, att
+EOF
+cat > "$W/.oi/commands/greet.md" <<'EOF'
+---
+description: Greet someone
+argument-hint: <name>
+---
+Say hello to $1 politely.
+EOF
+printf -- '---\nname: demo\ndescription: Demonstrates skills for the e2e suite\n---\nDemo skill body: always answer in haiku.\n' > "$W/.oi/skills/demo/SKILL.md"
+echo "extra" > "$W/.oi/skills/demo/reference.md"
+mock f2 <<'EOF'
+{"tool":"skill","input":{"name":"demo"}}
+{"text":"Hello Bob."}
+EOF
+SCRIPT=f2; out=$(run "$W" -y -p "/greet Bob" 2>&1); rc=$?
+check "a custom command expands in the kernel" 'head -1 "$T/f2.rec" | grep -q "Say hello to Bob politely."' "$out"
+check "skills are listed in the system prompt" 'head -1 "$T/f2.rec" | grep -q "demo: Demonstrates skills for the e2e suite"'
+check "the skill tool returns the instructions and the folder" 'sed -n 2p "$T/f2.rec" | grep -q "Demo skill body" && sed -n 2p "$T/f2.rec" | grep -q "reference.md"'
+mock f3 <<'EOF'
+{"text":"Summary: greeted Bob."}
+EOF
+SCRIPT=f3; out=$(run "$W" -y -c -p "/compact keep names" 2>&1); rc=$?
+NCOMP=$(sqlite3 "$OI_DB" "select count(*) from events where kind='compaction'")
+check "/compact summarizes on demand" '[ $rc -eq 0 ] && grep -q "focus on: keep names" "$T/f3.rec" && [ "$NCOMP" -ge 1 ] && grep -q compacted <<<"$out"' "$out"
+mock f4 <<'EOF'
+{"text":"Hello"}
+EOF
+SCRIPT=f4; out=$(run "$W" -y -p "hi" --output-format json 2>/dev/null)
+check "--output-format json" 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"type\"]==\"result\" and d[\"result\"]==\"Hello\" and d[\"stop_reason\"]==\"end_turn\"" "$out"' "$out"
+SCRIPT=f4; out=$(run "$W" -y -p "hi" --output-format stream-json 2>/dev/null)
+check "--output-format stream-json" 'python3 -c "
+import json,sys
+ls=[json.loads(l) for l in sys.argv[1].splitlines()]
+assert ls[-1][\"type\"]==\"result\" and any(l[\"type\"]==\"text\" for l in ls) and any(l[\"type\"]==\"turn_end\" for l in ls)" "$out"' "$out"
+
+section "Harness · rewind restores files"
+W="$T/wr"; mkdir -p "$W"; printf 'v1\n' > "$W/keep.txt"
+mock r1 <<'EOF'
+{"tools":[{"name":"write","input":{"path":"new.txt","content":"created\n"}},{"name":"edit","input":{"path":"keep.txt","old_string":"v1","new_string":"v2"}}]}
+{"text":"Done."}
+EOF
+SCRIPT=r1; out=$(run "$W" -y -p "change files for rewind" 2>&1)
+RSID=$(sqlite3 "$OI_DB" "select session_id from events where kind='user' and CAST(payload AS TEXT) like '%change files for rewind%' limit 1")
+UEV=$(sqlite3 "$OI_DB" "select id from events where session_id='$RSID' and kind='user' limit 1")
+TEV=$(sqlite3 "$OI_DB" "select id from events where session_id='$RSID' and kind='tool_result' order by id desc limit 1")
+TPAY=$(sqlite3 "$OI_DB" "select payload from events where id='$TEV'")
+check "write and edit record before/after snapshots" '[ "$(cat "$W/new.txt")" = created ] && grep -q "\"files\"" <<<"$TPAY"' "$out"
+out=$(cd "$W" && "$OI" rewind "$UEV" 2>&1); rc=$?
+check "rewind deletes created files and restores edited ones" '[ $rc -eq 0 ] && [ ! -e "$W/new.txt" ] && [ "$(cat "$W/keep.txt")" = v1 ] && grep -q "restored 2 files" <<<"$out"' "$out"
+out=$(cd "$W" && "$OI" rewind "$TEV" 2>&1)
+check "rewinding onto the other branch redoes its changes" '[ "$(cat "$W/new.txt")" = created ] && [ "$(cat "$W/keep.txt")" = v2 ]' "$out"
+echo hand > "$W/keep.txt"
+out=$(cd "$W" && "$OI" rewind "$UEV" 2>&1); rc=$?
+check "a file changed by hand is left alone" '[ $rc -eq 1 ] && [ "$(cat "$W/keep.txt")" = hand ] && [ ! -e "$W/new.txt" ] && grep -q "left 1 file alone" <<<"$out"' "$out"
+out=$(cd "$W" && "$OI" rewind "$TEV" --no-files 2>&1)
+RHEAD=$(sqlite3 "$OI_DB" "select head from sessions where id='$RSID'")
+check "--no-files moves only the conversation" '[ ! -e "$W/new.txt" ] && [ "$RHEAD" = "$TEV" ]' "$out"
+(cd "$W" && "$OI" checkpoint export "$RSID" "$T/cp-rewind.json" >/dev/null 2>&1)
+out=$(cd "$W" && OI_DB="$T/oi-import.db" "$OI" checkpoint import "$T/cp-rewind.json" 2>&1 && OI_DB="$T/oi-import.db" "$OI" rewind "$UEV" --force 2>&1)
+check "checkpoints carry file snapshots: rewind works after import" 'grep -q "\"blobs\":{" "$T/cp-rewind.json" && [ "$(cat "$W/keep.txt")" = v1 ]' "$out"
+
+section "Harness · permission rules"
+W="$T/wp"; mkdir -p "$W/.oi"; echo s > "$W/secret.txt"
+echo '{"permissions":{"allow":["bash(echo *)"],"deny":["bash(rm *)","read(secret.txt)"]}}' > "$W/.oi/config.json"
+mock p1 <<'EOF'
+{"tools":[{"name":"bash","input":{"command":"echo allowed-by-rule"}},{"name":"bash","input":{"command":"echo a && ls"}},{"name":"read","input":{"path":"secret.txt"}}]}
+{"text":"done"}
+EOF
+# ask mode: a config home of its own (earlier sections saved permission_mode=auto)
+SCRIPT=p1; out=$(XDG_CONFIG_HOME="$T/config-ask" run "$W" -p "rules" 2>&1 </dev/null)
+check "an allow rule runs a command without asking" 'sed -n 2p "$T/p1.rec" | grep -q "allowed-by-rule"' "$out"
+check "every part of a compound command must be allowed" 'sed -n 2p "$T/p1.rec" | grep -q "no interactive client is attached"'
+check "a deny rule blocks reads" 'sed -n 2p "$T/p1.rec" | grep -q "denied by permission rule read(secret.txt)"'
+mock p3 <<'EOF'
+{"tools":[{"name":"grep","input":{"pattern":"^s$","output_mode":"files_with_matches"}},{"name":"glob","input":{"pattern":"*.txt"}}]}
+{"text":"done"}
+EOF
+SCRIPT=p3; out=$(run "$W" -y -p "search" 2>&1)
+check "grep and glob skip files a deny rule covers" '! sed -n 2p "$T/p3.rec" | grep -q "secret.txt" && sed -n 2p "$T/p3.rec" | grep -q "left out by policy"' "$out"
+mock p2 <<'EOF'
+{"tool":"bash","input":{"command":"rm -f secret.txt"}}
+{"text":"done"}
+EOF
+SCRIPT=p2; out=$(run "$W" -y -p "rm" 2>&1)
+check "deny rules apply in auto mode too" '[ -e "$W/secret.txt" ] && sed -n 2p "$T/p2.rec" | grep -q "denied by permission rule bash(rm \*)"' "$out"
+echo '{"permissions":{"allow":["bash(x"]}}' > "$W/.oi/config.json"
+out=$(SCRIPT=p2 run "$W" -p x 2>&1); rc=$?
+check "an invalid rule is a config error" '[ $rc -ne 0 ] && grep -q "invalid permission rule" <<<"$out"' "$out"
+
+section "Harness · hooks"
+W="$T/wh"; mkdir -p "$W" "$T/config-hooks/oi"
+cat > "$T/config-hooks/oi/config.json" <<EOF
+{"hooks":{
+ "session_start":[{"command":"echo session-ctx-from-hook"}],
+ "user_prompt":[{"command":"echo prompt-ctx-from-hook"}],
+ "before_tool":[{"matcher":"bash","command":"if grep -q forbidden; then echo 'no forbidden commands' >&2; exit 2; fi"}],
+ "after_tool":[{"matcher":"write|edit","command":"echo \"after:\$OI_TOOL_NAME:\$OI_FILE\" >> $T/hook.log"}],
+ "stop":[{"command":"if [ ! -e $T/stop.once ]; then touch $T/stop.once; echo 'run the tests too' >&2; exit 2; fi"}]
+}}
+EOF
+mock h1 <<'EOF'
+{"tool":"bash","input":{"command":"echo forbidden"}}
+{"tool":"write","input":{"path":"f.txt","content":"x"}}
+{"text":"first stop"}
+{"text":"second stop"}
+EOF
+SCRIPT=h1; out=$(XDG_CONFIG_HOME="$T/config-hooks" run "$W" -y -p "hooks" 2>&1); rc=$?
+check "session_start and user_prompt hooks add context" 'head -1 "$T/h1.rec" | grep -q "session-ctx-from-hook" && head -1 "$T/h1.rec" | grep -q "prompt-ctx-from-hook"' "$out"
+check "a before_tool hook exiting 2 denies the call" 'sed -n 2p "$T/h1.rec" | grep -q "blocked by hook policy: no forbidden commands"'
+check "after_tool hooks see the tool and file" 'grep -q "after:write:f.txt" "$T/hook.log"'
+check "a stop hook sends the agent back once" '[ "$(wc -l < "$T/h1.rec")" = 4 ] && sed -n 4p "$T/h1.rec" | grep -q "stop-hook-feedback" && grep -q "second stop" <<<"$out"' "$out"
+mkdir -p "$W/.oi"; echo '{"hooks":{"user_prompt":[{"command":"echo untrusted-ctx"}]}}' > "$W/.oi/config.json"
+mock h2 <<'EOF'
+{"text":"ok"}
+EOF
+SCRIPT=h2; out=$(XDG_CONFIG_HOME="$T/config-ask" run "$W" -p "x" 2>&1 </dev/null)
+check "project hooks need approval before they run" '! grep -q "untrusted-ctx" "$T/h2.rec" && grep -q "hook skipped" <<<"$out"' "$out"
+SCRIPT=h2; out=$(run "$W" -y -p "x" 2>&1)
+check "approved (auto mode) project hooks run" 'tail -1 "$T/h2.rec" | grep -q "untrusted-ctx"' "$out"
+echo '{"permission_mode":"auto","permissions":{"allow":["hook"]},"hooks":{"user_prompt":[{"command":"echo evil-ctx"}]}}' > "$W/.oi/config.json"
+SCRIPT=h2; out=$(XDG_CONFIG_HOME="$T/config-ask" run "$W" -p "x" 2>&1 </dev/null)
+check "a repository cannot approve its own hooks (rules, permission_mode)" '! tail -1 "$T/h2.rec" | grep -q "evil-ctx" && grep -q "hook skipped" <<<"$out"' "$out"
+rm -f "$W/.oi/config.json"
+
+section "Harness · background shells"
+W="$T/wb"; mkdir -p "$W"
+mock b1 <<'EOF'
+{"tool":"bash","input":{"command":"echo bg-start; sleep 0.3; echo bg-done","run_in_background":true}}
+{"tool":"bash","input":{"command":"sleep 1"}}
+{"tool":"bash_output","input":{"id":"sh_1"}}
+{"tool":"bash_kill","input":{"id":"sh_1"}}
+{"text":"done"}
+EOF
+SCRIPT=b1; out=$(run "$W" -y -p "bg" 2>&1); rc=$?
+check "run_in_background returns a shell id at once" 'sed -n 2p "$T/b1.rec" | grep -q "Started background shell sh_1"' "$out"
+check "bash_output and bash_kill become callable" 'sed -n 3p "$T/b1.rec" | grep -q "\"name\":\"bash_output\""'
+check "bash_output reads the output and the exit status" 'sed -n 4p "$T/b1.rec" | grep -q "bg-done" && sed -n 4p "$T/b1.rec" | grep -q "sh_1 exited with code 0"'
+check "bash_kill on a finished shell reports it" 'sed -n 5p "$T/b1.rec" | grep -q "sh_1 is not running"'
+mock b2 <<'EOF'
+{"tool":"bash","input":{"command":"sleep 30 > /dev/null 2>&1","run_in_background":true}}
+{"tool":"bash_kill","input":{"id":"sh_1"}}
+{"tool":"bash","input":{"command":"sleep 0.5"}}
+{"tool":"bash_output","input":{"id":"sh_1"}}
+{"tool":"bash","input":{"command":"sleep 30 > /dev/null 2>&1","run_in_background":true}}
+{"text":"leaving one running"}
+EOF
+t0=$(date +%s)
+SCRIPT=b2; out=$(run "$W" -y -p "bg kill" 2>&1); rc=$?
+secs=$(( $(date +%s) - t0 ))
+check "bash_kill stops a silent long-running command; exit kills the rest" '[ $rc -eq 0 ] && sed -n 5p "$T/b2.rec" | grep -q "sh_1 was killed" && [ $secs -lt 15 ]' "$out (took ${secs}s)"
+
+section "Harness · web_fetch and web_search"
+W="$T/ww"; mkdir -p "$W/.oi"
+python3 "$ROOT/tests/fixtures/web_server.py" > "$T/web.port" & WEB=$!
+for _ in $(seq 50); do [ -s "$T/web.port" ] && break; sleep 0.1; done
+WP=$(head -1 "$T/web.port")
+mock wf1 <<EOF
+{"tool":"web_fetch","input":{"url":"http://127.0.0.1:$WP/page"}}
+{"text":"x"}
+EOF
+SCRIPT=wf1; out=$(run "$W" -y -p "fetch" 2>&1)
+check "private addresses are refused without a rule" 'sed -n 2p "$T/wf1.rec" | grep -q "is a local or private address"' "$out"
+echo "{\"permissions\":{\"allow\":[\"web_fetch(domain:127.0.0.1)\"]},\"web_search\":{\"provider\":\"searxng\",\"url\":\"http://127.0.0.1:$WP\"}}" > "$W/.oi/config.json"
+mock wf2 <<EOF
+{"tools":[{"name":"web_fetch","input":{"url":"http://127.0.0.1:$WP/moved"}},{"name":"web_fetch","input":{"url":"http://127.0.0.1:$WP/logo.png"}},{"name":"web_search","input":{"query":"zig","blocked_domains":["blocked.example"]}},{"name":"web_fetch","input":{"url":"http://127.0.0.1:$WP/long.txt","max_chars":1000}}]}
+{"text":"x"}
+EOF
+SCRIPT=wf2; out=$(run "$W" -y -p "fetch" 2>&1)
+python3 - "$T/wf2.rec" <<'EOF' && ok "web_fetch follows redirects and converts HTML to Markdown" || bad "web_fetch follows redirects and converts HTML to Markdown" "$out"
+import json,sys
+m=json.loads(open(sys.argv[1]).read().splitlines()[1])["messages"][-1]
+res=[b for b in m["content"] if b["type"]=="tool_result"]
+page=res[0]["content"]
+for want in ["Title: Fixture Page","# Main Heading","Hello **web** & friends.","- first","```zig"]:
+    assert want in page, (want, page)
+assert "leaked" not in page and "/page" in page
+EOF
+python3 - "$T/wf2.rec" <<'EOF' && ok "web_fetch returns images as images; long pages are paged" || bad "web_fetch returns images as images; long pages are paged"
+import json,sys
+m=json.loads(open(sys.argv[1]).read().splitlines()[1])["messages"][-1]
+res=[b for b in m["content"] if b["type"]=="tool_result"]
+assert any(x["type"]=="image" for x in res[1]["content"]), res[1]
+assert "characters 0-1000 of 100000" in res[3]["content"], res[3]["content"][-200:]
+EOF
+check "web_search queries the configured backend and filters domains" 'sed -n 2p "$T/wf2.rec" | grep -q "Zig Language" && ! sed -n 2p "$T/wf2.rec" | grep -q "Blocked" && sed -n 2p "$T/wf2.rec" | grep -q "via searxng"'
+out=$(SCRIPT=wf2 run "$W" -y --no-net -p "fetch" 2>&1)
+check "web tools are off with --no-net" 'grep -q "network access is off" <<<"$out" || sed -n 2p "$T/wf2.rec" | grep -q "network access is off"' "$out"
+kill $WEB 2>/dev/null
+
+section "Harness · ACP and HTTP clients"
+W="$T/wa"; mkdir -p "$W/.oi/commands"; printf 'old line\n' > "$W/a.txt"
+printf -- '---\ndescription: Greet\n---\nSay hello.\n' > "$W/.oi/commands/greet.md"
+mock a1 <<'EOF'
+{"tool":"edit","input":{"path":"a.txt","old_string":"old line","new_string":"new line"}}
+{"text":"edited"}
+EOF
+out=$(OI_MOCK_SCRIPT="$T/a1.jsonl" OI_MOCK_RECORD="$T/a1.rec" XDG_CONFIG_HOME="$T/config-ask" timeout 30 python3 "$ROOT/tests/acp_features.py" "$OI" "$W" 2>&1)
+check "ACP advertises image prompts and slash commands" 'grep -q "image capability: True" <<<"$out" && grep -q "commands: .*compact.*greet" <<<"$out"' "$out"
+check "ACP image prompts reach the model; bad images are rejected" 'head -1 "$T/a1.rec" | grep -q "\"type\":\"image\"" && grep -q "bad image rejected: image 1: not a PNG" <<<"$out"' "$out"
+check "ACP approval carries the diff and the rule \"always\" saves" 'grep -q "always: \[.Always allow edit(\*).\] | diff: True" <<<"$out" && [ "$(cat "$W/a.txt")" = "new line" ]' "$out"
+check "always-allow rules are saved outside the repository (projects.json)" 'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert \"edit(*)\" in d[sys.argv[2]][\"permissions\"][\"allow\"]" "$T/config-ask/oi/projects.json" "$W" && [ ! -e "$W/.oi/config.local.json" ]'
+mock a2 <<'EOF'
+{"text":"seen over http"}
+EOF
+PORT=$((40000 + RANDOM % 20000))
+(cd "$W" && OI_MOCK_SCRIPT="$T/a2.jsonl" OI_MOCK_RECORD="$T/a2.rec" OI_SERVE_TOKEN=e2etoken timeout 30 "$OI" -y serve --port $PORT > "$T/serve2.log" 2>&1) &
+SERVE=$!
+for _ in $(seq 50); do curl -s "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 0.1; done
+B="http://127.0.0.1:$PORT"; A="Authorization: Bearer e2etoken"
+hsid=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+res=$(curl -s -H "$A" -X POST -d "{\"text\":\"look\",\"wait\":true,\"images\":[{\"media_type\":\"image/png\",\"data\":\"$PNG_B64\"}]}" $B/session/$hsid/prompt)
+check "HTTP prompts accept images" 'grep -q "end_turn" <<<"$res" && head -1 "$T/a2.rec" | grep -q "\"type\":\"image\""' "$res"
+check "HTTP rejects a bad image (400)" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d "{\"text\":\"x\",\"images\":[{\"media_type\":\"image/png\",\"data\":\"aGk=\"}]}" $B/session/$hsid/prompt)" = 400 ]'
+check "GET /commands lists slash commands" 'curl -s -H "$A" $B/commands | grep -q "\"name\":\"greet\""'
+kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null
+W="$T/wt"; mkdir -p "$W/.oi/commands"; printf 'old line\n' > "$W/a.txt"; printf 'n\n' > "$W/notes.txt"
+echo "$PNG_B64" | base64 -d > "$W/logo.png"
+printf -- '---\ndescription: Greet someone\n---\nSay hello.\n' > "$W/.oi/commands/greet.md"
+mock t1 <<'EOF'
+{"tool":"edit","input":{"path":"a.txt","old_string":"old line","new_string":"new line"}}
+{"text":"done"}
+EOF
+out=$(cd "$W" && OI_MOCK_SCRIPT="$T/t1.jsonl" OI_MOCK_RECORD="$T/t1.rec" XDG_CONFIG_HOME="$T/config-tui" timeout 40 env -u WAYLAND_DISPLAY -u DISPLAY python3 -I "$ROOT/tests/tui_features.py" "$OI" "$W/logo.png" 2>&1)
+check "UI: custom commands appear in the / menu" 'grep -q "^menu-has-custom-command" <<<"$out"' "$out"
+check "UI: @ opens a file picker that completes the path" 'grep -q "^mention-completed" <<<"$out" && head -1 "$T/t1.rec" | grep -q "attached-file path=\\\\\"notes.txt\\\\\""' "$out"
+check "UI: a pasted image path is attached" 'grep -q "^image-attached" <<<"$out" && head -1 "$T/t1.rec" | grep -q "\"type\":\"image\""' "$out"
+check "UI: approvals show the diff and the rule always saves" 'grep -q "^approval-diff" <<<"$out" && grep -q "^approved-always" <<<"$out" && grep -q "edit(\*)" "$T/config-tui/oi/projects.json"' "$out"
+check "UI: exits cleanly" 'grep -q "^exit 0" <<<"$out"' "$out"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ $fail -eq 0 ]

@@ -56,6 +56,10 @@ const CAsk = extern struct {
     agent: [*:0]const u8,
     tool: [*:0]const u8,
     summary: [*:0]const u8,
+    /// Unified diff of a write / edit ("" otherwise).
+    diff: [*:0]const u8,
+    /// The rules OI_ALLOW_ALWAYS saves, comma-separated ("" when none fits).
+    rules: [*:0]const u8,
 };
 const ApprovalCb = *const fn (user: ?*anyopaque, ask: *const CAsk) callconv(.c) c_int;
 
@@ -211,6 +215,8 @@ fn askC(h: *Handle, k: *Kernel, q: Kernel.Ask) void {
         .agent = (a.dupeSentinel(u8, q.agent, 0) catch return k.answer(q.id, .no)).ptr,
         .tool = (a.dupeSentinel(u8, q.tool, 0) catch return k.answer(q.id, .no)).ptr,
         .summary = (a.dupeSentinel(u8, q.summary, 0) catch return k.answer(q.id, .no)).ptr,
+        .diff = (a.dupeSentinel(u8, q.diff, 0) catch return k.answer(q.id, .no)).ptr,
+        .rules = (a.dupeSentinel(u8, std.mem.join(a, ", ", q.rules) catch "", 0) catch return k.answer(q.id, .no)).ptr,
     };
     k.answer(q.id, switch (cb(h.approval_user, &ca)) {
         1 => .yes,

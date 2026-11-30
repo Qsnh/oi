@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const json = @import("../json.zig");
 const util = @import("../util.zig");
 const llm = @import("../llm.zig");
+const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
 const config = @import("../config.zig");
 const Kernel = @import("../Kernel.zig");
@@ -122,30 +123,51 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
 /// Canonical -> chat messages, appended to `out`. Reasoning text is replayed
 /// only to the model that produced it, in the field it arrived in (DeepSeek
 /// requires this).
-pub fn messages(a: Allocator, out: *json.Value, msgs: json.Value, m: catalog.Model, c: Compat) Allocator.Error!void {
+pub fn messages(a: Allocator, out: *json.Value, msgs_in: json.Value, m: catalog.Model, c: Compat) Allocator.Error!void {
     const src = try m.src(a);
+    const msgs = if (m.images) msgs_in else try media.withoutImages(a, msgs_in);
     for (json.items(msgs)) |msg| {
         const role = json.str(msg, "role");
         if (eql(u8, role, "system")) continue; // tool additions: the full tool list is sent
         const same = llm.fromModel(msg, src);
         if (eql(u8, role, "user")) {
             var text: std.ArrayList(u8) = .empty;
+            // Images go in content parts. Tool messages are text-only, so
+            // images a tool returned follow its results as a user message.
+            var images = json.emptyArray(a);
+            var tool_images = json.emptyArray(a);
             for (json.arr(msg, "content")) |blk| {
                 const t = json.str(blk, "type");
                 if (eql(u8, t, "tool_result")) {
                     var content = json.str(blk, "content");
                     if (json.boolean(blk, "is_error")) content = try std.fmt.allocPrint(a, "[tool error]\n{s}", .{content});
+                    const id = try toolId(a, json.str(blk, "tool_use_id"), c.tool_id_max);
+                    const imgs = json.arr(blk, "images");
+                    if (imgs.len > 0) {
+                        content = try std.fmt.allocPrint(a, "{s}\n[{d} image{s} attached in the next message]", .{ content, imgs.len, if (imgs.len == 1) "" else "s" });
+                        try json.push(&tool_images, try json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "Images returned by tool call {s}:", .{id}) }));
+                        for (imgs) |iv| if (media.fromJson(iv)) |img| try json.push(&tool_images, try imagePart(a, img));
+                    }
                     try json.push(out, try json.object(a, .{
                         .role = "tool",
-                        .tool_call_id = try toolId(a, json.str(blk, "tool_use_id"), c.tool_id_max),
+                        .tool_call_id = id,
                         .content = content,
                     }));
                 } else if (eql(u8, t, "text")) {
                     if (text.items.len > 0) try text.appendSlice(a, "\n\n");
                     try text.appendSlice(a, json.str(blk, "text"));
+                } else if (eql(u8, t, "image")) {
+                    if (media.ofBlock(blk)) |img| try json.push(&images, try imagePart(a, img));
                 }
             }
-            if (text.items.len > 0) try json.push(out, try json.object(a, .{ .role = "user", .content = text.items }));
+            if (json.items(tool_images).len > 0) try json.push(out, try json.object(a, .{ .role = "user", .content = tool_images }));
+            if (json.items(images).len > 0) {
+                // text first, then the images, as one multi-part message
+                var parts = json.emptyArray(a);
+                if (text.items.len > 0) try json.push(&parts, try json.object(a, .{ .type = "text", .text = text.items }));
+                for (json.items(images)) |p| try json.push(&parts, p);
+                try json.push(out, try json.object(a, .{ .role = "user", .content = parts }));
+            } else if (text.items.len > 0) try json.push(out, try json.object(a, .{ .role = "user", .content = text.items }));
             continue;
         }
         // assistant
@@ -175,6 +197,10 @@ pub fn messages(a: Allocator, out: *json.Value, msgs: json.Value, m: catalog.Mod
         if (json.items(calls).len > 0) try o.object.put(a, "tool_calls", calls);
         try json.push(out, o);
     }
+}
+
+fn imagePart(a: Allocator, img: media.Image) Allocator.Error!json.Value {
+    return json.object(a, .{ .type = "image_url", .image_url = .{ .url = try media.dataUrl(a, img) } });
 }
 
 /// Tool-call ids must be stable between the assistant turn and its results;

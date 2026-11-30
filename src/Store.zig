@@ -139,6 +139,19 @@ fn migrate(db: sqlite.Db) !void {
             \\COMMIT;
         );
     }
+    if (v < 2) {
+        // v2: file snapshots (content-addressed) for rewinding the workspace
+        try db.exec(
+            \\BEGIN;
+            \\CREATE TABLE IF NOT EXISTS blobs (
+            \\  hash TEXT PRIMARY KEY,
+            \\  size INTEGER NOT NULL,
+            \\  data BLOB NOT NULL
+            \\);
+            \\PRAGMA user_version = 2;
+            \\COMMIT;
+        );
+    }
 }
 
 pub fn close(s: *Store) void {
@@ -351,6 +364,31 @@ pub fn allEvents(s: *Store, a: Allocator, sid: []const u8) Error![]Event {
     var out: std.ArrayList(Event) = .empty;
     while (try st.step()) try out.append(a, try readEvent(a, &st));
     return out.toOwnedSlice(a);
+}
+
+// ---- blobs ----------------------------------------------------------------------
+// File contents saved before and after write/edit calls, keyed by SHA-256,
+// so a rewind can put the workspace back as it was.
+
+/// Hex SHA-256 of `data`.
+pub fn hashOf(data: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Stores `data` (deduplicated); returns its hash.
+pub fn putBlob(s: *Store, data: []const u8) Error![64]u8 {
+    const h = hashOf(data);
+    try s.db.run("INSERT OR IGNORE INTO blobs(hash, size, data) VALUES (?, ?, ?)", .{ @as([]const u8, &h), @as(i64, @intCast(data.len)), sqlite.Blob{ .bytes = data } });
+    return h;
+}
+
+pub fn getBlob(s: *Store, a: Allocator, hash: []const u8) Error!?[]const u8 {
+    var st = try s.db.prepare("SELECT data FROM blobs WHERE hash = ?", .{hash});
+    defer st.deinit();
+    if (!try st.step()) return null;
+    return try a.dupe(u8, st.blob(0));
 }
 
 // ---- MCP catalog cache --------------------------------------------------------

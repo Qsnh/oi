@@ -12,6 +12,7 @@ const util = @import("util.zig");
 const gate = @import("gate.zig");
 const secrets = @import("secrets.zig");
 const dispatch = @import("dispatch.zig");
+const media = @import("media.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
 const Event = Store.Event;
@@ -20,28 +21,50 @@ pub const format = "oi-checkpoint";
 
 pub const Error = error{ NoSession, NotACheckpoint, NoSessionId, SessionExists, Sqlite, OutOfMemory, NotFound };
 
-/// The session tree as a checkpoint document (allocated in `a`). Version 2
-/// adds `children`: every sub-agent session below it (parents first), each
-/// with its own events. A forked child's inherited history is not repeated.
+/// The session tree as a checkpoint document (allocated in `a`):
+/// `session` with its events, `children` (every sub-agent session below
+/// it, parents first, each with its own events; a forked child's inherited
+/// history is not repeated), and `blobs`: the file snapshots its write /
+/// edit calls recorded (base64, by hash), so a rewind restores files on the
+/// importing machine too. A snapshot that contains a tracked secret or a
+/// well-known token is left out.
 pub fn exportSession(k: *Kernel, a: Allocator, sid: []const u8) Error![]const u8 {
     const info = (try k.store.getSession(a, sid)) orelse return error.NoSession;
     var out: Io.Writer.Allocating = .init(a);
     const w = &out.writer;
-    w.print("{{\"format\":\"{s}\",\"version\":2,\"session\":", .{format}) catch return error.OutOfMemory;
-    try writeSession(k, a, w, info);
+    var hashes: std.StringArrayHashMapUnmanaged(void) = .empty;
+    w.print("{{\"format\":\"{s}\",\"version\":3,\"session\":", .{format}) catch return error.OutOfMemory;
+    try writeSession(k, a, w, info, &hashes);
     w.writeAll(",\"children\":[") catch return error.OutOfMemory;
     for (try k.store.descendants(a, info.id), 0..) |c, i| {
         if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
         w.writeAll("\n{\"session\":") catch return error.OutOfMemory;
-        try writeSession(k, a, w, c);
+        try writeSession(k, a, w, c, &hashes);
         w.writeByte('}') catch return error.OutOfMemory;
     }
-    w.writeAll("]}\n") catch return error.OutOfMemory;
+    w.writeAll("],\"blobs\":{") catch return error.OutOfMemory;
+    var n: usize = 0;
+    for (hashes.keys()) |h| {
+        const data = (try k.store.getBlob(a, h)) orelse continue;
+        const redacted = try secrets.redact(&k.secrets, a, k.io, data);
+        if (!std.mem.eql(u8, redacted, data)) continue;
+        if (n > 0) w.writeByte(',') catch return error.OutOfMemory;
+        n += 1;
+        w.print("\n{f}:{f}", .{ json.fmtString(h), json.fmtString(try media.encodeBase64(a, data)) }) catch return error.OutOfMemory;
+    }
+    w.writeAll("}}\n") catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn writeSession(k: *Kernel, a: Allocator, w: *Io.Writer, info: Store.SessionInfo) Error!void {
+fn writeSession(k: *Kernel, a: Allocator, w: *Io.Writer, info: Store.SessionInfo, hashes: *std.StringArrayHashMapUnmanaged(void)) Error!void {
     const events = try k.store.allEvents(a, info.id);
+    for (events) |ev| {
+        if (std.mem.find(u8, ev.payload, "\"files\"") == null) continue;
+        const v = json.parseOrNull(a, ev.payload) orelse continue;
+        for (json.arr(v, "files")) |f| inline for (.{ "before", "after" }) |key| {
+            if (json.get(f, key)) |hv| if (json.asStr(hv)) |h| try hashes.put(a, h, {});
+        };
+    }
     w.print("{{\"id\":{f},\"cwd\":{f},\"head\":{f},\"title\":{f},\"created_ns\":{d},\"parent_session\":{f},\"spawn_event\":{f},\"agent\":{f}}},\"events\":[", .{
         json.fmtString(info.id),             json.fmtString(info.cwd),         json.fmtString(info.head),  json.fmtString(info.title), info.created_ns,
         json.fmtString(info.parent_session), json.fmtString(info.spawn_event), json.fmtString(info.agent),
@@ -70,7 +93,20 @@ pub fn importSession(k: *Kernel, a: Allocator, data: []const u8, cwd_override: [
         if (std.mem.eql(u8, existing.id, sid)) return error.SessionExists;
     }
     const cwd = if (cwd_override.len > 0) cwd_override else json.str(s, "cwd");
-    // version 1 kept events beside the session; version 2 inside it
+    // version 3: file snapshots; content-addressed, so verified on the way in
+    if (json.get(v, "blobs")) |blobs| if (blobs == .object) {
+        var it = blobs.object.iterator();
+        while (it.next()) |e| {
+            const b64 = json.asStr(e.value_ptr.*) orelse continue;
+            const d = std.base64.standard.Decoder;
+            const len = d.calcSizeForSlice(b64) catch continue;
+            const raw = try a.alloc(u8, len);
+            d.decode(raw, b64) catch continue;
+            if (!std.mem.eql(u8, &Store.hashOf(raw), e.key_ptr.*)) continue;
+            _ = try k.store.putBlob(raw);
+        }
+    };
+    // version 1 kept events beside the session; version 2 and 3 inside it
     try importOne(k, a, s, json.get(v, "events") orelse json.get(s, "events") orelse .null, cwd, "");
     for (json.arr(v, "children")) |c| {
         const cs = json.get(c, "session") orelse continue;
