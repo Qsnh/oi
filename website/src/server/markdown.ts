@@ -27,8 +27,10 @@ const ORDER = [
   "security",
   "architecture",
   "platforms",
-  "development",
 ]
+
+// Contributor docs: kept in the repo, linked to on GitHub, not published on the site.
+const HIDDEN = new Set(["development"])
 
 const LANGS = ["sh", "powershell", "json", "js", "ts", "c", "markdown"] as const
 
@@ -43,7 +45,10 @@ const slugify = (text: string) =>
 const titleOf = (source: string, fallback: string) => source.match(/^# (.+)$/m)?.[1].trim() ?? fallback
 
 async function slugs() {
-  const files = (await readdir(DOCS)).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3))
+  const files = (await readdir(DOCS))
+    .filter((f) => f.endsWith(".md"))
+    .map((f) => f.slice(0, -3))
+    .filter((s) => !HIDDEN.has(s))
   const rank = (s: string) => (ORDER.includes(s) ? ORDER.indexOf(s) : ORDER.length)
   return files.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
 }
@@ -62,7 +67,7 @@ function resolveHref(href: string) {
   if (/^[a-z]+:/i.test(href) || href.startsWith("#")) return href
   const [path, hash = ""] = href.split("#")
   const anchor = hash ? `#${hash}` : ""
-  if (!path.includes("/") && path.endsWith(".md")) return `/docs/${path.slice(0, -3)}${anchor}`
+  if (!path.includes("/") && path.endsWith(".md") && !HIDDEN.has(path.slice(0, -3))) return `/docs/${path.slice(0, -3)}${anchor}`
   return `${REPO}/blob/main/${posix.normalize(posix.join("docs", path))}${anchor}`
 }
 

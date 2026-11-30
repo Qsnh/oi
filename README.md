@@ -7,11 +7,13 @@ A coding agent in one native binary. It works with any model, runs shell command
 ## Install
 
 ```sh
-curl -fsSL https://github.com/egoist/oi/releases/latest/download/install.sh | sh     # Linux, macOS
+curl -fsSL https://github.com/egoist/oi/releases/latest/download/install.sh | sh
 ```
 
+On Windows:
+
 ```powershell
-irm https://github.com/egoist/oi/releases/latest/download/install.ps1 | iex           # Windows
+irm https://github.com/egoist/oi/releases/latest/download/install.ps1 | iex
 ```
 
 The binary is checksum-verified and updates itself daily (`oi update` to update now).
@@ -19,8 +21,7 @@ The binary is checksum-verified and updates itself daily (`oi update` to update 
 ## Quick start
 
 ```sh
-export ANTHROPIC_API_KEY=...    # or any provider's key, or: oi secret set <provider>
-oi                              # full-screen terminal UI
+oi                              # terminal UI; run /provider to add an API key
 oi -p "fix the failing test"    # one-shot; answer on stdout
 oi -c                           # continue the latest session in this directory
 oi -m openai/gpt-6.2-sol        # any provider/model

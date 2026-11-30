@@ -1,3 +1,24 @@
 # Rewind
 
-`oi rewind <event>` (also `/rewind`, ACP `_oi/rewind`, `POST /session/{id}/rewind`) moves the head and puts the workspace back to match. Every `write` and `edit`, including those made by sub-agents and Codemode scripts, stores the file's contents before and after in the event store (content-addressed blobs), with the path relative to the agent's directory. Rewinding undoes the changes on the abandoned part of the branch, newest first; rewinding onto another branch also redoes that branch's changes. A file whose current contents are not what oi last wrote (edited by hand, by a shell command, or elsewhere) is left alone and reported; `--force` overwrites it, `--no-files` moves only the conversation. Changes a shell command makes are not tracked. Restores only touch files inside the session's directory and the write roots, never through a symlink or into a credential store, so a crafted checkpoint cannot write elsewhere. Checkpoints carry the snapshots, except ones that contain a tracked secret or a well-known token format; an imported session restores files under its own directory.
+Rewinding moves a session back to an earlier point and puts your files back the way they were. Your next prompt starts a new branch from there.
+
+```sh
+oi log                     # the session's event tree
+oi rewind <event>          # rewind to an event (or /rewind in the UI)
+oi rewind <event> --force  # also overwrite files you changed since
+oi rewind <event> --no-files   # move the conversation only
+```
+
+- Every `write` and `edit` is tracked, including those by sub-agents and Codemode.
+- Changes made by shell commands are not tracked.
+- A file you edited since oi last wrote it is left alone and reported, unless you pass `--force`.
+- Rewinding onto another branch reapplies that branch's changes.
+
+## Checkpoints
+
+```sh
+oi checkpoint export <session> session.json
+oi checkpoint import session.json
+```
+
+A checkpoint holds the session, its sub-agents and the file snapshots. Snapshots containing secrets are left out.

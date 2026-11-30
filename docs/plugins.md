@@ -1,26 +1,34 @@
 # Plugins
 
-Put `.js` files in `.oi/plugins/` (project) or `~/.config/oi/plugins/`, or pass `--plugin`. Each plugin runs in its own JSRuntime with a byte-capped allocator (`plugin_mem_mb`, default 128) and a 30 s limit per synchronous slice.
+Plugins are JavaScript files in `.oi/plugins/` or `~/.config/oi/plugins/`, or passed with `--plugin`. They can add tools, hooks, prompts, commands and agent profiles:
 
 ```js
 oi.registerTool({ name: "word_count", description: "Count words", deferred: true,
   input_schema: { type: "object", properties: { text: { type: "string" } } } },
   async ({ text }) => `${text.split(/\s+/).length} words`);       // string | {content, is_error}
 
-oi.on("before_tool", ({ name, input }) => {                       // policy: deny or rewrite input
+oi.on("before_tool", ({ name, input }) => {                       // deny or rewrite a call
   if (name === "bash" && /rm -rf/.test(input.command)) return { deny: "not here" };
 });
 oi.on("before_model", ({ messages }) => { /* return { messages } to transform context */ });
 oi.on("after_tool", ({ name, content }) => name === "bash" ? { append: "remember to run the tests" } : undefined);
 oi.registerPrompt("style", "Answer briefly.");
 oi.registerCommand({ name: "fix-issue", argument_hint: "<number>", prompt: "Fix GitHub issue #$1 and add a test." });
-const r = await oi.tools.call("bash", { command: "git status" }); // gated like any other call
+const r = await oi.tools.call("bash", { command: "git status" }); // approved like any other call
 ```
 
-Hooks: `before_model`, `before_tool`, `after_tool`, `user_prompt`, `session_start`, `stop` and `notification` (see [Hooks](hooks.md)). Every registration is tagged with the plugin's handle. Unloading or reloading (`/reload` in the REPL) sweeps that plugin's tools, hooks, prompts, commands and agent profiles, then frees the runtime; the unit tests assert that 0 bytes remain charged to it. Hooks can only make a call stricter: the capability gate still runs on whatever input survives them. A hook that throws blocks the call (fail-closed). Examples: `tests/fixtures/plugins/`.
+- **Hooks:** the [hook events](hooks.md) plus `before_model`. Plugin hooks run before shell hooks.
+- **Safety:** hooks can only make a call stricter, and a hook that throws blocks the call. Each plugin runs in its own runtime, capped at `plugin_mem_mb` (default 128).
+- **Reloading:** `/reload` unloads each plugin and everything it registered, then loads it again.
+
+More examples are in `tests/fixtures/plugins/`.
 
 ## Replay
 
-`oi replay <session> [--plugin a.js] --vs b.js` re-runs the recorded branch open-loop. Model turns and tool results come from the recording, so nothing executes. It reports context sent, the largest request, system prompt size, policy blocks, compactions, and the first model call where the two variants' contexts diverge.
+Test a plugin change against a real session without running anything:
 
-Sub-agents: by default a recorded `agent` call is answered with its recorded report, and recorded background reports arrive where they did. `--deep` re-runs each sub-agent's loop too, fed from that child's own recorded session, so plugin policy and context transforms are compared inside children as well.
+```sh
+oi replay <session> --plugin a.js --vs b.js
+```
+
+oi feeds the recorded model replies and tool results through both plugin sets and reports how the context differs: size, policy blocks, compactions and where the two first diverge. `--deep` replays sub-agents too.
