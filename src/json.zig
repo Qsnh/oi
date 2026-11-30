@@ -116,7 +116,8 @@ pub fn emptyArray(arena: Allocator) Value {
 
 /// Builds an object from an anonymous struct literal, e.g.
 /// `object(a, .{ .type = "text", .text = s })`. Field values may be strings,
-/// integers, floats, bools, `Value`s, or nested anonymous structs. Optional
+/// integers, floats, bools, `Value`s, nested anonymous structs, or tuples
+/// (`.{ "a", "b" }`, which become arrays). Optional
 /// fields that are `null` are skipped.
 pub fn object(arena: Allocator, fields: anytype) Allocator.Error!Value {
     var o: ObjectMap = .empty;
@@ -152,7 +153,13 @@ pub fn from(arena: Allocator, x: anytype) Allocator.Error!Value {
             }
             @compileError("json.from: unsupported pointer type " ++ @typeName(T));
         },
-        .@"struct" => return object(arena, x),
+        .@"struct" => |s| {
+            if (!s.is_tuple) return object(arena, x);
+            // `.{ "a", "b" }` is a JSON array, not {"0":"a","1":"b"}.
+            var a = try Array.initCapacity(arena, s.field_names.len);
+            inline for (s.field_names) |name| a.appendAssumeCapacity(try from(arena, @field(x, name)));
+            return .{ .array = a };
+        },
         else => @compileError("json.from: unsupported type " ++ @typeName(T)),
     }
 }
@@ -398,4 +405,12 @@ test "sorted, escaped output" {
     const v = try object(a, .{ .z = "a\"b\n", .a = 1, .m = .{ .k = true }, .f = 2.0 });
     try std.testing.expectEqualStrings("{\"a\":1,\"f\":2.0,\"m\":{\"k\":true},\"z\":\"a\\\"b\\n\"}", try stringify(a, v));
     try std.testing.expectEqualStrings("\"\\u2028\\u0001\"", try quote(a, "\u{2028}\x01"));
+}
+
+test "tuples become arrays" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try object(a, .{ .@"enum" = .{ "fresh", "fork" }, .required = .{"task"}, .m = .{ 1, .{ .k = true } } });
+    try std.testing.expectEqualStrings("{\"enum\":[\"fresh\",\"fork\"],\"m\":[1,{\"k\":true}],\"required\":[\"task\"]}", try stringify(a, v));
 }
