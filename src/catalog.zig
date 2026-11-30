@@ -6,7 +6,9 @@
 //! A model is addressed as "provider/model"; a bare id is looked up across
 //! providers, preferring the model's first-party provider.
 //!
-//! All catalog memory lives in the kernel arena.
+//! All catalog memory lives in the kernel arena. Registry documents are
+//! parsed into a throwaway arena and copied out: the models.dev JSON is
+//! several MB and its parsed tree several times that.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -182,8 +184,7 @@ pub const Catalog = struct {
     loaded: bool = false,
 
     pub fn init(cat: *Catalog, a: Allocator) void {
-        const v = json.parse(a, builtin_snapshot) catch return; // a valid literal: only OOM fails
-        cat.mergeModelsDev(a, v) catch {};
+        cat.mergeModelsDevText(a, builtin_snapshot) catch {}; // a valid literal: only OOM fails
     }
 
     /// The provider entry for `pid`, created on first use.
@@ -225,6 +226,15 @@ pub const Catalog = struct {
                 try p.models.put(a, m.id, m);
             }
         }
+    }
+
+    /// Parses `text` into a scratch arena, merges it, and frees the parse.
+    /// The catalog copies every string it keeps into `a`.
+    pub fn mergeModelsDevText(cat: *Catalog, a: Allocator, text: []const u8) (Allocator.Error || error{InvalidRegistry})!void {
+        var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const v = json.parseOrNull(scratch.allocator(), text) orelse return error.InvalidRegistry;
+        try cat.mergeModelsDev(a, v);
     }
 
     /// User providers from config.json:
@@ -311,10 +321,11 @@ pub const Catalog = struct {
     /// Merges the cached models.dev registry if present.
     pub fn loadCache(cat: *Catalog, a: Allocator, io: Io, env: *const std.process.Environ.Map) void {
         if (cat.loaded) return;
-        const p = cachePath(a, env) catch return;
-        const data = util.readFile(a, io, p, 64 << 20) orelse return;
-        const v = json.parseOrNull(a, data) orelse return;
-        cat.mergeModelsDev(a, v) catch return;
+        var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const p = cachePath(scratch.allocator(), env) catch return;
+        const data = util.readFile(scratch.allocator(), io, p, 64 << 20) orelse return;
+        cat.mergeModelsDevText(a, data) catch return;
         cat.loaded = true;
     }
 
@@ -440,8 +451,8 @@ pub fn refresh(k: *Kernel) RefreshError!void {
     var scratch: std.heap.ArenaAllocator = .init(k.gpa);
     defer scratch.deinit();
     const data = transport.get(k, scratch.allocator(), url, 30) catch return error.FetchFailed;
-    // the merged catalog keeps strings: parse into the kernel arena
-    const v = json.parseOrNull(a, data) orelse return error.InvalidRegistry;
+    // the catalog copies what it keeps: the parse goes with `scratch`
+    const v = json.parseOrNull(scratch.allocator(), data) orelse return error.InvalidRegistry;
     const p = try cachePath(scratch.allocator(), k.env);
     util.writeFile(k.io, p, data) catch return error.WriteFailed;
     try k.catalog.mergeModelsDev(a, v);

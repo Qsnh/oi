@@ -692,10 +692,15 @@ pub fn modelsDoc(a: Allocator, kind: Kind, v: json.Value) Allocator.Error!?[]con
 
 /// Merges the cached model lists over the built-in snapshot (kernel arena).
 pub fn loadModels(cat: *catalog.Catalog, a: Allocator, io: Io, env: *const std.process.Environ.Map) void {
+    // parsed into a scratch arena: the catalog copies what it keeps
+    var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch.deinit();
     for (all) |kind| {
-        const p = cachePath(a, env, kind) catch continue;
-        const data = util.readFile(a, io, p, 4 << 20) orelse continue;
-        const v = json.parseOrNull(a, data) orelse continue;
+        _ = scratch.reset(.retain_capacity);
+        const sa = scratch.allocator();
+        const p = cachePath(sa, env, kind) catch continue;
+        const data = util.readFile(sa, io, p, 4 << 20) orelse continue;
+        const v = json.parseOrNull(sa, data) orelse continue;
         const prov = cat.get(kind.info().id) orelse continue;
         // the plan's list replaces the snapshot
         prov.models.clearRetainingCapacity();
