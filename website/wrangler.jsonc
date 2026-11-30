@@ -2,6 +2,8 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "oi-website",
   "compatibility_date": "2026-11-01",
+  // Needs the egoist.dev zone on the same Cloudflare account.
+  "routes": [{ "pattern": "oi.egoist.dev", "custom_domain": true }],
   // A static site: no Worker script, only the prerendered files.
   "assets": {
     "directory": "./dist/client",

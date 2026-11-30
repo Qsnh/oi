@@ -1,0 +1,97 @@
+<!doctype html>
+<!--
+  Source of public/og.png, the 1200×630 social preview.
+  Regenerate with `bun run og` after editing this file.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      @font-face {
+        font-family: "Archivo";
+        font-weight: 100 900;
+        font-stretch: 62% 125%;
+        src: url(../node_modules/@fontsource-variable/archivo/files/archivo-latin-wdth-normal.woff2) format("woff2-variations");
+      }
+      @font-face {
+        font-family: "Plex Mono";
+        font-weight: 400;
+        src: url(../node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2) format("woff2");
+      }
+
+      * {
+        margin: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 1200px;
+        height: 630px;
+        overflow: hidden;
+        background: #e9e6de;
+        color: #0e0e0c;
+        font-family: "Archivo", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .card {
+        position: relative;
+        display: grid;
+        grid-template-columns: 560px 1fr;
+        height: 100%;
+      }
+
+      /* the mark, cropped by the bottom edge like on the homepage */
+      .mark {
+        position: absolute;
+        left: 56px;
+        bottom: -96px;
+        height: 480px;
+      }
+
+      .text {
+        grid-column: 2;
+        display: flex;
+        flex-direction: column;
+        padding: 76px 60px 52px 56px;
+        border-left: 1px solid #c9c4b8;
+      }
+      h1 {
+        font-size: 62px;
+        font-weight: 600;
+        font-stretch: 112%;
+        line-height: 1;
+        letter-spacing: -0.035em;
+      }
+      p {
+        margin-top: 28px;
+        max-width: 500px;
+        font-size: 27px;
+        line-height: 1.4;
+        color: #6d695f;
+      }
+      .url {
+        margin-top: auto;
+        padding-top: 18px;
+        border-top: 2px solid #0e0e0c;
+        font-family: "Plex Mono", monospace;
+        font-size: 22px;
+        letter-spacing: 0.02em;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <svg class="mark" viewBox="0 58 142 142" aria-hidden="true">
+        <circle cx="50" cy="150" r="36" fill="none" stroke="#0e0e0c" stroke-width="28" />
+        <rect x="114" y="100" width="28" height="100" fill="#0e0e0c" />
+        <circle cx="128" cy="72" r="14" fill="#e8361e" />
+      </svg>
+      <div class="text">
+        <h1>Any model,<br />one tiny binary.</h1>
+        <p>A terminal coding agent. Every command sandboxed, every edit rewindable.</p>
+        <div class="url">oi.egoist.dev</div>
+      </div>
+    </div>
+  </body>
+</html>

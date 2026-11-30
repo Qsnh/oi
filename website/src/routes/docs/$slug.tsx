@@ -1,6 +1,7 @@
 import { createFileRoute, notFound, useRouter } from "@tanstack/solid-router"
 import { For, Show, createEffect, createSignal } from "solid-js"
 import { getDoc } from "~/server/docs"
+import { site } from "~/site"
 
 export const Route = createFileRoute("/docs/$slug")({
   loader: async ({ params }) => {
@@ -8,7 +9,17 @@ export const Route = createFileRoute("/docs/$slug")({
     if (!page) throw notFound()
     return page
   },
-  head: ({ loaderData }) => ({ meta: [{ title: `${loaderData?.title ?? "Docs"} · oi` }] }),
+  head: ({ loaderData, params }) => {
+    const title = `${loaderData?.title ?? "Docs"} · oi`
+    return {
+      meta: [
+        { title },
+        { property: "og:title", content: title },
+        { name: "twitter:title", content: title },
+        { property: "og:url", content: `${site.url}/docs/${params.slug}` },
+      ],
+    }
+  },
   component: DocPage,
 })
 
