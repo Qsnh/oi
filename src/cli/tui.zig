@@ -2102,7 +2102,7 @@ pub const Ui = struct {
             .yolo => .{ .fg = scr.pal(255), .bg = scr.red },
             .read_only => .{ .fg = scr.pal(16), .bg = scr.blue },
         };
-        var x = b.text(0, y, ui.fmt(" {s} ", .{k.cfg.mode.name()}), badge);
+        const x = b.text(0, y, ui.fmt(" {s} ", .{k.cfg.mode.name()}), badge);
         var left = k.cfg.model;
         const eff = k.model.effort(k.cfg.effort);
         if (eff.len > 0) left = ui.fmt("{s} · {s}", .{ left, eff });
@@ -2126,9 +2126,12 @@ pub const Ui = struct {
         } else if (right.len == 0) {
             right = "/ commands · shift+tab mode · ctrl+o detail";
         }
+        // The right side ends one column short of the edge, two columns clear of the
+        // left; past two thirds of the bar it yields the row to the left.
         const rw = scr.strWidth(right);
-        x = b.textW(x + 1, y, left, .{ .fg = scr.gray }, W - x - 1 - (if (rw + 2 < @divTrunc(W * 2, 3)) rw + 2 else 0));
-        if (x + 2 + rw <= W - 1) _ = b.text(W - 1 - rw, y, right, .{ .fg = scr.gray });
+        const show_right = rw + 3 < @divTrunc(W * 2, 3);
+        const left_end = b.textW(x + 1, y, left, .{ .fg = scr.gray }, W - x - 1 - (if (show_right) rw + 3 else 0));
+        if (show_right and left_end + 2 + rw <= W - 1) _ = b.text(W - 1 - rw, y, right, .{ .fg = scr.gray });
     }
 
     // ---- lifecycle --------------------------------------------------------------------
