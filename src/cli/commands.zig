@@ -240,6 +240,14 @@ pub fn doctor(c: Ctx) !u8 {
         }
     }
     try w.writeAll(if (any_key) "\n" else " none in env\n");
+    const accounts = oi.secrets.keychainAccounts(c.arena, c.io());
+    try w.writeAll("logins     ");
+    var any_login = false;
+    for (oi.subscription.all) |kind| if (oi.subscription.signedIn(c.arena, c.io(), kind, accounts)) {
+        try w.print(" {s}", .{kind.info().id});
+        any_login = true;
+    };
+    try w.writeAll(if (any_login) "\n" else " none (`oi login codex|grok`)\n");
     try w.print("secrets     {d} value(s) tracked for redaction\n", .{k.secrets.items.items.len});
     try oi.plane.doctor(k, w);
     try w.flush();
@@ -281,6 +289,10 @@ fn contains(list: []const []const u8, s: []const u8) bool {
 /// `keyed` lists keychain accounts (secrets.keychainAccounts); on macOS it
 /// is empty, so keychain keys show up only once checked by name.
 pub fn providerStatus(a: Allocator, env: *const std.process.Environ.Map, p: *const oi.catalog.Provider, keyed: []const []const u8) ProviderStatus {
+    if (oi.subscription.Kind.of(p.id)) |kind| {
+        if (contains(keyed, kind.item())) return .{ .connected = true, .how = std.fmt.allocPrint(a, "oi login {s}", .{kind.info().id}) catch "oi login" };
+        return .{ .how = std.fmt.allocPrint(a, "{s} plan · enter to sign in", .{kind.info().plans}) catch "" };
+    }
     if (p.api_key.env.len > 0) {
         if (util.getenv(env, p.api_key.env).len > 0) return .{ .connected = true, .how = p.api_key.env };
         return .{ .how = std.fmt.allocPrint(a, "config expects ${s}", .{p.api_key.env}) catch "" };
@@ -298,9 +310,9 @@ pub fn providerStatus(a: Allocator, env: *const std.process.Environ.Map, p: *con
 /// First-party providers and the main gateways first, then everything else.
 pub fn providerRank(pid: []const u8) u8 {
     const ranks = [_]struct { []const u8, u8 }{
-        .{ "anthropic", 0 }, .{ "openai", 1 },  .{ "google", 2 },   .{ "opencode", 3 }, .{ "openrouter", 4 },
-        .{ "xai", 5 },       .{ "mistral", 5 }, .{ "deepseek", 5 }, .{ "groq", 5 },     .{ "ollama", 6 },
-        .{ "lmstudio", 6 },
+        .{ "anthropic", 0 }, .{ "openai", 1 }, .{ "google", 2 },   .{ "opencode", 3 }, .{ "openrouter", 4 },
+        .{ "codex", 3 },     .{ "grok", 3 },   .{ "xai", 5 },      .{ "mistral", 5 },  .{ "deepseek", 5 },
+        .{ "groq", 5 },      .{ "ollama", 6 }, .{ "lmstudio", 6 },
     };
     for (ranks) |r| if (std.mem.eql(u8, r[0], pid)) return r[1];
     return 10;
@@ -369,6 +381,8 @@ pub fn models(c: Ctx) !u8 {
             if (refresh) return 1;
         }
     }
+    // the model lists of signed-in subscriptions
+    if (refresh and oi.util.getenv(k.env, "OI_OFFLINE").len == 0) oi.subscription.refreshModels(k, c.arena);
     const rows = try modelRows(k, c.arena, query, all, oi.secrets.keychainAccounts(c.arena, c.io()));
     if (rows.len == 0) {
         std.debug.print("no models match (providers with a key in the environment are shown by default; --all for everything)\n", .{});
@@ -390,7 +404,7 @@ pub fn models(c: Ctx) !u8 {
             cost,
             if (r.m.reasoning) "reasoning " else "",
             if (r.m.images) "images " else "",
-            if (r.cred) "" else "(no key)",
+            if (r.cred) "" else if (oi.subscription.Kind.of(r.m.provider) != null) "(not signed in)" else "(no key)",
             if (std.mem.eql(u8, r.ref, k.cfg.model)) " ← current" else "",
         });
     }

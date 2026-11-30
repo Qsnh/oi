@@ -400,6 +400,7 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
 
     k.catalog.init(a);
     k.catalog.loadCache(a, io, env);
+    @import("subscription.zig").loadModels(&k.catalog, a, io, env);
     k.catalog.applyBaseUrlEnv(a, env) catch {};
     if (cfg.providers) |p| {
         k.catalog.applyConfig(a, p, diag) catch return error.OpenFailed;

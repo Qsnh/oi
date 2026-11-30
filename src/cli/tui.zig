@@ -2122,7 +2122,7 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32) ?u8 {
         var timeout: i32 = 250;
         if (armed(ui.io, ui.ed.ctrl_c_at, 2000) or armed(ui.io, ui.ed.esc_at, 1000) or armed(ui.io, ui.hint_at, 3000) or armed(ui.io, ui.toast_at, 2000)) timeout = 100;
         // background agents keep running while the prompt is idle
-        if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.asks.items.len > 0 or ui.s.mcp_state == .fetching) {
+        if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.asks.items.len > 0 or ui.s.mcp_state == .fetching or ui.s.login_pending != null) {
             k.pumpFor(20);
             timeout = 30;
         }

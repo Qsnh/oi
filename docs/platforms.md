@@ -20,4 +20,5 @@ oi runs on Linux (x64, arm64), macOS (arm64) and Windows (x64, arm64). The Linux
 - **Sub-agents** can't be started from Codemode or plugins.
 - **ACP v2** is still a preview spec and may change.
 - **macOS:** the Seatbelt sandbox doesn't run in CI yet.
-- **Not supported:** Bedrock, Vertex, Azure OpenAI, and subscription logins (see [Providers](providers.md)).
+- **Subscriptions:** ChatGPT and Grok only (see [Providers](providers.md)). `oi usage` doesn't report Grok plans yet, and the Codex browser sign-in needs port 1455 free.
+- **Not supported:** Bedrock, Vertex, Azure OpenAI, and Claude Pro/Max or Copilot subscriptions.

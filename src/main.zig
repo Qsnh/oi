@@ -15,6 +15,7 @@ const tui = @import("cli/tui.zig");
 const term = @import("cli/term.zig");
 const update = @import("cli/update.zig");
 const mcp_cmd = @import("cli/mcp_cmd.zig");
+const login_cmd = @import("cli/login_cmd.zig");
 const Md = @import("cli/markdown.zig");
 
 const usage =
@@ -38,6 +39,9 @@ const usage =
     \\  oi secret set <name>            store a secret in the OS keychain (reads stdin)
     \\  oi mcp list|login|logout [server]
     \\                                  MCP servers and their status; OAuth login for HTTP servers
+    \\  oi login [codex|grok]           sign in with a ChatGPT or SuperGrok subscription
+    \\  oi logout <codex|grok>          sign out of a subscription
+    \\  oi usage [codex] [--json]       a subscription's usage limits
     \\  oi models [query] [--refresh]   list models (built-in + models.dev); --refresh re-downloads
     \\  oi doctor                       report sandbox, runtime and config status
     \\  oi update [--check]             install the latest release (also automatic, daily)
@@ -90,7 +94,7 @@ fn fail(comptime fmt: []const u8, args: anytype) u8 {
     return 2;
 }
 
-const command_names = [_][]const u8{ "sessions", "log", "rewind", "checkpoint", "doctor", "secret", "rpc", "serve", "replay", "models", "update", "mcp" };
+const command_names = [_][]const u8{ "sessions", "log", "rewind", "checkpoint", "doctor", "secret", "rpc", "serve", "replay", "models", "update", "mcp", "login", "logout", "usage" };
 
 fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
     const io = init.io;
@@ -203,6 +207,9 @@ fn run(init: std.process.Init, arena: Allocator, args: []const []const u8) !u8 {
     if (eql(u8, cli.cmd, "serve")) return commands.serve(ctx);
     if (eql(u8, cli.cmd, "replay")) return commands.replay(ctx);
     if (eql(u8, cli.cmd, "mcp")) return mcp_cmd.run(k, arena, cli.rest.items);
+    if (eql(u8, cli.cmd, "login")) return login_cmd.login(k, arena, cli.rest.items);
+    if (eql(u8, cli.cmd, "logout")) return login_cmd.logout(k, arena, cli.rest.items);
+    if (eql(u8, cli.cmd, "usage")) return login_cmd.usage(k, arena, cli.rest.items);
 
     var line: LineClient = .{ .io = io, .k = k, .tty = Io.File.stdout().isTty(io) catch false, .md = .init(init.gpa) };
     defer line.md.deinit();
@@ -548,6 +555,8 @@ fn lineLoop(k: *Kernel, arena: Allocator, line: *LineClient, s: *repl.Session) !
             const quit = s.run(ta, &ew.interface, text);
             ew.interface.flush() catch {};
             if (quit) return 0;
+            // /login: reading the next line would block the redirect's completion
+            while (s.login_pending != null) k.pumpFor(100);
             const need = s.takeNeedKey();
             if (need.len > 0) std.debug.print("run `oi secret set {s}` to store its API key (reads stdin)\n", .{need});
             _ = s.takeNextDraft();

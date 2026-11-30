@@ -22,6 +22,7 @@ The binary is checksum-verified and updates itself daily (`oi update` to update 
 
 ```sh
 oi                              # terminal UI; run /provider to add an API key
+oi login codex                  # or sign in with a ChatGPT (or Grok) subscription
 oi -p "fix the failing test"    # one-shot; answer on stdout
 oi -c                           # continue the latest session in this directory
 oi -m openai/gpt-6.2-sol        # any provider/model
@@ -30,6 +31,7 @@ oi -m openai/gpt-6.2-sol        # any provider/model
 ## Features
 
 - **Any model.** Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter, Ollama, LM Studio, and every provider on [models.dev](https://models.dev). Switch mid-session.
+- **Subscriptions.** Sign in with a ChatGPT or Grok plan (`oi login codex`, `oi login grok`) instead of an API key.
 - **Sandboxed shell.** Commands run under Landlock (Linux) or Seatbelt (macOS): writes stay in the workspace, and credential stores are unreadable.
 - **Approvals.** File changes show their diff first; permission rules allow, ask or deny ahead of time.
 - **Rewind.** Move back to any point in a session and the files follow. The next prompt starts a new branch.

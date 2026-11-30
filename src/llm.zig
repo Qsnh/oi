@@ -14,6 +14,7 @@ const secrets = @import("secrets.zig");
 const transport = @import("transport.zig");
 const replay = @import("replay.zig");
 const Scope = @import("Scope.zig");
+const subscription = @import("subscription.zig");
 
 pub const anthropic = @import("wire/anthropic.zig");
 pub const responses = @import("wire/responses.zig");
@@ -97,6 +98,12 @@ pub const Credential = struct {
     bearer: bool = false,
     /// For `oi doctor`: env var name, "keychain", ...
     source: []const u8 = "",
+    /// A subscription login (`oi login`): refreshed when it expires.
+    login: ?subscription.Kind = null,
+    /// The login's account (Codex: chatgpt-account-id).
+    account: []const u8 = "",
+    /// Unix seconds; 0 when unknown.
+    expires_at: i64 = 0,
 };
 
 pub const WireRequest = struct {
@@ -202,6 +209,7 @@ pub const CredentialError = error{ NoCredentials, OutOfMemory };
 
 /// Resolves the credential for `m`; strings in `a`. On failure `msg` is set.
 pub fn credential(k: *Kernel, a: Allocator, m: catalog.Model, msg: *[]const u8) CredentialError!Credential {
+    if (subscription.Kind.of(m.provider)) |kind| return subscription.credential(k, a, kind, msg);
     const p = k.catalog.get(m.provider);
     var c: Credential = .{ .value = "" };
     if (p) |pp| {
@@ -278,10 +286,60 @@ pub fn start(k: *Kernel, a: Allocator, req: Request, cb: Callbacks, out: *Result
         return k.complete(cont, .success(""));
     }
     const cred = credentialCached(k, a, m, &out.err) orelse return k.complete(cont, .success(""));
+    if (cred.login) |kind| if (subscription.staleAt(cred.expires_at, @divTrunc(util.nowNs(k.io), std.time.ns_per_s))) {
+        return Reauth.begin(k, a, m, kind, cred.value, req, cb, out, cont);
+    };
+    beginOp(k, a, m, cred, req, cb, out, cont, false);
+}
+
+fn beginOp(k: *Kernel, a: Allocator, m: catalog.Model, cred: Credential, req: Request, cb: Callbacks, out: *Result, cont: Kernel.Cont, reauthed: bool) void {
     switch (m.api) {
         .unsupported => unreachable,
-        inline else => |api| Op(Adapter(api)).begin(k, a, m, cred, req, cb, out, cont),
+        inline else => |api| Op(Adapter(api)).begin(k, a, m, cred, req, cb, out, cont, reauthed),
     }
+}
+
+/// A subscription token about to expire: refreshed off the main thread,
+/// then the call starts.
+const Reauth = struct {
+    k: *Kernel,
+    a: Allocator,
+    m: catalog.Model,
+    kind: subscription.Kind,
+    req: Request,
+    cb: Callbacks,
+    out: *Result,
+    cont: Kernel.Cont,
+
+    fn begin(k: *Kernel, a: Allocator, m: catalog.Model, kind: subscription.Kind, stale: []const u8, req: Request, cb: Callbacks, out: *Result, cont: Kernel.Cont) void {
+        const r = a.create(Reauth) catch {
+            out.err = "out of memory";
+            return k.complete(cont, .success(""));
+        };
+        r.* = .{ .k = k, .a = a, .m = m, .kind = kind, .req = req, .cb = cb, .out = out, .cont = cont };
+        subscription.refreshAsync(k, kind, stale, .init(r, done));
+    }
+
+    fn done(r: *Reauth, k: *Kernel, res: Kernel.Result) void {
+        const cred = adoptRefresh(k, r.a, r.m, r.kind, res, &r.out.err) orelse return r.cont.run(k, .success(""));
+        beginOp(k, r.a, r.m, cred, r.req, r.cb, r.out, r.cont, true);
+    }
+};
+
+/// The credential of a refreshed login (a `subscription.refreshAsync`
+/// result), cached for `m`; null with `err` set when the refresh failed.
+fn adoptRefresh(k: *Kernel, a: Allocator, m: catalog.Model, kind: subscription.Kind, res: Kernel.Result, err: *[]const u8) ?Credential {
+    if (!res.ok) {
+        err.* = a.dupe(u8, res.text) catch "the sign-in could not be refreshed";
+        return null;
+    }
+    const ka = k.arena.allocator();
+    const cred = subscription.adopt(k, ka, kind, res.text) orelse {
+        err.* = "the refreshed sign-in is not valid";
+        return null;
+    };
+    if (m.ref(ka)) |ref| k.creds.put(k.gpa, ref, cred) catch {} else |_| {}
+    return cred;
 }
 
 /// The credential for `m`, resolved once per model ref (kernel arena).
@@ -312,11 +370,15 @@ fn Op(comptime A: type) type {
         k: *Kernel,
         a: Allocator,
         m: catalog.Model,
+        cred: Credential,
+        req: Request,
         cb: Callbacks,
         out: *Result,
         cont: Kernel.Cont,
         cancel: *const Scope.Cancel,
         wreq: WireRequest,
+        /// A subscription token was already refreshed for this call.
+        reauthed: bool,
         attempt: usize = 0,
         call: Call = undefined,
         state: A.State = undefined,
@@ -327,20 +389,47 @@ fn Op(comptime A: type) type {
 
         const backoff_s = [_]i64{ 0, 2, 6, 15 };
 
-        fn begin(k: *Kernel, a: Allocator, m: catalog.Model, cred: Credential, req: Request, cb: Callbacks, out: *Result, cont: Kernel.Cont) void {
-            var wreq = A.build(a, k, m, cred, req) catch {
+        fn begin(k: *Kernel, a: Allocator, m: catalog.Model, cred: Credential, req: Request, cb: Callbacks, out: *Result, cont: Kernel.Cont, reauthed: bool) void {
+            const wreq = wire(k, a, m, cred, req) catch {
                 out.err = "out of memory";
                 return k.complete(cont, .success(""));
             };
-            if (k.catalog.get(m.provider)) |p| {
-                var it = p.headers.iterator();
-                while (it.next()) |h| wreq.header(a, h.key_ptr.*, h.value_ptr.*) catch {};
-            }
             const op = a.create(Self) catch {
                 out.err = "out of memory";
                 return k.complete(cont, .success(""));
             };
-            op.* = .{ .k = k, .a = a, .m = m, .cb = cb, .out = out, .cont = cont, .cancel = req.cancelOf(k), .wreq = wreq };
+            op.* = .{ .k = k, .a = a, .m = m, .cred = cred, .req = req, .cb = cb, .out = out, .cont = cont, .cancel = req.cancelOf(k), .wreq = wreq, .reauthed = reauthed };
+            op.attemptNow();
+        }
+
+        fn wire(k: *Kernel, a: Allocator, m: catalog.Model, cred: Credential, req: Request) Allocator.Error!WireRequest {
+            var wreq = try A.build(a, k, m, cred, req);
+            if (k.catalog.get(m.provider)) |p| {
+                var it = p.headers.iterator();
+                while (it.next()) |h| try wreq.header(a, h.key_ptr.*, h.value_ptr.*);
+            }
+            return wreq;
+        }
+
+        /// The subscription backend refused the token: refresh it once, then
+        /// try again.
+        fn reauth(op: *Self, kind: subscription.Kind) void {
+            op.reauthed = true;
+            subscription.refreshAsync(op.k, kind, op.cred.value, .init(op, reauthDone));
+        }
+
+        fn reauthDone(op: *Self, k: *Kernel, r: Kernel.Result) void {
+            op.out.* = .{};
+            const cred = adoptRefresh(k, op.a, op.m, op.cred.login.?, r, &op.out.err) orelse return op.settle();
+            if (op.cancel.requested()) {
+                op.out.err = "cancelled";
+                return op.settle();
+            }
+            op.cred = cred;
+            op.wreq = wire(k, op.a, op.m, cred, op.req) catch {
+                op.out.err = "out of memory";
+                return op.settle();
+            };
             op.attemptNow();
         }
 
@@ -386,8 +475,14 @@ fn Op(comptime A: type) type {
             if (s.cancelled or op.stopped) {
                 res.err = "cancelled";
             } else if (!s.ok()) {
+                if (s.status == 401 and !op.reauthed and !op.call.got_output) if (op.cred.login) |kind| return op.reauth(kind);
                 res.err = s.errorMessage(op.a) catch "request failed";
                 retry = s.retryable() and !op.call.got_output;
+                if (op.cred.login) |kind| if (s.status == 429 and subscription.isUsageLimit(s.err_body)) {
+                    // waiting seconds cannot help with a plan's usage window
+                    retry = false;
+                    res.err = std.fmt.allocPrint(op.a, "{s} (your {s} plan's usage limit; `oi usage` shows when it resets)", .{ res.err, kind.info().name }) catch res.err;
+                };
             } else if (res.err.len > 0) {
                 retry = op.call.retryable_err and !op.call.got_output;
             } else if (!op.call.done) {

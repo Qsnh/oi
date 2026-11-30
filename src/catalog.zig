@@ -409,6 +409,8 @@ pub fn defaultBaseUrl(pid: []const u8) []const u8 {
         .{ "mistral", "https://api.mistral.ai/v1" },
         .{ "deepseek", "https://api.deepseek.com" },
         .{ "cerebras", "https://api.cerebras.ai/v1" },
+        .{ "codex", "https://chatgpt.com/backend-api/codex" },
+        .{ "grok", "https://cli-chat-proxy.grok.com/v1" },
     });
     return map.get(pid) orelse "";
 }
@@ -464,6 +466,12 @@ const builtin_snapshot =
     \\ "deepseek": {"name":"DeepSeek","npm":"@ai-sdk/deepseek","api":"https://api.deepseek.com","env":["DEEPSEEK_API_KEY"],"models":{
     \\   "deepseek-flash":  {"name":"DeepSeek V4.1 Flash","limit":{"context":1000000,"output":384000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high","max"]}],"temperature":false,"modalities":{"input":["text","image"]},"cost":{"input":0.3,"output":1.2,"cache_read":0.006}},
     \\   "deepseek-v4-pro": {"name":"DeepSeek V4 Pro","limit":{"context":1000000,"output":384000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high","max"]}],"temperature":false,"modalities":{"input":["text"]},"cost":{"input":1.32,"output":3.96,"cache_read":0.044}}}},
+    \\ "codex": {"name":"ChatGPT subscription (Codex)","npm":"@ai-sdk/openai","api":"https://chatgpt.com/backend-api/codex","models":{
+    \\   "gpt-6.2-sol":   {"name":"GPT-6.2-Sol","limit":{"context":500000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]}},
+    \\   "gpt-6.2-astra": {"name":"GPT-6.2-Astra","limit":{"context":272000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]}},
+    \\   "gpt-6.1-terra": {"name":"GPT-6.1 Terra","limit":{"context":500000,"output":128000},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"temperature":false,"modalities":{"input":["text","image"]}}}},
+    \\ "grok": {"name":"Grok subscription","npm":"@ai-sdk/openai","api":"https://cli-chat-proxy.grok.com/v1","models":{
+    \\   "grok-build": {"name":"Grok Build","limit":{"context":256000,"output":64000},"reasoning":true,"modalities":{"input":["text","image"]}}}},
     \\ "openrouter": {"name":"OpenRouter","npm":"@openrouter/ai-sdk-provider","api":"https://openrouter.ai/api/v1","env":["OPENROUTER_API_KEY"],"models":{}},
     \\ "ollama": {"name":"Ollama (local)","npm":"@ai-sdk/openai-compatible","api":"http://127.0.0.1:11434/v1","env":["OLLAMA_API_KEY"],"models":{}},
     \\ "lmstudio": {"name":"LM Studio (local)","npm":"@ai-sdk/openai-compatible","api":"http://127.0.0.1:1234/v1","env":["LMSTUDIO_API_KEY"],"models":{}}

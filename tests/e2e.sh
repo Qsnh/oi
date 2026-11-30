@@ -67,6 +67,60 @@ agent=[t for t in r["tools"] if t["name"]=="agent"][0]
 assert len(json.dumps(agent)) < 1400, "agent tool over ~350 tokens"
 EOF
 
+section "Subscriptions · ChatGPT and Grok logins against a local stand-in"
+WS="$T/ws"; mkdir -p "$WS/.oi"
+SPORT=$((40000 + RANDOM % 20000)); SLOG="$T/sub.log"; SKC="$T/sub-keychain.json"
+python3 -I "$ROOT/tests/fixtures/fake_subscription.py" $SPORT "$SLOG" 2>/dev/null & SFAKE=$!
+for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$SPORT/" 2>/dev/null && break; sleep 0.1; done
+cat > "$WS/.oi/config.json" <<EOF
+{"providers": {"codex": {"base_url": "http://127.0.0.1:$SPORT/backend-api/codex"}, "grok": {"base_url": "http://127.0.0.1:$SPORT/grok/v1"}}}
+EOF
+srun() { (cd "$WS" && OI_KEYCHAIN_FILE="$SKC" OI_CODEX_ISSUER="http://127.0.0.1:$SPORT" OI_GROK_ISSUER="http://127.0.0.1:$SPORT" OI_NO_BROWSER=1 OI_DB="$T/sub.db" timeout 60 "$OI" "$@"); }
+grants() { grep -c "^token $1 grant=refresh_token" "$SLOG"; }
+out=$(srun -m codex/gpt-6.2-sol -p hi 2>&1); rc=$?
+check "a subscription model without a login names oi login" '[ $rc -ne 0 ] && grep -q "not signed in to ChatGPT: run \`oi login codex\`" <<<"$out"' "$out"
+(srun login grok > "$T/glogin.out" 2>&1) & GL=$!
+URL=""; for _ in $(seq 100); do URL=$(grep -o "http://127.0.0.1:$SPORT/oauth2/authorize?[^ ]*" "$T/glogin.out" 2>/dev/null); [ -n "$URL" ] && break; sleep 0.1; done
+code=$(curl -s -L -o /dev/null -w '%{http_code}' "$URL"); wait $GL; rc=$?
+check "oi login grok: PKCE through a loopback redirect, login stored, models fetched" '[ $rc -eq 0 ] && [ "$code" = 200 ] && grep -q "^authorize grok ok" "$SLOG" && grep -q "login:grok" "$SKC" && grep -q "grok/grok-e2e" "$T/glogin.out" && grep -q "^models grok auth=xai-grok-cli" "$SLOG"' "$(cat "$T/glogin.out"; tail -5 "$SLOG")"
+out=$(srun -m grok/grok-e2e -p hi 2>&1); rc=$?
+check "grok: chat proxy headers, no reasoning or cache-key params" '[ $rc -eq 0 ] && grep -q "hello from grok" <<<"$out" && grep -q "^responses grok auth=xai-grok-cli model=grok-e2e conv=True reasoning=False cache_key=False" "$SLOG"' "$out$(tail -3 "$SLOG")"
+# a Codex login as stored by `oi login codex`, its access token already expired
+python3 - "$SKC" "http://127.0.0.1:$SPORT/admin/issue?kind=codex" <<'EOF'
+import json, sys, urllib.request
+t = json.load(urllib.request.urlopen(sys.argv[2]))
+kc = json.load(open(sys.argv[1]))
+kc["login:codex"] = json.dumps({"access_token": t["access_token"], "refresh_token": t["refresh_token"], "expires_at": 1, "account_id": "acct-e2e", "plan": "pro"})
+json.dump(kc, open(sys.argv[1], "w"))
+EOF
+out=$(srun -m codex/gpt-6.2-sol --effort high -p hi 2>&1); rc=$?
+check "codex: an expired token is refreshed (and rotated) before the call" '[ $rc -eq 0 ] && grep -q "hello from codex" <<<"$out" && [ "$(grants codex)" = 1 ] && python3 -c "import json,sys,time; t=json.loads(json.load(open(sys.argv[1]))[\"login:codex\"]); assert t[\"expires_at\"] > time.time() and t[\"refresh_token\"].startswith(\"rt-codex-\") and t[\"account_id\"] == \"acct-e2e\"" "$SKC"' "$out$(tail -3 "$SLOG")"
+check "codex: account, originator, beta and session headers" 'grep -q "^responses codex account=acct-e2e originator=oi beta=responses=experimental session=True effort=high" "$SLOG"' "$(tail -3 "$SLOG")"
+curl -s -o /dev/null "http://127.0.0.1:$SPORT/admin/expire"
+out=$(srun -m codex/gpt-6.2-sol -p hi 2>&1); rc=$?
+check "codex: a 401 refreshes once and retries" '[ $rc -eq 0 ] && grep -q "hello from codex" <<<"$out" && grep -q "^responses codex 401" "$SLOG" && [ "$(grants codex)" = 2 ]' "$out$(tail -4 "$SLOG")"
+python3 -c "import json,sys; kc=json.load(open(sys.argv[1])); t=json.loads(kc['login:codex']); t['expires_at']=1; kc['login:codex']=json.dumps(t); json.dump(kc, open(sys.argv[1], 'w'))" "$SKC"
+(srun -m codex/gpt-6.2-sol -p one > "$T/race1.out" 2>&1) & R1=$!
+(srun -m codex/gpt-6.2-sol -p two > "$T/race2.out" 2>&1) & R2=$!
+wait $R1; r1=$?; wait $R2; r2=$?
+check "two processes refreshing at once rotate the token once" '[ $r1 -eq 0 ] && [ $r2 -eq 0 ] && [ "$(grants codex)" = 3 ] && grep -q "hello from codex" "$T/race2.out"' "$(cat "$T/race1.out" "$T/race2.out"; tail -4 "$SLOG")"
+out=$(srun usage 2>&1); rc=$?
+check "oi usage shows the plan's windows" '[ $rc -eq 0 ] && grep -q "ChatGPT pro plan" <<<"$out" && grep -q "5h  *42% used · resets in 1h" <<<"$out" && grep -q "7d  *7% used · resets in 1d" <<<"$out"' "$out"
+out=$(srun login 2>&1)
+check "oi login lists both sign-ins" 'grep -q "^codex  signed in to ChatGPT · pro plan" <<<"$out" && grep -q "^grok   signed in to Grok · grok@example.com" <<<"$out"' "$out"
+out=$(srun logout grok 2>&1); rc=$?
+check "oi logout revokes, forgets the login and its model list" '[ $rc -eq 0 ] && grep -q "^revoke grok" "$SLOG" && ! grep -q "login:grok" "$SKC" && [ ! -e "$T/cache/oi/grok-models.json" ]' "$out"
+out=$(srun login grok --device 2>&1); rc=$?
+check "oi login grok --device: code shown, pending poll, then signed in" '[ $rc -eq 0 ] && grep -q "ABCD-1234" <<<"$out" && grep -q "Signed in to Grok" <<<"$out" && grep -q "login:grok" "$SKC"' "$out"
+python3 - "$SKC" <<'EOF'
+import json, sys
+kc = json.load(open(sys.argv[1])); t = json.loads(kc["login:codex"]); t["expires_at"] = 1; t["refresh_token"] = "rt-reused"
+kc["login:codex"] = json.dumps(t); json.dump(kc, open(sys.argv[1], "w"))
+EOF
+out=$(srun -m codex/gpt-6.2-sol -p hi 2>&1); rc=$?
+check "a dead refresh token asks for a new login" '[ $rc -ne 0 ] && grep -q "the ChatGPT sign-in has expired: run \`oi login codex\`" <<<"$out"' "$out"
+kill $SFAKE 2>/dev/null
+
 section "Providers · four wire APIs against a local stand-in"
 WA="$T/wa"; mkdir -p "$WA/.oi"; echo hello > "$WA/data.txt"
 APORT=$((40000 + RANDOM % 20000))

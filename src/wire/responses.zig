@@ -1,6 +1,7 @@
 //! Wire adapter: OpenAI Responses API (api.openai.com, OpenCode Zen's
-//! /openai route for GPT models). Stateless: store=false, with encrypted
-//! reasoning items requested and replayed verbatim to the same model.
+//! /openai route for GPT models, and the ChatGPT and Grok subscription
+//! backends). Stateless: store=false, with encrypted reasoning items
+//! requested and replayed verbatim to the same model.
 //!
 //! Canonical mapping:
 //!   reasoning item  -> {type:"thinking", thinking:<summary>, _openai_item:<item>}
@@ -16,10 +17,12 @@ const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
 const Kernel = @import("../Kernel.zig");
 const completions = @import("completions.zig");
+const subscription = @import("../subscription.zig");
 
 const eql = std.mem.eql;
 
 pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
+    const login = subscription.Kind.of(m.provider);
     var body = try json.object(a, .{
         .model = m.id,
         .stream = true,
@@ -29,8 +32,8 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         .input = try input(a, req.messages, m),
         .parallel_tool_calls = true,
     });
-    // routes requests of one session to the same cache shard
-    if (req.cache_key.len > 0) try body.object.put(a, "prompt_cache_key", .{ .string = util.firstLine(req.cache_key, 64) });
+    // routes requests of one session to the same cache shard (Grok: x-grok-conv-id)
+    if (req.cache_key.len > 0 and login != .grok) try body.object.put(a, "prompt_cache_key", .{ .string = util.firstLine(req.cache_key, 64) });
     // extended prompt caching
     if (k.cfg.prompt_cache == .@"1h" and eql(u8, m.provider, "openai")) try body.object.put(a, "prompt_cache_retention", .{ .string = "24h" });
     if (json.items(req.tools).len > 0) {
@@ -47,11 +50,14 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         try body.object.put(a, "tool_choice", .{ .string = "auto" });
     }
     if (m.reasoning) {
-        const effort = m.effort(req.effortOf(k));
-        try body.object.put(a, "reasoning", try json.object(a, .{
-            .effort = if (effort.len > 0) @as(?[]const u8, effort) else null,
-            .summary = "auto",
-        }));
+        // Grok models pick their own reasoning depth: effort goes only to models that list levels
+        if (login != .grok or m.efforts.len > 0) {
+            const effort = m.effort(req.effortOf(k));
+            try body.object.put(a, "reasoning", try json.object(a, .{
+                .effort = if (effort.len > 0) @as(?[]const u8, effort) else null,
+                .summary = "auto",
+            }));
+        }
         try body.object.put(a, "include", try json.from(a, @as([]const []const u8, &.{"reasoning.encrypted_content"})));
     }
     var w: llm.WireRequest = .{
@@ -61,6 +67,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     try w.header(a, "content-type", "application/json");
     try w.header(a, "accept", "text/event-stream");
     try w.header(a, "authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{cred.value}));
+    if (login) |kind| try subscription.addHeaders(&w, a, kind, m.id, cred, util.firstLine(req.cache_key, 64));
     return w;
 }
 

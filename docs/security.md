@@ -6,7 +6,7 @@ Enforcement lives in the oi kernel and the OS sandbox, never in plugins.
 | --- | --- |
 | Writing outside the workspace | Shell commands and MCP servers run under Landlock (Linux) or Seatbelt (macOS). They can only write to the workspace, `write_roots` and `$TMPDIR`. `write` and `edit` check the same roots, with symlinks resolved. |
 | Reading credentials | `~/.ssh`, `~/.aws` and other credential stores are unreadable. |
-| Leaking secrets | Keys come only from the OS keychain or named env vars. Secret-looking env vars are removed from child processes. Known secrets and token formats (`sk-ant-…`, `ghp_…`, `AKIA…`, …) are redacted from tool output before the model or the logs see it. |
+| Leaking secrets | Keys come only from the OS keychain or named env vars. Subscription and MCP OAuth tokens stay in the keychain too. Secret-looking env vars are removed from child processes. Known secrets and token formats (`sk-ant-…`, `ghp_…`, `AKIA…`, …) are redacted from tool output before the model or the logs see it. |
 | Network access | `--no-net` blocks network for shell commands, MCP servers and web tools. `web_fetch` refuses local and private addresses unless a rule allows the host. |
 | Prompt injection | Tool output reaches the model wrapped in `<untrusted-data>` frames it can't close early, and the system prompt treats it as data, not instructions. |
 | Unapproved actions | In `ask` mode, reads run automatically; writes, shell, MCP and web calls ask first, showing the diff for file changes. Deny rules hold even in `auto` mode. |

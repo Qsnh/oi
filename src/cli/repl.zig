@@ -53,7 +53,9 @@ pub const list = [_]Command{
     .{ .name = "new", .aliases = &.{"clear"}, .desc = "Start a fresh session" },
     .{ .name = "resume", .args = "[session]", .desc = "Resume a session from this directory", .noun = "Sessions", .choices = sessionChoices },
     .{ .name = "provider", .args = "[provider]", .desc = "Choose a provider and connect it with an API key", .noun = "Providers", .choices = providerChoices },
-    .{ .name = "logout", .args = "[provider]", .desc = "Remove a provider's key from the OS keychain", .noun = "Stored keys", .choices = logoutChoices },
+    .{ .name = "login", .args = "[codex|grok]", .desc = "Sign in with a ChatGPT or SuperGrok subscription", .noun = "Subscriptions", .choices = loginChoices },
+    .{ .name = "logout", .args = "[provider]", .desc = "Sign out of a subscription, or remove a provider's key from the OS keychain", .noun = "Sign-ins and stored keys", .choices = logoutChoices },
+    .{ .name = "usage", .args = "[codex]", .desc = "Show your subscription's usage limits" },
     .{ .name = "model", .args = "[provider/model]", .desc = "Choose a model, or pass provider/model", .noun = "Models", .choices = modelChoices },
     .{ .name = "effort", .args = "[level]", .desc = "Set the reasoning effort for the current model", .noun = "Effort levels", .choices = effortChoices },
     .{ .name = "mode", .args = "[ask|auto|read-only]", .desc = "Set the permission mode", .noun = "Permission modes", .choices = modeChoices },
@@ -140,6 +142,8 @@ pub const Session = struct {
     /// arguments); kernel arena. Listed on demand.
     mcp_commands: []Choice = &.{},
     mcp_state: enum { idle, fetching, done } = .idle,
+    /// A /login waiting for the browser.
+    login_pending: ?*oi.subscription.Pending = null,
 
     /// Lists MCP prompts for the command menu (asynchronously).
     pub fn fetchMcpCommands(s: *Session) void {
@@ -340,8 +344,24 @@ pub const Session = struct {
             try w.print("cwd       {s}\n", .{k.cfg.cwd});
         } else if (eql(u8, name, "provider")) {
             try s.provider(a, w, arg);
+        } else if (eql(u8, name, "login")) {
+            const kind = oi.subscription.Kind.parse(if (arg.len > 0) arg else k.model.provider) orelse {
+                try w.writeAll("usage: /login codex|grok  (ChatGPT or SuperGrok / X Premium subscription)\n");
+                return false;
+            };
+            try s.login(w, kind);
+        } else if (eql(u8, name, "usage")) {
+            const kind = oi.subscription.Kind.parse(arg) orelse oi.subscription.Kind.of(k.model.provider) orelse .codex;
+            if (oi.subscription.usage(k, a, kind, w, false)) |e| try w.print("{s}\n", .{e});
         } else if (eql(u8, name, "logout")) {
             const id = if (arg.len > 0) arg else k.model.provider;
+            if (oi.subscription.Kind.parse(id)) |kind| {
+                if (oi.subscription.logout(k, a, kind)) {
+                    s.keychainInvalidate();
+                    try w.print("signed out of {s}\n", .{kind.info().name});
+                } else try w.print("not signed in to {s}\n", .{kind.info().name});
+                return false;
+            }
             if (oi.secrets.keychainDelete(a, k.io, id)) {
                 s.keychainInvalidate();
                 k.creds.clearRetainingCapacity();
@@ -458,6 +478,13 @@ pub const Session = struct {
         }
         const pp = p.?;
         const name = if (pp.name.len > 0) pp.name else pp.id;
+        if (oi.subscription.Kind.of(pp.id)) |kind| {
+            // a subscription connects by signing in
+            if (!oi.subscription.signedIn(a, k.io, kind, s.keychainCached())) return s.login(w, kind);
+            try w.print("{s} is connected via oi login {s}\n", .{ name, kind.info().id });
+            s.next_draft = try std.fmt.allocPrint(k.arena.allocator(), "/model {s}/", .{pp.id});
+            return;
+        }
         var st = commands.providerStatus(a, k.env, pp, s.keychainCached());
         if (!st.connected and builtin.os.tag.isDarwin()) {
             if (oi.secrets.keychainGet(a, k.io, pp.id) != null) st = .{ .connected = true, .how = "keychain" };
@@ -472,6 +499,49 @@ pub const Session = struct {
             return;
         }
         s.next_draft = try std.fmt.allocPrint(k.arena.allocator(), "/model {s}/", .{pp.id}); // open the model picker on this provider
+    }
+
+    /// Starts a browser sign-in: the URL is printed now, and a notice
+    /// reports the outcome once the browser redirects back.
+    fn login(s: *Session, w: *Io.Writer, kind: oi.subscription.Kind) !void {
+        const k = s.k;
+        if (s.login_pending != null) {
+            try w.writeAll("a sign-in is already waiting for the browser (it gives up after 5 minutes)\n");
+            return;
+        }
+        const p = switch (oi.subscription.begin(k, kind)) {
+            .ok => |p| p,
+            .err => |e| {
+                try w.print("{s} sign-in failed: {s}\n", .{ kind.info().name, e });
+                return;
+            },
+        };
+        s.login_pending = p;
+        try w.print("Sign in to {s} in the browser ({s} plan). If it did not open, visit:\n\n  {s}\n\n", .{ kind.info().name, kind.info().plans, p.url });
+        if (util.getenv(k.env, "OI_NO_BROWSER").len == 0) oi.oauth.openBrowser(k.io, p.url);
+        k.spawn(.init(s, loginDone), loginJob, LoginJob{ .k = k, .p = p });
+    }
+
+    const LoginJob = struct { k: *Kernel, p: *oi.subscription.Pending };
+
+    fn loginJob(a: Allocator, j: LoginJob) Kernel.Result {
+        return switch (oi.subscription.finish(j.k, a, j.p)) {
+            .ok => |l| .success(l.describe(a)),
+            .err => |e| .failure(e),
+        };
+    }
+
+    fn loginDone(s: *Session, k: *Kernel, r: Kernel.Result) void {
+        const p = s.login_pending orelse return;
+        s.login_pending = null;
+        const kind = p.kind;
+        p.destroy(k.io);
+        const name = kind.info().name;
+        if (!r.ok) return k.notice("", "{s} sign-in failed: {s}", .{ name, r.text });
+        s.keychainInvalidate();
+        k.creds.clearRetainingCapacity();
+        oi.subscription.loadModels(&k.catalog, k.arena.allocator(), k.io, k.env);
+        k.notice("", "signed in to {s}{s}{s}{s} · /model {s}/ picks a model", .{ name, if (r.text.len > 0) " (" else "", r.text, if (r.text.len > 0) ")" else "", kind.info().id });
     }
 
     pub fn keyHint(s: *Session, a: Allocator, id: []const u8) []const u8 {
@@ -540,9 +610,30 @@ fn providerChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error
     return out.items;
 }
 
+fn loginChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![]Choice {
+    _ = query;
+    var out: std.ArrayList(Choice) = .empty;
+    for (oi.subscription.all) |kind| {
+        const in = oi.subscription.signedIn(a, s.k.io, kind, s.keychainCached());
+        try out.append(a, .{
+            .label = kind.info().id,
+            .desc = try std.fmt.allocPrint(a, "{s} · {s}{s}", .{ kind.info().name, kind.info().plans, if (in) " · signed in" else "" }),
+            .current = std.mem.eql(u8, kind.info().id, s.k.model.provider),
+        });
+    }
+    return out.items;
+}
+
 fn logoutChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![]Choice {
     _ = query;
     var out: std.ArrayList(Choice) = .empty;
+    for (oi.subscription.all) |kind| if (oi.subscription.signedIn(a, s.k.io, kind, s.keychainCached())) {
+        try out.append(a, .{
+            .label = kind.info().id,
+            .desc = try std.fmt.allocPrint(a, "{s} · signed in with oi login", .{kind.info().name}),
+            .current = std.mem.eql(u8, kind.info().id, s.k.model.provider),
+        });
+    };
     for (s.keychainCached()) |acct| {
         if (s.k.catalog.get(acct)) |p| {
             try out.append(a, .{
@@ -562,7 +653,7 @@ fn modelChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![]
     var cur: ?usize = null;
     for (rows) |r| {
         var b: [16]u8 = undefined;
-        const desc = try std.fmt.allocPrint(a, "{s} · {s} ctx{s}{s}", .{ if (r.m.name.len > 0) r.m.name else r.m.id, util.humanTokens(&b, r.m.context_window), if (r.m.reasoning) " · reasoning" else "", if (r.cred) "" else " · no key" });
+        const desc = try std.fmt.allocPrint(a, "{s} · {s} ctx{s}{s}", .{ if (r.m.name.len > 0) r.m.name else r.m.id, util.humanTokens(&b, r.m.context_window), if (r.m.reasoning) " · reasoning" else "", if (r.cred) "" else if (oi.subscription.Kind.of(r.m.provider) != null) " · not signed in" else " · no key" });
         const is_cur = std.mem.eql(u8, r.ref, k.cfg.model);
         if (is_cur) cur = out.items.len;
         try out.append(a, .{ .label = r.ref, .desc = desc, .current = is_cur });

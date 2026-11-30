@@ -12,7 +12,31 @@ oi also reads each provider's usual environment variable, such as `GEMINI_API_KE
 
 - Ollama and LM Studio on localhost need no key.
 - OpenCode Zen without a key uses its free tier, which only allows free models.
-- Subscription logins (Claude Pro/Max, ChatGPT, Copilot) are not supported.
+
+## Subscriptions
+
+A ChatGPT or Grok subscription works instead of an API key:
+
+| Provider | Sign in | Plans |
+|---|---|---|
+| `codex` | `oi login codex` | ChatGPT Plus, Pro, Business, Enterprise or Edu |
+| `grok` | `oi login grok` | SuperGrok or X Premium |
+
+A browser opens to sign in. In the UI, run `/login codex` (or pick the provider in `/provider`). `oi login grok --device` shows a code to enter on another device, for machines without a browser. `OI_NO_BROWSER=1` only prints the URL.
+
+```sh
+oi login codex
+oi -m codex/gpt-6.2-sol
+oi login            # which subscriptions are signed in
+oi usage            # the ChatGPT plan's limits and when they reset
+oi logout codex
+```
+
+Signing in fetches the models your plan includes; `oi models --refresh` fetches them again. Calls bill your plan, so the turn footer shows no cost. When a usage limit is reached, the error says so and `oi usage` shows when it resets.
+
+The tokens are stored in your OS keychain as `login:codex` and `login:grok`. oi refreshes them before they expire. A refresh token works only once, so a lock keeps two oi processes from refreshing at the same time. These are the public sign-in clients of the Codex and Grok CLIs.
+
+Claude Pro/Max and Copilot subscriptions are not supported.
 
 ## Custom providers
 

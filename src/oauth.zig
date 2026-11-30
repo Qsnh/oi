@@ -258,7 +258,7 @@ pub const Discovery = struct {
     auth_methods: json.Value = .null,
 };
 
-fn Outcome(comptime T: type) type {
+pub fn Outcome(comptime T: type) type {
     return union(enum) { ok: T, err: []const u8 };
 }
 
@@ -404,7 +404,7 @@ pub fn challengeS256(verifier: []const u8, out: *[43]u8) []const u8 {
 }
 
 /// 43 random URL-safe characters.
-fn randomToken(io: Io, out: *[43]u8) []const u8 {
+pub fn randomToken(io: Io, out: *[43]u8) []const u8 {
     var raw: [32]u8 = undefined;
     io.random(&raw);
     return std.base64.url_safe_no_pad.Encoder.encode(out, &raw);
@@ -490,7 +490,7 @@ pub fn login(k: *Kernel, a: Allocator, t: Target, w: *Io.Writer) ?[]const u8 {
     w.flush() catch {};
     if (util.getenv(k.env, "OI_NO_BROWSER").len == 0) openBrowser(io, url);
 
-    const code = switch (awaitCallback(io, a, &listener, state)) {
+    const code = switch (awaitCallback(io, a, &listener, state, "/callback")) {
         .ok => |c| c,
         .err => |e| return e,
     };
@@ -506,7 +506,7 @@ pub fn login(k: *Kernel, a: Allocator, t: Target, w: *Io.Writer) ?[]const u8 {
 }
 
 /// Opens `url` in the default browser, best effort, without waiting.
-fn openBrowser(io: Io, url: []const u8) void {
+pub fn openBrowser(io: Io, url: []const u8) void {
     const argv: []const []const u8 = switch (builtin.os.tag) {
         .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
         .macos => &.{ "open", url },
@@ -515,11 +515,13 @@ fn openBrowser(io: Io, url: []const u8) void {
     _ = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch {};
 }
 
-fn awaitCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8) Outcome([]const u8) {
+/// Waits (at most five minutes) for the browser to arrive at `path` on
+/// `listener` with the authorization code for `state`.
+pub fn awaitCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8, path: []const u8) Outcome([]const u8) {
     const U = union(enum) { got: Outcome([]const u8), timer: Io.Cancelable!void };
     var buf: [2]U = undefined;
     var sel: Io.Select(U) = .init(io, &buf);
-    sel.concurrent(.got, acceptCallback, .{ io, a, listener, state }) catch return acceptCallback(io, a, listener, state);
+    sel.concurrent(.got, acceptCallback, .{ io, a, listener, state, path }) catch return acceptCallback(io, a, listener, state, path);
     sel.concurrent(.timer, Io.sleep, .{ io, Io.Duration.fromMilliseconds(callback_timeout_ms), .awake }) catch {};
     const first = sel.await() catch {
         sel.cancelDiscard();
@@ -532,7 +534,7 @@ fn awaitCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const 
     };
 }
 
-fn acceptCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8) Outcome([]const u8) {
+fn acceptCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8, want_path: []const u8) Outcome([]const u8) {
     while (true) {
         const stream = listener.accept(io) catch |e| switch (e) {
             error.Canceled => return .{ .err = "cancelled" },
@@ -549,7 +551,7 @@ fn acceptCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const
         const q = std.mem.findScalar(u8, target, '?');
         const path = if (q) |i| target[0..i] else target;
         const query = if (q) |i| target[i + 1 ..] else "";
-        if (!std.mem.eql(u8, path, "/callback")) {
+        if (!std.mem.eql(u8, path, want_path)) {
             request.respond("not found\n", .{ .status = .not_found, .keep_alive = false }) catch {};
             continue;
         }
