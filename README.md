@@ -5,13 +5,13 @@ A coding agent in one native binary. It works with any model, runs shell command
 ## Install
 
 ```sh
-curl -fsSL https://github.com/egoist/oi/releases/latest/download/install.sh | sh
+curl -fsSL https://oi.egoist.dev/install.sh | sh
 ```
 
 On Windows:
 
 ```powershell
-irm https://github.com/egoist/oi/releases/latest/download/install.ps1 | iex
+irm https://oi.egoist.dev/install.ps1 | iex
 ```
 
 The binary is checksum-verified and updates itself daily (`oi update` to update now).

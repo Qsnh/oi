@@ -3,7 +3,8 @@ name: release
 # Every push and pull request builds all platforms, runs the full test suite
 # on Linux and a smoke test on each platform natively. Pushing a tag such as
 # v0.2.0 also publishes a GitHub release with one binary per platform,
-# checksums.txt, latest.json (read by `oi update`) and the install scripts.
+# checksums.txt and latest.json (read by `oi update`). The install scripts
+# live on the website (website/public/install.sh and install.ps1).
 #
 # Zig cross-compiles every target from one Linux runner: Linux builds are
 # fully static (musl), and nothing links a system TLS or HTTP library.
@@ -109,7 +110,6 @@ jobs:
 
       - name: Checksums and update manifest
         run: |
-          cp install.sh install.ps1 dist/
           cd dist
           sha256sum oi-* > checksums.txt
           printf '{"version":"%s"}\n' "${GITHUB_REF_NAME#v}" > latest.json

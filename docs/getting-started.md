@@ -3,13 +3,13 @@
 ## Install
 
 ```sh
-curl -fsSL https://github.com/egoist/oi/releases/latest/download/install.sh | sh
+curl -fsSL https://oi.egoist.dev/install.sh | sh
 ```
 
 On Windows:
 
 ```powershell
-irm https://github.com/egoist/oi/releases/latest/download/install.ps1 | iex
+irm https://oi.egoist.dev/install.ps1 | iex
 ```
 
 This installs a checksum-verified binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\oi`). Set `OI_VERSION` to pin a release or `OI_INSTALL_DIR` to install elsewhere.

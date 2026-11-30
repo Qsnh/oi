@@ -1,12 +1,11 @@
 import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "@ui-sdk/solid/tabs"
 import { For } from "solid-js"
+import { site } from "../site"
 import { CopyButton } from "./copy-button"
 
-const RELEASE = "https://github.com/egoist/oi/releases/latest/download"
-
 const methods = [
-  { value: "unix", label: "macOS / Linux", command: `curl -fsSL ${RELEASE}/install.sh | sh` },
-  { value: "windows", label: "Windows", command: `irm ${RELEASE}/install.ps1 | iex` },
+  { value: "unix", label: "macOS / Linux", command: `curl -fsSL ${site.url}/install.sh | sh` },
+  { value: "windows", label: "Windows", command: `irm ${site.url}/install.ps1 | iex` },
 ]
 
 export function Install() {

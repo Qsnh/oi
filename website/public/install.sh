@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs oi from GitHub Releases on Linux and macOS.
 #
-#   curl -fsSL https://github.com/egoist/oi/releases/latest/download/install.sh | sh
+#   curl -fsSL https://oi.egoist.dev/install.sh | sh
 #
 # Environment:
 #   OI_VERSION      version to install, e.g. 0.2.0 (default: the latest release)
@@ -16,7 +16,7 @@ err() { printf 'oi install: %s\n' "$*" >&2; exit 1; }
 case "$(uname -s)" in
   Linux) os=linux ;;
   Darwin) os=darwin ;;
-  MINGW* | MSYS* | CYGWIN*) err "on Windows, run in PowerShell: irm https://github.com/$REPO/releases/latest/download/install.ps1 | iex" ;;
+  MINGW* | MSYS* | CYGWIN*) err "on Windows, run in PowerShell: irm https://oi.egoist.dev/install.ps1 | iex" ;;
   *) err "unsupported OS: $(uname -s)" ;;
 esac
 case "$(uname -m)" in

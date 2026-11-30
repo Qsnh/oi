@@ -1,6 +1,6 @@
 # Installs oi from GitHub Releases on Windows.
 #
-#   irm https://github.com/egoist/oi/releases/latest/download/install.ps1 | iex
+#   irm https://oi.egoist.dev/install.ps1 | iex
 #
 # Environment:
 #   OI_VERSION      version to install, e.g. 0.2.0 (default: the latest release)
