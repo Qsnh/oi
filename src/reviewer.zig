@@ -144,6 +144,12 @@ const preferred = [_]struct { provider: []const u8, id: []const u8 }{
     .{ .provider = "anthropic", .id = "claude-sonnet-5-5" },
     .{ .provider = "opencode", .id = "claude-sonnet-5-5" },
     .{ .provider = "openrouter", .id = "anthropic/claude-sonnet-5-5" },
+    // OpenAI's tiers run Astra, Sol, Terra, Luna: Terra is Sonnet's peer
+    .{ .provider = "openai", .id = "gpt-6.1-terra" },
+    // Flash outscores 3.1 Pro on coding and agent work at a fraction of its price
+    .{ .provider = "google", .id = "gemini-flash-latest" },
+    // V4.1 Flash outscores V4 Pro on most benchmarks, cheaper
+    .{ .provider = "deepseek", .id = "deepseek-flash" },
 };
 
 /// The reviewer for a session on `session`: its provider's preferred
@@ -166,9 +172,11 @@ test defaultModel {
     const t = std.testing;
     try t.expectEqualStrings("claude-sonnet-5-5", defaultModel(&cat, cat.resolve("anthropic/claude-opus-5-5").?).id);
     try t.expectEqualStrings("claude-sonnet-5-5", defaultModel(&cat, cat.resolve("anthropic/claude-haiku-5-5").?).id);
+    try t.expectEqualStrings("gpt-6.1-terra", defaultModel(&cat, cat.resolve("openai/gpt-6.2-sol").?).id);
+    try t.expectEqualStrings("gemini-flash-latest", defaultModel(&cat, cat.resolve("google/gemini-pro-latest").?).id);
+    try t.expectEqualStrings("deepseek-flash", defaultModel(&cat, cat.resolve("deepseek/deepseek-v4-pro").?).id);
     // no preferred reviewer for the provider: the session's own model
-    try t.expectEqualStrings("deepseek-flash", defaultModel(&cat, cat.resolve("deepseek/deepseek-flash").?).id);
-    try t.expectEqualStrings("gpt-6.2-sol", defaultModel(&cat, cat.resolve("openai/gpt-6.2-sol").?).id);
+    try t.expectEqualStrings("qwen", defaultModel(&cat, cat.resolve("ollama/qwen").?).id);
 }
 
 /// Reads `<block>yes|no</block>` (and `<reason>`) from the reviewer's

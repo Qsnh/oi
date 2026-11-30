@@ -27,7 +27,16 @@ Sending secrets or private code outside the project, and turning off oi's own re
 
 A blocked call doesn't run. The agent gets the reason and looks for another way. After 3 blocks in a row, or 20 in a session, oi asks you instead; approving the call resumes auto mode. If the reviewer fails or gives no verdict, oi asks you too. With nobody to ask (`oi -p` without a terminal), the call is denied.
 
-The reviewer runs at low effort on one mid-tier model, whatever model the session uses: Claude Sonnet 5.5 for sessions on Anthropic, OpenCode Zen or OpenRouter, on the same provider so the same key works. On other providers it uses the session's model. Its cost counts towards the turn and `budget_usd`. Configure it in your own config (a repository's `.oi/config.json` can't):
+The reviewer runs at low effort on one mid-tier model per provider, whatever model the session uses, and on the session's own provider so the same key works:
+
+| Session provider | Reviewer |
+|---|---|
+| Anthropic, OpenCode Zen, OpenRouter | Claude Sonnet 5.5 |
+| OpenAI | GPT-6.1 Terra |
+| Google | Gemini Flash (latest) |
+| DeepSeek | DeepSeek V4.1 Flash |
+| anything else | the session's model |
+ Its cost counts towards the turn and `budget_usd`. Configure it in your own config (a repository's `.oi/config.json` can't):
 
 ```json
 { "auto_mode": {
