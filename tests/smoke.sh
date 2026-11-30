@@ -19,7 +19,7 @@ cat > "$T/s.jsonl" <<'S'
 {"tool":"read","input":{"path":"hello.txt"}}
 {"text":"Done."}
 S
-out=$(cd "$T/w" && OI_MOCK_SCRIPT="$N/s.jsonl" "$OI" -y -p "smoke" 2>&1) || { echo "$out"; exit 1; }
+out=$(cd "$T/w" && OI_MOCK_SCRIPT="$N/s.jsonl" "$OI" --yolo -p "smoke" 2>&1) || { echo "$out"; exit 1; }
 grep -q "shell-42" <<<"$out" || { echo "$out"; echo "shell tool failed"; exit 1; }
 grep -q "hello from oi" <<<"$out" || { echo "$out"; echo "read/write failed"; exit 1; }
 "$OI" sessions >/dev/null
