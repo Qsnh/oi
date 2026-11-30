@@ -75,7 +75,7 @@ SPORT=$((40000 + RANDOM % 20000)); SLOG="$T/sub.log"; SKC="$T/sub-keychain.json"
 python3 -I "$ROOT/tests/fixtures/fake_subscription.py" $SPORT "$SLOG" 2>/dev/null & SFAKE=$!
 for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$SPORT/" 2>/dev/null && break; sleep 0.1; done
 cat > "$WS/.oi/config.json" <<EOF
-{"providers": {"codex": {"base_url": "http://127.0.0.1:$SPORT/backend-api/codex"}, "grok": {"base_url": "http://127.0.0.1:$SPORT/grok/v1"}}}
+{"titles": false, "providers": {"codex": {"base_url": "http://127.0.0.1:$SPORT/backend-api/codex"}, "grok": {"base_url": "http://127.0.0.1:$SPORT/grok/v1"}}}
 EOF
 srun() { (cd "$WS" && OI_KEYCHAIN_FILE="$SKC" OI_CODEX_ISSUER="http://127.0.0.1:$SPORT" OI_GROK_ISSUER="http://127.0.0.1:$SPORT" OI_NO_BROWSER=1 OI_DB="$T/sub.db" timeout 60 "$OI" "$@"); }
 grants() { grep -c "^token $1 grant=refresh_token" "$SLOG"; }
@@ -128,8 +128,9 @@ WA="$T/wa"; mkdir -p "$WA/.oi"; echo hello > "$WA/data.txt"
 APORT=$((40000 + RANDOM % 20000))
 python3 -I "$ROOT/tests/fixtures/fake_llm.py" $APORT "$T/fake.log" 2>/dev/null & FAKE=$!
 for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$APORT/" 2>/dev/null && break; sleep 0.1; done
+# no title requests: these checks count the requests the stand-in sees
 cat > "$WA/.oi/config.json" <<EOF
-{"providers": {
+{"titles": false, "providers": {
  "fr": {"api":"openai-responses","base_url":"http://127.0.0.1:$APORT/v1","api_key":{"env":"FAKE_KEY"},"models":{"gpt-x":{"reasoning":true,"cost":{"input":1,"output":8}}}},
  "fc": {"api":"openai-completions","base_url":"http://127.0.0.1:$APORT/v1","api_key":{"env":"FAKE_KEY"},"models":{"chat-x":{"reasoning":true}}},
  "fg": {"api":"google-generative-ai","base_url":"http://127.0.0.1:$APORT/v1beta","api_key":{"env":"FAKE_KEY"},"models":{"gem-x":{"reasoning":true}}},
