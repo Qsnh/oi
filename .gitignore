@@ -11,3 +11,6 @@
 
 # website
 node_modules/
+
+# local agent worktrees
+.claude/worktrees/
