@@ -241,6 +241,7 @@ pub fn run(k: *Kernel, opts: Options) u8 {
     const tracker = k.subscribe(.init(&srv, Server.track));
     defer k.unsubscribe(tracker);
     defer k.asker = null;
+    k.refreshCatalogInBackground();
     var acceptor = io.concurrent(acceptLoop, .{ &srv, &listener }) catch {
         std.debug.print("oi serve: cannot start the accept loop\n", .{});
         return 1;
@@ -402,6 +403,7 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
             cmd.result = try std.fmt.allocPrint(gpa, "{{\"path\":{f}}}", .{json.fmtString(cmd.arg)});
         },
         .models => {
+            k.refreshCatalogInBackground();
             if (srv.opts.models) |f| {
                 cmd.result = try gpa.dupe(u8, try f(k, a));
                 return false;

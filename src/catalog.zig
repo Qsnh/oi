@@ -2,8 +2,10 @@
 //!   1. a built-in snapshot (works offline, covers the main providers);
 //!   2. oi's catalog (https://oi.egoist.dev/v1/models.json, built from
 //!      models.dev by website/scripts/models.ts), cached at
-//!      ~/.cache/oi/catalog.json (`oi models --refresh`, or fetched on first
-//!      use of an unknown model);
+//!      ~/.cache/oi/catalog.json. Interactive sessions, `oi rpc` and
+//!      `oi serve` revalidate it in the background at launch and when a
+//!      model list is shown, at most every `fresh_s` (ETag, so usually a
+//!      304); `oi models --refresh` and an unknown model fetch it at once;
 //!   3. user `providers` in config.json (custom/self-hosted endpoints).
 //! All three share one shape, config.json's `providers`:
 //!   {"<provider>": {"name", "api", "base_url", "env": [...], "models": {
@@ -337,9 +339,9 @@ pub const Catalog = struct {
         }
     }
 
-    /// Merges oi's cached catalog if present.
-    pub fn loadCache(cat: *Catalog, a: Allocator, io: Io, env: *const std.process.Environ.Map) void {
-        if (cat.loaded) return;
+    /// Merges oi's cached catalog if present (again, with `force`).
+    pub fn loadCache(cat: *Catalog, a: Allocator, io: Io, env: *const std.process.Environ.Map, force: bool) void {
+        if (cat.loaded and !force) return;
         var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer scratch.deinit();
         const p = cachePath(scratch.allocator(), env) catch return;
@@ -463,23 +465,103 @@ pub fn cacheAgeSeconds(a: Allocator, io: Io, env: *const std.process.Environ.Map
     return @divTrunc(now.toSeconds() - st.mtime.toSeconds(), 1);
 }
 
+/// How long a downloaded catalog counts as current. Past that, a launch or
+/// an opened model picker revalidates it in the background (oi's catalog
+/// answers 304 when it hasn't changed).
+pub const fresh_s: i64 = 60 * 60;
+
+/// When and with which ETag the cache was last confirmed current.
+fn metaPath(a: Allocator, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
+    return util.join(a, &.{ try util.cacheHome(a, env), "catalog.meta.json" });
+}
+
+pub const Meta = struct {
+    etag: []const u8 = "",
+    /// Unix seconds; 0 when the cache is missing.
+    checked: i64 = 0,
+};
+
+/// The cache's metadata: a zero `checked` when there's no cached catalog.
+pub fn readMeta(a: Allocator, io: Io, env: *const std.process.Environ.Map) Meta {
+    const cache = cachePath(a, env) catch return .{};
+    if (!util.exists(io, cache)) return .{};
+    const mp = metaPath(a, env) catch return .{};
+    const v = json.parseOrNull(a, util.readFile(a, io, mp, 64 << 10) orelse return .{}) orelse return .{};
+    const checked = json.get(v, "checked") orelse return .{};
+    return .{ .etag = json.str(v, "etag"), .checked = if (checked == .integer) checked.integer else 0 };
+}
+
+fn writeMeta(a: Allocator, io: Io, env: *const std.process.Environ.Map, m: Meta) void {
+    const mp = metaPath(a, env) catch return;
+    const text = std.fmt.allocPrint(a, "{{\"etag\":{f},\"checked\":{d}}}\n", .{ json.fmtString(m.etag), m.checked }) catch return;
+    util.writeFile(io, mp, text) catch {};
+}
+
+/// Seconds until the cache wants revalidating; 0 when it's due now.
+pub fn dueIn(a: Allocator, io: Io, env: *const std.process.Environ.Map) i64 {
+    const m = readMeta(a, io, env);
+    if (m.checked == 0) return 0;
+    return @max(0, m.checked + fresh_s - Io.Clock.real.now(io).toSeconds());
+}
+
 pub const RefreshError = error{ Offline, FetchFailed, InvalidRegistry, WriteFailed, OutOfMemory };
 
-/// Downloads oi's catalog (OI_MODELS_URL overrides) into the cache and merges it.
-pub fn refresh(k: *Kernel) RefreshError!void {
+pub const Downloaded = enum { updated, unchanged };
+
+/// Downloads oi's catalog (OI_MODELS_URL overrides) into the cache when it
+/// changed. With `revalidate`, a cached catalog's ETag goes along and a 304
+/// keeps it. Touches nothing in the kernel but its HTTP client, so it runs
+/// on a job; the caller merges the new cache on the main thread.
+pub fn download(k: *Kernel, a: Allocator, revalidate: bool) RefreshError!Downloaded {
     if (util.getenv(k.env, "OI_OFFLINE").len > 0) return error.Offline;
-    const a = k.arena.allocator();
-    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
-    defer scratch.deinit();
     var url = util.getenv(k.env, "OI_MODELS_URL");
     if (url.len == 0) url = catalog_url;
-    const data = transport.get(k, scratch.allocator(), url, 30) catch return error.FetchFailed;
-    // the catalog copies what it keeps: the parse goes with `scratch`
-    const v = json.parseOrNull(scratch.allocator(), data) orelse return error.InvalidRegistry;
-    const p = try cachePath(scratch.allocator(), k.env);
-    util.writeFile(k.io, p, data) catch return error.WriteFailed;
-    try k.catalog.merge(a, v);
-    k.catalog.loaded = true;
+    const cache = try cachePath(a, k.env);
+    const meta = readMeta(a, k.io, k.env);
+    const conditional = [_]transport.Header{.{ .name = "if-none-match", .value = meta.etag }};
+    const headers: []const transport.Header = if (revalidate and meta.etag.len > 0) &conditional else &.{};
+    var res: transport.Fetched = undefined;
+    var hops: u8 = 0;
+    while (true) : (hops += 1) {
+        res = transport.fetch(k, a, .{ .url = url, .headers = headers, .max_bytes = 64 << 20 }) catch return error.FetchFailed;
+        if (res.status < 300 or res.status >= 400 or res.status == 304) break;
+        if (hops == 3 or !(std.mem.startsWith(u8, res.location, "https://") or std.mem.startsWith(u8, res.location, "http://"))) return error.FetchFailed;
+        url = res.location;
+    }
+    const now = Io.Clock.real.now(k.io).toSeconds();
+    if (res.status == 304 and headers.len > 0) {
+        writeMeta(a, k.io, k.env, .{ .etag = meta.etag, .checked = now });
+        return .unchanged;
+    }
+    if (res.status != 200 or res.truncated) return error.FetchFailed;
+    const v = json.parseOrNull(a, res.body) orelse return error.InvalidRegistry;
+    if (v != .object or v.object.count() == 0) return error.InvalidRegistry;
+    // written aside and renamed in, so a cancelled or concurrent download
+    // never leaves half a catalog behind
+    var rnd: [8]u8 = undefined;
+    k.io.random(&rnd);
+    const tmp = try std.fmt.allocPrint(a, "{s}.{x}.tmp", .{ cache, rnd });
+    const cwd = Io.Dir.cwd();
+    util.writeFile(k.io, tmp, res.body) catch return error.WriteFailed;
+    cwd.rename(tmp, cwd, cache, k.io) catch {
+        cwd.deleteFile(k.io, tmp) catch {};
+        return error.WriteFailed;
+    };
+    writeMeta(a, k.io, k.env, .{ .etag = res.etag, .checked = now });
+    // the models.dev registry oi cached before it had its own catalog
+    if (util.cacheHome(a, k.env)) |home| {
+        if (util.join(a, &.{ home, "models.json" })) |old| cwd.deleteFile(k.io, old) catch {} else |_| {}
+    } else |_| {}
+    return .updated;
+}
+
+/// Downloads oi's catalog now and merges it (`oi models --refresh`, an
+/// unknown model). Blocking: the main thread.
+pub fn refresh(k: *Kernel) RefreshError!void {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    _ = try download(k, scratch.allocator(), false);
+    k.reloadCatalog();
 }
 
 const builtin_snapshot =

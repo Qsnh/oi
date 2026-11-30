@@ -336,6 +336,7 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
     }
 
     update.inBackground(arena, io, env, &k.cfg);
+    k.refreshCatalogInBackground();
     var session: repl.Session = .{ .k = k };
     defer session.deinit();
     session.setSid(sid);

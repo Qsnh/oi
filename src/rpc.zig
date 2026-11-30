@@ -150,6 +150,7 @@ pub fn serve(k: *Kernel) u8 {
     k.asker = .init(&r, ask, dismiss);
     defer k.asker = null;
 
+    k.refreshCatalogInBackground();
     var reader = k.io.concurrent(readLoop, .{&r}) catch {
         std.debug.print("oi rpc: cannot start the stdin reader\n", .{});
         return 1;
@@ -433,6 +434,7 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
             }
         },
         .@"_oi/models" => {
+            k.refreshCatalogInBackground();
             var b: std.ArrayList(u8) = .empty;
             try b.print(a, "{{\"current\":{f},\"models\":[", .{json.fmtString(k.cfg.model)});
             var n: usize = 0;

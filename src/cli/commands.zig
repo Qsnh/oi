@@ -406,7 +406,8 @@ pub fn models(c: Ctx) !u8 {
             all = true;
         } else query = try std.ascii.allocLowerString(c.arena, a);
     }
-    if (refresh or (!k.catalog.loaded and query.len > 0)) {
+    // no cache yet: the full list is what `oi models` is for
+    if (refresh or !k.catalog.loaded) {
         if (oi.catalog.refresh(k)) |_| {
             if (refresh) std.debug.print("refreshed the model catalog → {s}\n", .{try oi.catalog.cachePath(c.arena, k.env)});
         } else |e| {

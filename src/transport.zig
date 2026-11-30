@@ -119,7 +119,7 @@ fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header,
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
-        .zstd => try a.alloc(u8, std.compress.zstd.default_window_len),
+        .zstd => try a.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
         .deflate, .gzip => try a.alloc(u8, std.compress.flate.max_window_len),
         .compress => return error.UnsupportedCompressionMethod,
     };
@@ -177,6 +177,8 @@ pub const Fetched = struct {
     content_type_raw: []const u8 = "",
     /// Location of a 3xx response (unresolved).
     location: []const u8 = "",
+    /// The ETag validator, for a later If-None-Match.
+    etag: []const u8 = "",
     body: []const u8 = "",
     truncated: bool = false,
 };
@@ -207,6 +209,9 @@ pub fn fetch(k: *Kernel, a: Allocator, opts: FetchOptions) !Fetched {
         .extra_headers = extra.items,
     });
     defer req.deinit();
+    // the header above offers zstd (Cloudflare prefers it); the client
+    // rejects any encoding not enabled here
+    req.accept_encoding[@backingInt(http.ContentEncoding.zstd)] = true;
     if (opts.body) |body| {
         req.transfer_encoding = .{ .content_length = body.len };
         var bw = try req.sendBodyUnflushed(&.{});
@@ -224,11 +229,16 @@ pub fn fetch(k: *Kernel, a: Allocator, opts: FetchOptions) !Fetched {
         out.content_type = try std.ascii.allocLowerString(a, util.trimSpace(ct[0..semi]));
     }
     if (response.head.location) |loc| out.location = try a.dupe(u8, loc);
+    // head strings die once the body is read
+    var hit = response.head.iterateHeaders();
+    while (hit.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "etag")) {
+        out.etag = try a.dupe(u8, util.trimSpace(h.value));
+    };
     if (out.status >= 300 and out.status < 400) return out;
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
-        .zstd => try a.alloc(u8, std.compress.zstd.default_window_len),
+        .zstd => try a.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
         .deflate, .gzip => try a.alloc(u8, std.compress.flate.max_window_len),
         .compress => return error.UnsupportedCompressionMethod,
     };

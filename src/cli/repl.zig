@@ -594,6 +594,7 @@ pub const Session = struct {
 fn providerChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![]Choice {
     _ = query;
     const k = s.k;
+    k.refreshCatalogInBackground();
     const keyed = s.keychainCached();
     const Row = struct { p: *oi.catalog.Provider, st: commands.ProviderStatus };
     var rows: std.ArrayList(Row) = .empty;
@@ -663,6 +664,7 @@ fn logoutChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![
 
 fn modelChoices(s: *Session, a: Allocator, query: []const u8) Allocator.Error![]Choice {
     const k = s.k;
+    k.refreshCatalogInBackground();
     const rows = try commands.modelRows(k, a, "", query.len > 0, s.keychainCached());
     var out: std.ArrayList(Choice) = .empty;
     var cur: ?usize = null;

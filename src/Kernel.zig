@@ -24,7 +24,8 @@ const dispatch = @import("dispatch.zig");
 const gate = @import("gate.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const Model = @import("catalog.zig").Model;
-const refreshCatalog = @import("catalog.zig").refresh;
+const catalog_mod = @import("catalog.zig");
+const refreshCatalog = catalog_mod.refresh;
 const SecretSet = @import("secrets.zig").Set;
 const secretsFromEnv = @import("secrets.zig").fromEnv;
 const scrubbedEnv = @import("secrets.zig").scrubbedEnv;
@@ -94,6 +95,10 @@ queue: Queue = .{},
 /// Jobs started and not yet reaped by the pump.
 inflight: usize = 0,
 jobs: Io.Group = .init,
+/// A background catalog download is running (main thread).
+catalog_refreshing: bool = false,
+/// Unix seconds before which `refreshCatalogInBackground` doesn't look again.
+catalog_next_check: i64 = 0,
 /// Called while a turn waits on the model or tools, so an interactive
 /// client on the main thread can read keys and redraw. It must not call
 /// back into the kernel.
@@ -407,7 +412,7 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
     } else |_| {}
 
     k.catalog.init(a);
-    k.catalog.loadCache(a, io, env);
+    k.catalog.loadCache(a, io, env, false);
     @import("subscription.zig").loadModels(&k.catalog, a, io, env);
     k.catalog.applyBaseUrlEnv(a, env) catch {};
     if (cfg.providers) |p| {
@@ -482,6 +487,66 @@ pub fn close(k: *Kernel) void {
 pub fn isOiBinary(path: []const u8) bool {
     const base = util.basename(path);
     return std.mem.eql(u8, base, "oi") or std.mem.startsWith(u8, base, "oi-") or std.mem.startsWith(u8, base, "oi.");
+}
+
+/// Merges oi's cached catalog again, then re-applies the layers above it:
+/// subscription model lists, base-URL variables and config providers.
+pub fn reloadCatalog(k: *Kernel) void {
+    const a = k.arena.allocator();
+    k.catalog.loadCache(a, k.io, k.env, true);
+    @import("subscription.zig").loadModels(&k.catalog, a, k.io, k.env);
+    k.catalog.applyBaseUrlEnv(a, k.env) catch {};
+    if (k.cfg.providers) |p| {
+        var d: Diagnostic = .{};
+        k.catalog.applyConfig(a, p, &d) catch {};
+    }
+}
+
+/// Revalidates oi's catalog in the background when it's missing or older
+/// than `catalog.fresh_s`, and merges a new one on the main thread when it
+/// arrives. Never blocks; cheap enough to call whenever a model list is
+/// about to be shown. Main thread.
+pub fn refreshCatalogInBackground(k: *Kernel) void {
+    if (k.catalog_refreshing or k.mock != null) return;
+    const now = Io.Clock.real.now(k.io).toSeconds();
+    if (now < k.catalog_next_check) return;
+    if (util.getenv(k.env, "OI_OFFLINE").len > 0) {
+        k.catalog_next_check = std.math.maxInt(i64);
+        return;
+    }
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const due = catalog_mod.dueIn(scratch.allocator(), k.io, k.env);
+    if (due > 0) {
+        k.catalog_next_check = now + due;
+        return;
+    }
+    k.catalog_refreshing = true;
+    // not counted in `inflight`: nothing waits on it
+    k.jobs.concurrent(k.io, catalogJob, .{k}) catch {
+        k.catalog_refreshing = false;
+        k.catalog_next_check = now + catalog_retry_s;
+    };
+}
+
+/// After a failed download, the next attempt waits this long.
+const catalog_retry_s = 5 * 60;
+
+fn catalogJob(k: *Kernel) void {
+    var arena: std.heap.ArenaAllocator = .init(k.gpa);
+    defer arena.deinit();
+    const r: Result = if (catalog_mod.download(k, arena.allocator(), true)) |d|
+        .{ .ok = true, .text = @tagName(d) }
+    else |e|
+        .{ .ok = false, .text = @errorName(e) };
+    k.complete(.init(k, catalogDone), r);
+}
+
+fn catalogDone(k: *Kernel, _: *Kernel, r: Result) void {
+    k.catalog_refreshing = false;
+    const now = Io.Clock.real.now(k.io).toSeconds();
+    k.catalog_next_check = now + if (r.ok) catalog_mod.fresh_s else catalog_retry_s;
+    if (r.ok and std.mem.eql(u8, r.text, "updated")) k.reloadCatalog();
 }
 
 /// Switches the model the loop talks to. An unknown ref triggers a one-time

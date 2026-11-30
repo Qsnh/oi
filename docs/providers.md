@@ -2,7 +2,7 @@
 
 Models are named `provider/model`, such as `anthropic/claude-opus-5-5` or `openai/gpt-6.2-sol`. A bare model id resolves to its first-party provider. Run `oi models [query]` to search the catalog.
 
-Anthropic, OpenAI, Google, DeepSeek, OpenCode Zen, OpenRouter, Ollama and LM Studio are built in and work offline. Every other provider on [models.dev](https://models.dev) works too, through oi's catalog at `https://oi.egoist.dev/v1/models.json`: models.dev's providers and models, with the API oi speaks to each and its fast tier. oi fetches it when needed and caches it. `oi models --refresh` updates the cache, `OI_MODELS_URL` points it elsewhere, and `OI_OFFLINE=1` turns fetching off. Providers that need an account-specific URL (Azure, Bedrock, Vertex, Cloudflare) aren't in the catalog: add them as custom providers.
+Anthropic, OpenAI, Google, DeepSeek, OpenCode Zen, OpenRouter, Ollama and LM Studio are built in and work offline. Every other provider on [models.dev](https://models.dev) works too, through oi's catalog at `https://oi.egoist.dev/v1/models.json`: models.dev's providers and models, with the API oi speaks to each and its fast tier. oi caches it and keeps it current in the background: an interactive session, `oi rpc` or `oi serve` checks for a new one at launch and when you open a model list, at most once an hour, without waiting for it. `oi models --refresh` updates the cache right away, `OI_MODELS_URL` points it elsewhere, and `OI_OFFLINE=1` turns fetching off. Providers that need an account-specific URL (Azure, Bedrock, Vertex, Cloudflare) aren't in the catalog: add them as custom providers.
 
 ## API keys
 
