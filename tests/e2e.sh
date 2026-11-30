@@ -431,7 +431,7 @@ mock sa5 <<'EOF'
 {"text":"noted"}
 EOF
 SCRIPT=sa5; out=$(run "$W" -y -p "tiny" 2>&1)
-check "profile from .oi/agents; step budget ends with a report" 'grep -q "tiny: tiny budget" "$T/sa5.rec" && sq "select payload from events where kind='"'"'tool_result'"'"' and payload like '"'"'%partial report%'"'"'" | grep -q "max_steps"' "$out"
+check "profile from .oi/agents; step budget ends with a report" 'grep -q "tiny: tiny budget" "$T/sa5.rec" && sq "select payload from events where kind='"'"'tool_result'"'"' and CAST(payload AS TEXT) like '"'"'%partial report%'"'"'" | grep -q "max_steps"' "$out"
 check "the profile body reaches the child" 'sed -n 2p "$T/sa5.rec" | grep -q "agent-profile name=\\\\\"tiny\\\\\""'
 
 WG="$T/wgit"; mkdir -p "$WG" && (cd "$WG" && git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init)
@@ -782,7 +782,7 @@ mock r1 <<'EOF'
 {"text":"Done."}
 EOF
 SCRIPT=r1; out=$(run "$W" -y -p "change files for rewind" 2>&1)
-RSID=$(sqlite3 "$OI_DB" "select session_id from events where kind='user' and payload like '%change files for rewind%' limit 1")
+RSID=$(sqlite3 "$OI_DB" "select session_id from events where kind='user' and CAST(payload AS TEXT) like '%change files for rewind%' limit 1")
 UEV=$(sqlite3 "$OI_DB" "select id from events where session_id='$RSID' and kind='user' limit 1")
 TEV=$(sqlite3 "$OI_DB" "select id from events where session_id='$RSID' and kind='tool_result' order by id desc limit 1")
 TPAY=$(sqlite3 "$OI_DB" "select payload from events where id='$TEV'")
