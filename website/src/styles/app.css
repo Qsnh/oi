@@ -140,6 +140,14 @@ body {
   letter-spacing: -0.035em;
 }
 
+.lede {
+  max-width: 28rem;
+  margin-top: 1.5rem;
+  font-size: clamp(1rem, 1.25vw, 1.1875rem);
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 .meta {
   display: flex;
   flex-wrap: wrap;
@@ -172,6 +180,9 @@ body {
   }
   .pitch > :nth-child(3) {
     animation-delay: 0.2s;
+  }
+  .pitch > :nth-child(4) {
+    animation-delay: 0.3s;
   }
 }
 @keyframes rise {

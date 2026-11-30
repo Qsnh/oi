@@ -11,10 +11,13 @@ function Home() {
       <Mark class="monolith" title="oi" />
       <section class="pitch">
         <h1>
-          Any model.
+          Any model,
           <br />
-          One binary.
+          one tiny binary.
         </h1>
+        <p class="lede">
+          A terminal coding agent. Every command sandboxed, every edit rewindable.
+        </p>
         <Install />
         <p class="meta">
           <span>{site.version}</span>
