@@ -8,7 +8,7 @@
 
 ## Built-in commands
 
-- `/compact [focus]` summarizes the conversation now. It also happens automatically at `compact_threshold`.
+- `/compact [focus]` summarizes the conversation now. It also happens automatically when the context fills up (see [Context](tools.md#context)).
 - `/mcp__server__prompt args` runs an MCP prompt.
 
 ## Custom commands

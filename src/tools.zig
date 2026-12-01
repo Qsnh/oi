@@ -41,8 +41,13 @@ pub const Output = struct {
     }
 };
 
+/// The most tool output that goes back to the model whole (bytes); a
+/// longer result is saved to a file and previewed (spill.zig).
 pub const max_output = 30_000;
 pub const read_default_limit = 2000;
+/// A read returns whole lines up to about this many bytes, then says where
+/// to continue (so a read is never cut in the middle afterwards).
+const read_budget = max_output - 1024;
 
 /// Turn-1 core tools, in this order (the tool list is the front of the
 /// cached prefix and must not change mid-session).
@@ -95,16 +100,15 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
         if (line_no < offset) continue;
         if (shown >= limit) break;
         const line = std.mem.trimEnd(u8, raw, "\r");
-        if (line.len > 2000) {
-            out.print(a, "{d: >6}\t{s}… [line truncated]\n", .{ line_no, util.cutUtf8(line, 2000) }) catch break;
-        } else {
-            out.print(a, "{d: >6}\t{s}\n", .{ line_no, line }) catch break;
-        }
+        const cut = line.len > 2000;
+        const shown_line = if (cut) util.cutUtf8(line, 2000) else line;
+        // whole lines within the budget (the first one always)
+        if (shown > 0 and out.items.len + shown_line.len + 32 > read_budget) break;
+        out.print(a, "{d: >6}\t{s}{s}\n", .{ line_no, shown_line, if (cut) "… [line truncated]" else "" }) catch break;
         shown += 1;
-        if (out.items.len > max_output * 2) break;
     }
     if (total > offset - 1 + shown) {
-        out.print(a, "[showing lines {d}-{d} of {d}; use offset to read more]\n", .{ offset, offset + shown -| 1, total }) catch {};
+        out.print(a, "[showing lines {d}-{d} of {d}; continue with offset={d}]\n", .{ offset, offset + shown -| 1, total, offset + shown }) catch {};
     }
     if (total == 0) out.appendSlice(a, "[empty file]\n") catch {};
     return .{ .content = out.items };
@@ -209,6 +213,45 @@ pub const BashParams = struct {
     cancel: *const @import("Scope.zig").Cancel,
 };
 
+/// What a shell command printed: everything up to `half` bytes, then the
+/// most recent output (between `half` and twice that), with a count of the
+/// bytes dropped in between. A command that prints without end costs a
+/// bounded amount of memory, and its last lines (errors, exit status) are
+/// never lost.
+pub const Capture = struct {
+    head: std.ArrayList(u8) = .empty,
+    tail: std.ArrayList(u8) = .empty,
+    skipped: usize = 0,
+
+    pub const half = 2 << 20;
+
+    pub fn add(c: *Capture, a: Allocator, bytes: []const u8) void {
+        var b = bytes;
+        if (c.head.items.len < half) {
+            const n = @min(b.len, half - c.head.items.len);
+            c.head.appendSlice(a, b[0..n]) catch {};
+            b = b[n..];
+        }
+        if (b.len == 0) return;
+        c.tail.appendSlice(a, b) catch {};
+        if (c.tail.items.len > 2 * half) {
+            const drop = c.tail.items.len - half;
+            c.skipped += drop;
+            std.mem.copyForwards(u8, c.tail.items[0..half], c.tail.items[drop..]);
+            c.tail.shrinkRetainingCapacity(half);
+        }
+    }
+
+    pub fn text(c: *const Capture, a: Allocator) []const u8 {
+        if (c.tail.items.len == 0) return c.head.items;
+        if (c.skipped == 0) return std.mem.concat(a, u8, &.{ c.head.items, c.tail.items }) catch c.head.items;
+        // start the tail on a whole UTF-8 sequence
+        var t = c.tail.items;
+        while (t.len > 0 and util.isContinuation(t[0])) t = t[1..];
+        return std.fmt.allocPrint(a, "{s}\n[… {d} bytes of output not kept …]\n{s}", .{ c.head.items, c.skipped, t }) catch c.head.items;
+    }
+};
+
 /// Runs a command with stdout and stderr merged into one pipe, under a
 /// deadline; the process tree is killed on timeout or cancel.
 pub fn bash(a: Allocator, bp: BashParams) Output {
@@ -241,7 +284,7 @@ pub fn bash(a: Allocator, bp: BashParams) Output {
     const n_streams = if (merged) 1 else 2;
     const streams: [n_streams]Io.File = if (merged) .{ends[0]} else .{ child.stdout.?, child.stderr.? };
 
-    var out: std.ArrayList(u8) = .empty;
+    var out: Capture = .{};
     var timed_out = false;
     var cancelled = false;
     const deadline = util.monoMs(io) + bp.timeout_ms;
@@ -260,8 +303,7 @@ pub fn bash(a: Allocator, bp: BashParams) Output {
         };
         for (0..n_streams) |i| {
             const r = mr.reader(i);
-            const got = r.buffered();
-            if (out.items.len < max_output * 4) out.appendSlice(a, got[0..@min(got.len, max_output * 4 - out.items.len)]) catch {};
+            out.add(a, r.buffered());
             r.tossBuffered();
         }
         if (done) break;
@@ -277,7 +319,8 @@ pub fn bash(a: Allocator, bp: BashParams) Output {
     if (timed_out or cancelled) platform.killTree(a, io, &child);
     const term = child.wait(io) catch null;
 
-    const text = util.truncateMiddle(a, out.items, max_output) catch out.items;
+    // the whole capture: dispatch saves what is too long for the model
+    const text = out.text(a);
     if (timed_out) return Output.err(a, "{s}\n[timed out after {d} ms; process group killed]", .{ text, bp.timeout_ms });
     if (cancelled) return Output.err(a, "{s}\n[cancelled]", .{text});
     const code: i32 = if (term) |t| switch (t) {
@@ -311,4 +354,49 @@ test "read, write, edit" {
     try std.testing.expect(miss.is_error);
     const ls = read(a, e, try json.parse(a, "{\"path\":\".\"}"));
     try std.testing.expectEqualStrings("d/\n", ls.content);
+}
+
+test Capture {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Capture = .{};
+    c.add(a, "hello ");
+    c.add(a, "world");
+    try std.testing.expectEqualStrings("hello world", c.text(a));
+    // past twice the limit: the start, then the most recent output
+    const chunk: [Capture.half]u8 = @splat('x');
+    var big: Capture = .{};
+    big.add(a, "BEGIN");
+    for (0..4) |_| big.add(a, &chunk);
+    big.add(a, "END");
+    const t = big.text(a);
+    try std.testing.expect(std.mem.startsWith(u8, t, "BEGIN"));
+    try std.testing.expect(std.mem.endsWith(u8, t, "END"));
+    try std.testing.expect(std.mem.find(u8, t, "bytes of output not kept") != null);
+    try std.testing.expect(t.len <= 3 * Capture.half + 100);
+}
+
+test "read stays within its budget" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    const e: Env = .{ .io = io, .env = &env, .cwd = cwd };
+    var body: std.ArrayList(u8) = .empty;
+    for (0..1500) |i| try body.print(a, "{d} {s}\n", .{ i, "abcdefghijklmnopqrstuvwxyz0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = body.items });
+    const r = read(a, e, try json.parse(a, "{\"path\":\"big.txt\"}"));
+    try std.testing.expect(r.content.len <= max_output);
+    const footer = r.content[std.mem.findLast(u8, r.content[0 .. r.content.len - 1], "\n").? + 1 ..];
+    try std.testing.expect(std.mem.startsWith(u8, footer, "[showing lines 1-"));
+    // the next read starts where this one stopped
+    const shown = std.mem.countScalar(u8, r.content, '\n') - 1;
+    try std.testing.expect(std.mem.find(u8, footer, try std.fmt.allocPrint(a, "continue with offset={d}]", .{shown + 1})) != null);
 }

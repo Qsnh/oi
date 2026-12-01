@@ -30,7 +30,7 @@ For the dev server, run `oi serve --port 4096` (or set `OI_SERVE_URL`) and open 
 
 The end-to-end suite also needs `python3`, `curl`, `sqlite3` and a C compiler. It runs against a scripted mock provider (`OI_MOCK_SCRIPT`, with requests recorded to `OI_MOCK_RECORD`), a local stand-in for all four LLM APIs, fake MCP servers, and the terminal UI driven through a pty.
 
-A mock script line with `"agent": "<profile>"` answers that sub-agent, and `"delay_ms"` delays the response, so parallel sub-agents finish in a known order.
+A mock script line with `"agent": "<profile>"` answers that sub-agent, and `"delay_ms"` delays the response, so parallel sub-agents finish in a known order. `{"error": "...", "status": 400}` makes the request fail with that error (for example a context overflow).
 
 ## Releases
 

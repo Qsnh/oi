@@ -25,6 +25,7 @@ const replay = @import("replay.zig");
 const secrets = @import("secrets.zig");
 const subagent = @import("subagent.zig");
 const reviewer = @import("reviewer.zig");
+const spill = @import("spill.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
@@ -621,7 +622,18 @@ fn deliver(p: *Pending, k: *Kernel) void {
     const name = p.tool.name;
     const post = p.out;
     var content = secrets.redact(&k.secrets, sa, k.io, post.content) catch post.content;
-    content = util.truncateMiddle(sa, content, tools.max_output) catch content;
+    const s = p.dc.scope;
+    // Output too long for the model's context is saved whole; the model
+    // gets its beginning and end and the path to page through the rest.
+    // (Codemode scripts and plugins filter output themselves: they get it
+    // cut in the middle.)
+    var note: []const u8 = "";
+    if (p.dc.origin == .loop and content.len > tools.max_output) {
+        if (spill.spill(sa, k.io, k.cfg.data_dir, s.sid, p.dc.call_id, name, content)) |sp| {
+            content = sp.preview;
+            note = sp.note;
+        } else content = util.truncateMiddle(sa, content, tools.max_output) catch content;
+    } else content = util.truncateMiddle(sa, content, tools.max_output) catch content;
     // Only results headed straight back to the model are framed. Codemode
     // scripts and plugins get raw results; their own output is framed as a
     // whole when it reaches the model.
@@ -631,9 +643,10 @@ fn deliver(p: *Pending, k: *Kernel) void {
     }
     // the caller's copy: plugins get the report alone (its usage is a field)
     const for_caller = content;
+    // the harness's own note stays outside the frame
+    if (note.len > 0) content = std.mem.concat(sa, u8, &.{ content, "\n", note }) catch content;
     if (post.footer.len > 0) content = std.mem.concat(sa, u8, &.{ content, "\n", post.footer }) catch content;
     const is_error = post.is_error;
-    const s = p.dc.scope;
     k.emitFor(s, .{ .kind = .tool_result, .tool_id = p.dc.call_id, .tool_name = name, .text = content, .is_error = is_error });
     if (p.dc.origin != .loop and s.sid.len > 0) {
         // Inner calls (Codemode / plugins) are still part of the audit trail

@@ -25,6 +25,9 @@ pub const Stream = struct {
     /// Transport failure (DNS, TLS, reset, ...).
     net_err: []const u8 = "",
     cancelled: bool = false,
+    /// How long a non-2xx response asked the client to wait before trying
+    /// again (Retry-After / retry-after-ms), 0 when it did not say.
+    retry_after_ms: i64 = 0,
 
     /// Retry policy shared by all wire APIs (only before any output streamed).
     pub fn retryable(s: Stream) bool {
@@ -59,6 +62,29 @@ pub const Stream = struct {
         return std.fmt.allocPrint(a, "HTTP {d}: {s}", .{ s.status, util.firstLine(util.trimSpace(msg), 400) });
     }
 };
+
+/// A wait in milliseconds from a `retry-after-ms` header (OpenAI) or a
+/// `retry-after` header in seconds; 0 for anything else (including the
+/// HTTP-date form, which no model API sends).
+pub fn retryAfterMs(name: []const u8, value: []const u8) i64 {
+    const v = util.trimSpace(value);
+    if (std.ascii.eqlIgnoreCase(name, "retry-after-ms")) {
+        const f = std.fmt.parseFloat(f64, v) catch return 0;
+        return if (f > 0 and f < 1e9) @intFromFloat(@ceil(f)) else 0;
+    }
+    if (std.ascii.eqlIgnoreCase(name, "retry-after")) {
+        const f = std.fmt.parseFloat(f64, v) catch return 0;
+        return if (f > 0 and f < 1e6) @intFromFloat(@ceil(f * 1000)) else 0;
+    }
+    return 0;
+}
+
+test retryAfterMs {
+    try std.testing.expectEqual(@as(i64, 3000), retryAfterMs("Retry-After", " 3 "));
+    try std.testing.expectEqual(@as(i64, 250), retryAfterMs("retry-after-ms", "250"));
+    try std.testing.expectEqual(@as(i64, 0), retryAfterMs("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"));
+    try std.testing.expectEqual(@as(i64, 0), retryAfterMs("x-other", "3"));
+}
 
 /// The kernel's shared HTTP client (created on first use; thread-safe for
 /// one request per thread).
@@ -116,6 +142,16 @@ fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header,
 
     var response = try req.receiveHead(&.{});
     out.status = @backingInt(response.head.status);
+    const success = out.status >= 200 and out.status < 300;
+    // head strings die once the body is read
+    if (!success) {
+        var hit = response.head.iterateHeaders();
+        while (hit.next()) |h| {
+            const ms = retryAfterMs(h.name, h.value);
+            // retry-after-ms is the more precise of the two
+            if (ms > 0 and (out.retry_after_ms == 0 or std.ascii.eqlIgnoreCase(h.name, "retry-after-ms"))) out.retry_after_ms = ms;
+        }
+    }
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
@@ -127,7 +163,6 @@ fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header,
     var decompress: http.Decompress = undefined;
     const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
 
-    const success = out.status >= 200 and out.status < 300;
     var parser: sse.Parser = .init(a, handler);
     var raw: std.ArrayList(u8) = .empty;
     while (true) {

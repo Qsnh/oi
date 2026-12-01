@@ -5,8 +5,17 @@
 //! sub-agents) can therefore advance side by side on one kernel pump.
 //!
 //!     step ─▶ compact? ─▶ model ─▶ no tool_use ─▶ finish
-//!       ▲                   │ tool_use
-//!       └──── record ◀── tools (all calls of the turn, in parallel)
+//!       ▲         ▲         │ │ tool_use
+//!       │         └─overflow┘ │
+//!       └──── record ◀── tools (in parallel, except calls that touch
+//!                               the same file as an earlier write)
+//!
+//! Before each model call the step estimates the request's size and
+//! compacts the conversation when it would cross the compaction point
+//! (context.zig); a request the provider still rejects as too long is
+//! compacted and retried. A response cut off by the output limit is
+//! continued, and a call that keeps failing unchanged is called out and,
+//! past a limit, ends the turn.
 //!
 //! Each step rebuilds the model context from the session's event path, so
 //! rewinds, branches and resumes need no extra state. A step's arena is
@@ -30,6 +39,9 @@ const subagent = @import("subagent.zig");
 const hooks = @import("hooks.zig");
 const expand = @import("expand.zig");
 const title = @import("title.zig");
+const context = @import("context.zig");
+const config = @import("config.zig");
+const gate = @import("gate.zig");
 const TurnResult = agent.TurnResult;
 
 k: *Kernel,
@@ -47,8 +59,6 @@ res: llm.Result = .{},
 path: []const Store.Event = &.{},
 messages: json.Value = .null,
 slots: []Slot = &.{},
-/// Slots still running, plus one while dispatch is in progress.
-remaining: usize = 0,
 /// The step budget ran out: one last step to write the report, tools off.
 wrap_up: bool = false,
 done: bool = false,
@@ -69,6 +79,42 @@ user_text: []const u8 = "",
 notes: []const u8 = "",
 /// stop hooks that sent the agent back to work this turn.
 stop_continues: u8 = 0,
+/// Estimated input tokens of this step's request.
+estimate: i64 = 0,
+/// How the compaction in flight asks for its summary.
+compact_mode: agent.CompactMode = .cached,
+/// Context-overflow recoveries this turn (each compacts, then retries).
+overflows: u8 = 0,
+/// Size of the request the provider last rejected as too long (tokens,
+/// from its bytes; 0 = none): a condensed summary request stays below it.
+rejected_tokens: i64 = 0,
+/// Responses in a row cut off by the output limit.
+cutoffs: u8 = 0,
+/// The output limit for the rest of the turn (0 = the configured one):
+/// raised to the model's own after a response was cut off.
+max_tokens: u32 = 0,
+/// Reasoning effort for the rest of the turn ("" = the scope's): lowered
+/// after a response spent its whole output on reasoning.
+effort: []const u8 = "",
+/// An empty response already got a nudge this turn.
+nudged_empty: bool = false,
+/// A note for the model, recorded after this step's tool results.
+note: []const u8 = "",
+/// Calls that failed this turn, by hash of tool name and input: how many
+/// times in a row each failed unchanged.
+failures: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+/// Why the turn ends after its wrap-up step.
+wrap_reason: []const u8 = "max_steps",
+/// Calls are being started: a call that settles meanwhile only marks its
+/// slot (the starting loop picks up what it unblocked).
+dispatching: bool = false,
+
+/// Responses cut off by the output limit, in a row, before the turn stops.
+pub const max_cutoffs = 3;
+/// An identical call (same tool, same input) that failed this many times
+/// this turn gets a warning with its result; at `repeat_stop` the turn stops.
+pub const repeat_warn = 2;
+pub const repeat_stop = 4;
 
 pub const Options = struct {
     /// A new user message; null continues from the session head (after a
@@ -154,6 +200,7 @@ pub fn start(k: *Kernel, scope: *Scope, opts: Options) Error!*Turn {
 /// Frees a finished turn.
 pub fn destroy(t: *Turn) void {
     const k = t.k;
+    t.failures.deinit(k.gpa);
     t.step_arena.deinit();
     t.keep.deinit();
     k.gpa.destroy(t);
@@ -163,7 +210,7 @@ fn begin(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     const s = t.scope;
     if (s.isRoot()) k.emitFor(s, .{ .kind = .turn_start, .text = t.user_event_id });
     if (t.notes.len > 0) k.noticeFor(s, "{s}", .{t.notes});
-    if (t.compact_only != null) return t.startCompaction();
+    if (t.compact_only != null) return t.startCompaction(.cached);
     t.sessionStart();
 }
 
@@ -272,7 +319,8 @@ fn beginStep(t: *Turn) void {
         return t.finish("budget", "the cost budget (budget_usd) is used up");
     }
     if (t.step >= t.max_steps) {
-        if (s.isRoot() or t.wrap_up) return t.finish("max_steps", "");
+        if (t.wrap_up) return t.finish(t.wrap_reason, "");
+        if (s.isRoot()) return t.finish("max_steps", "");
         // A sub-agent always gets to report: one more step, tools off.
         t.wrap_up = true;
         var scratch: std.heap.ArenaAllocator = .init(k.gpa);
@@ -283,7 +331,8 @@ fn beginStep(t: *Turn) void {
     t.res = .{};
     const a = t.step_arena.allocator();
     t.path = k.store.headPath(a, s.sid) catch return t.finish("error", "session vanished");
-    if (agent.needsCompaction(k, t.path)) return t.startCompaction();
+    t.estimate = agent.estimateInput(k, a, s, t.path);
+    if (agent.needsCompaction(k, a, s, t.path, t.estimate)) return t.startCompaction(.cached);
     t.startModel();
 }
 
@@ -300,38 +349,71 @@ fn rootCost(s: *Scope) f64 {
 
 // ---- compaction ------------------------------------------------------------------
 
-fn startCompaction(t: *Turn) void {
+fn startCompaction(t: *Turn, mode: agent.CompactMode) void {
     const k = t.k;
+    const s = t.scope;
     const a = t.step_arena.allocator();
     if (t.compact_only != null) {
-        t.path = k.store.headPath(a, t.scope.sid) catch return t.finish("error", "session vanished");
+        t.path = k.store.headPath(a, s.sid) catch return t.finish("error", "session vanished");
         if (agent.buildMessages(a, t.path) catch null) |m| if (json.items(m).len == 0) {
-            k.noticeFor(t.scope, "nothing to compact yet", .{});
+            k.noticeFor(s, "nothing to compact yet", .{});
             return t.finish("end_turn", "");
         };
+        t.estimate = agent.estimateInput(k, a, s, t.path);
     }
-    const req = agent.compactionRequest(k, a, t.scope, t.path, t.compact_only orelse "") catch return if (t.compact_only != null) t.finish("error", "out of memory") else t.startModel();
+    // The cached request resends the whole history. When that and the
+    // summary would not fit the window, or the provider just refused the
+    // history as too long, summarize a condensed transcript instead.
+    var m = mode;
+    if (m == .cached and !context.fits(s.model, t.estimate + 2000, context.summary_max_tokens)) m = .condensed;
+    t.compact_mode = m;
+    // after a rejection, stay well below the size the provider refused
+    const cap = @divTrunc(t.rejected_tokens, 2);
+    const req = agent.compactionRequest(k, a, s, t.path, t.compact_only orelse "", m, t.estimate, cap) catch
+        return if (t.compact_only != null) t.finish("error", "out of memory") else t.startModel();
     if (t.compact_only != null) {
-        k.noticeFor(t.scope, "compacting the conversation", .{});
-    } else k.noticeFor(t.scope, "compacting context ({d} input tokens)", .{agent.lastInputTokens(t.path)});
+        k.noticeFor(s, "compacting the conversation", .{});
+    } else k.noticeFor(s, "compacting context (about {d} input tokens{s})", .{ t.estimate, if (m == .condensed) ", from a condensed transcript" else "" });
     llm.start(k, a, req, .{}, &t.res, .init(t, compacted));
 }
 
 fn compacted(t: *Turn, k: *Kernel, _: Kernel.Result) void {
+    const s = t.scope;
     const a = t.step_arena.allocator();
-    if (t.res.err.len > 0) {
-        k.noticeFor(t.scope, "compaction failed: {s}", .{t.res.err});
-        if (t.compact_only != null) return t.finish(if (t.scope.cancel.requested()) "cancelled" else "error", t.res.err);
-    } else {
-        const replaced = agent.lastInputTokens(t.path);
-        agent.recordCompaction(k, a, t.scope.sid, t.path, t.res) catch {};
-        t.total.addUsage(usageOf(t.res));
-        t.path = k.store.headPath(a, t.scope.sid) catch t.path;
-        if (t.compact_only != null) {
-            k.noticeFor(t.scope, "compacted ({d} input tokens summarized)", .{replaced});
-            return t.finish("compacted", "");
+    const res = t.res;
+    const summary: ?[]const u8 = if (res.err.len > 0) null else (agent.summaryText(a, res) catch null);
+    if (summary == null) {
+        if (s.cancel.requested() or std.mem.eql(u8, res.err, "cancelled")) return t.finish("cancelled", "");
+        // the history was too much for the summary request itself
+        if (res.overflow and t.compact_mode == .cached) {
+            k.noticeFor(s, "the summary request did not fit the context window either; summarizing a condensed transcript instead", .{});
+            t.rejected_tokens = context.tokensOf(res.request_bytes);
+            t.res = .{};
+            return t.startCompaction(.condensed);
         }
+        const why = if (res.err.len > 0) res.err else "the model returned no summary";
+        k.noticeFor(s, "compaction failed: {s}", .{util.firstLine(why, 300)});
+        if (t.compact_only != null) return t.finish("error", why);
+        t.res = .{};
+        return t.startModel();
     }
+    t.total.addUsage(usageOf(res));
+    // after an overflow keep as little as possible verbatim
+    const budget: i64 = if (t.overflows > 0) 0 else context.keepBudget(context.limit(k, s.model), t.estimate);
+    _ = agent.recordCompaction(k, a, s, t.path, summary.?, res, t.estimate, t.compact_mode, budget) catch |e| {
+        const why = if (e == error.OutOfMemory) "out of memory" else k.store.errmsg();
+        k.noticeFor(s, "compaction failed: {s}", .{why});
+        if (t.compact_only != null) return t.finish("error", why);
+        t.res = .{};
+        return t.startModel();
+    };
+    const replaced = t.estimate;
+    t.path = k.store.headPath(a, s.sid) catch t.path;
+    if (t.compact_only != null) {
+        k.noticeFor(s, "compacted (about {d} input tokens summarized)", .{replaced});
+        return t.finish("compacted", "");
+    }
+    t.estimate = agent.estimateInput(k, a, s, t.path);
     t.res = .{};
     t.startModel();
 }
@@ -371,13 +453,15 @@ fn sendModel(t: *Turn) void {
         .system = agent.systemPrompt(k, a, s) catch return t.finish("error", "out of memory"),
         .messages = t.messages,
         .tools = agent.activeTools(k, a, s, t.path) catch return t.finish("error", "out of memory"),
+        .max_tokens = t.max_tokens,
         .model = s.model,
-        .effort = s.effort,
+        .effort = if (t.effort.len > 0) t.effort else s.effort,
         .fast = s.fast,
         .cache_key = s.cache_key,
         .agent = s.agent,
         .session_id = s.sid,
         .cancel = &s.cancel,
+        .input_estimate = t.estimate,
     };
     llm.start(k, a, req, .{ .ctx = &t.stream_ctx, .on_text = StreamCtx.onText, .on_thinking = StreamCtx.onThinking }, &t.res, .init(t, modelDone));
 }
@@ -392,8 +476,21 @@ fn modelDone(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     const res = t.res;
     if (res.err.len > 0) {
         if (std.mem.eql(u8, res.err, "cancelled") or s.cancel.requested()) return t.finish("cancelled", "");
-        k.emitFor(s, .{ .kind = .@"error", .text = res.err, .is_error = true });
-        return t.finish("error", res.err);
+        // the provider counted more tokens than the window holds: make
+        // room and send the step again (twice at most)
+        if (res.overflow and t.overflows < 2) {
+            t.overflows += 1;
+            t.rejected_tokens = context.tokensOf(res.request_bytes);
+            k.noticeFor(s, "the request did not fit the model's context window ({s}); compacting and retrying", .{util.firstLine(res.err, 200)});
+            t.res = .{};
+            return t.startCompaction(.condensed);
+        }
+        const err = if (res.overflow)
+            std.fmt.allocPrint(t.keep.allocator(), "{s} (the conversation still does not fit after compacting: rewind, or start a new session)", .{res.err}) catch res.err
+        else
+            res.err;
+        k.emitFor(s, .{ .kind = .@"error", .text = err, .is_error = true });
+        return t.finish("error", err);
     }
     // Record the assistant turn verbatim (thinking blocks and signatures
     // included: they must be echoed back unchanged).
@@ -411,39 +508,114 @@ fn modelDone(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     if (std.mem.eql(u8, res.stop_reason, "pause_turn")) return t.nextStep();
 
     const uses = agent.toolUses(a, agent.effectiveContent(a, res.content) catch res.content) catch return t.finish("error", "out of memory");
+    const cut_off = std.mem.eql(u8, res.stop_reason, "max_tokens");
+    if (cut_off) {
+        t.cutoffs += 1;
+        t.outputCut(res, uses.len > 0);
+    } else t.cutoffs = 0;
     // after the step budget ran out, the report is the last step
     if (uses.len == 0) {
-        if (t.wrap_up) return t.finish("max_steps", "");
+        if (t.wrap_up) return t.finish(t.wrap_reason, "");
+        if (cut_off) {
+            if (t.cutoffs >= max_cutoffs or t.step + 1 >= t.max_steps) return t.finish("max_tokens", "");
+            t.flushNote();
+            return t.nextStep();
+        }
+        if (std.mem.eql(u8, res.stop_reason, "end_turn") and !hasText(res.content) and !t.nudged_empty and t.step + 1 < t.max_steps) {
+            // an empty answer is almost always a slip: ask once for more
+            t.nudged_empty = true;
+            k.noticeFor(s, "the model returned an empty response; asking it to continue", .{});
+            t.addNote("Your last response was empty. Continue with the task, or give your final answer.");
+            return t.nextStep();
+        }
         if (std.mem.eql(u8, res.stop_reason, "end_turn") and hooks.any(k, .stop) and t.stop_continues < hooks.max_stop_continues and t.step + 1 < t.max_steps) {
             return t.stopHooks(res);
         }
         return t.finish(res.stop_reason, "");
     }
 
-    // Run every tool_use in parallel; results are recorded in request order
-    // so the history is deterministic regardless of completion order.
+    // Run the calls in parallel, except that a call touching a file an
+    // earlier write in the same response changes waits for it (see
+    // Access); results are recorded in request order so the history is
+    // deterministic regardless of completion order.
     t.slots = a.alloc(Slot, uses.len) catch return t.finish("error", "out of memory");
-    t.remaining = uses.len + 1; // +1: dispatch in progress
     for (uses, t.slots) |u, *slot| {
-        slot.* = .{ .t = t, .id = json.str(u, "id"), .name = json.str(u, "name") };
+        const input = json.get(u, "input") orelse json.emptyObject();
+        slot.* = .{ .t = t, .id = json.str(u, "id"), .name = json.str(u, "name"), .input = input };
         if (res.invalid_inputs.get(slot.id)) |raw| {
-            slot.result = std.fmt.allocPrint(a, "{{\"content\":\"INVALID_JSON: the tool input could not be parsed ({d} bytes received). Re-issue the call with valid JSON.\",\"is_error\":true}}", .{raw.len}) catch "";
-            t.settleOne();
+            slot.settle(std.fmt.allocPrint(a, "{{\"content\":\"INVALID_JSON: the tool input could not be parsed ({d} bytes received). Re-issue the call with valid JSON.\",\"is_error\":true}}", .{raw.len}) catch "");
             continue;
         }
-        if (std.mem.eql(u8, res.stop_reason, "max_tokens")) {
-            slot.result = "{\"content\":\"the response hit max_tokens before this tool call was complete; it was not executed. Re-issue it.\",\"is_error\":true}";
-            t.settleOne();
+        if (cut_off) {
+            slot.settle("{\"content\":\"not executed: the response reached the output token limit before this tool call was complete. Re-issue it; split large content across several smaller calls.\",\"is_error\":true}");
             continue;
         }
         if (t.wrap_up) {
-            slot.result = "{\"content\":\"not executed: the step budget is used up. Report now without tools.\",\"is_error\":true}";
-            t.settleOne();
+            slot.settle(if (std.mem.eql(u8, t.wrap_reason, "max_steps"))
+                "{\"content\":\"not executed: the step budget is used up. Report now without tools.\",\"is_error\":true}"
+            else
+                "{\"content\":\"not executed: no more tool calls are allowed in this turn. Report now without tools.\",\"is_error\":true}");
             continue;
         }
-        dispatch.start(k, .{ .scope = s, .origin = .loop, .call_id = slot.id }, slot.name, json.get(u, "input") orelse json.emptyObject(), .init(slot, Slot.done));
+        slot.access = t.accessOf(a, slot.name, input);
     }
-    t.settleOne();
+    t.pumpTools();
+}
+
+/// A response ended at the output limit: raise the limit for the rest of
+/// the turn (once, up to the model's own), and tell the model how to go
+/// on. A response that only reasoned also gets a lower reasoning effort.
+fn outputCut(t: *Turn, res: llm.Result, had_calls: bool) void {
+    const k = t.k;
+    const s = t.scope;
+    const m = s.model;
+    const before = llm.outputLimit(k, m, t.max_tokens);
+    if (t.max_tokens == 0 and m.max_output > before) t.max_tokens = m.max_output;
+    if (had_calls) {
+        t.note = "Your previous response reached the output token limit in the middle of a tool call, so none of its tool calls ran. Re-issue them in smaller steps: split large file contents across several write or edit calls.";
+    } else if (hasText(res.content)) {
+        t.note = "Your previous response was cut off by the output token limit. Continue exactly where it stopped, without repeating what you already wrote.";
+    } else {
+        t.note = "Your previous response reached the output token limit while still reasoning, before any answer or tool call. Reason less and take one small, concrete step now.";
+        const current = if (t.effort.len > 0) t.effort else if (s.effort.len > 0) s.effort else k.cfg.effort;
+        if (m.reasoning) if (lowerEffort(current)) |e| {
+            t.effort = e;
+        };
+    }
+    k.noticeFor(s, "the response hit the output limit ({d} tokens){s}", .{
+        before, if (t.cutoffs >= max_cutoffs) "; stopping" else "; asking the model to continue",
+    });
+}
+
+/// One effort level below `e`, not below "low"; null when already there.
+fn lowerEffort(e: []const u8) ?[]const u8 {
+    const levels = config.effort_levels;
+    for (levels, 0..) |l, i| if (std.mem.eql(u8, l, e)) return if (i > 2) levels[i - 1] else null;
+    return null;
+}
+
+fn hasText(content: json.Value) bool {
+    for (json.items(content)) |blk| {
+        if (std.mem.eql(u8, json.str(blk, "type"), "text") and util.trimSpace(json.str(blk, "text")).len > 0) return true;
+    }
+    return false;
+}
+
+/// Records a note for the model as hook-style context (it reads it with
+/// the next request, after any tool results).
+fn addNote(t: *Turn, text: []const u8) void {
+    var scratch: std.heap.ArenaAllocator = .init(t.k.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const framed = std.fmt.allocPrint(a, "<harness-note>\n{s}\n</harness-note>", .{text}) catch return;
+    const payload = std.fmt.allocPrint(a, "{{\"text\":{f},\"source\":\"harness\"}}", .{json.fmtString(framed)}) catch return;
+    _ = t.k.store.append(a, t.scope.sid, "context", payload, .{}) catch {};
+}
+
+fn flushNote(t: *Turn) void {
+    if (t.note.len == 0) return;
+    t.addNote(t.note);
+    t.note = "";
 }
 
 /// stop hooks: `{continue: "..."}` sends the agent back to work with
@@ -482,20 +654,126 @@ fn stopped(t: *Turn, k: *Kernel, r: Kernel.Result) void {
     t.nextStep();
 }
 
-fn settleOne(t: *Turn) void {
-    t.remaining -= 1;
-    if (t.remaining == 0) t.toolsDone();
+/// What a call may read or change, for ordering the calls of one
+/// response: a call that touches a file an earlier write changes waits for
+/// that write. Everything else runs in parallel (two shells included).
+const Access = struct {
+    kind: Kind = .none,
+    /// Canonical path (read, write).
+    path: []const u8 = "",
+
+    const Kind = enum {
+        /// Nothing in the workspace (web, MCP, tool_search, plugins).
+        none,
+        /// One file, read.
+        read,
+        /// One file, written.
+        write,
+        /// Reads files across the workspace (grep, glob).
+        scan,
+        /// Can read or change anything (bash, codemode, sub-agents).
+        shell,
+    };
+
+    fn conflicts(x: Access, y: Access) bool {
+        if (x.kind == .write) return y.touches(x.path);
+        if (y.kind == .write) return x.touches(y.path);
+        return false;
+    }
+
+    /// May observe or change the file at `p`.
+    fn touches(acc: Access, p: []const u8) bool {
+        return switch (acc.kind) {
+            .none => false,
+            .read, .write => std.mem.eql(u8, acc.path, p),
+            .scan, .shell => true,
+        };
+    }
+};
+
+fn accessOf(t: *Turn, a: Allocator, name: []const u8, input: json.Value) Access {
+    const eql = std.mem.eql;
+    const file = struct {
+        fn path(tt: *Turn, aa: Allocator, in: json.Value) []const u8 {
+            const p = json.str(in, "path");
+            return gate.canonicalPath(aa, tt.k.io, tt.k.env, tt.scope.cwd, p) catch p;
+        }
+    }.path;
+    if (eql(u8, name, "read")) return .{ .kind = .read, .path = file(t, a, input) };
+    if (eql(u8, name, "write") or eql(u8, name, "edit")) return .{ .kind = .write, .path = file(t, a, input) };
+    if (eql(u8, name, "grep") or eql(u8, name, "glob")) return .{ .kind = .scan };
+    if (eql(u8, name, "bash") or eql(u8, name, "codemode") or eql(u8, name, subagent.tool_name)) return .{ .kind = .shell };
+    return .{};
+}
+
+/// Starts every call that waits on nothing unfinished; records the
+/// results once all calls have settled.
+fn pumpTools(t: *Turn) void {
+    t.dispatching = true;
+    var started = true;
+    while (started) {
+        started = false;
+        for (t.slots, 0..) |*sl, i| {
+            if (sl.state != .waiting or t.waitsOn(i)) continue;
+            if (t.scope.cancel.requested()) {
+                sl.settle("{\"content\":\"not executed: the turn was cancelled\",\"is_error\":true}");
+                continue;
+            }
+            sl.state = .running;
+            sl.ran = true;
+            started = true;
+            dispatch.start(t.k, .{ .scope = t.scope, .origin = .loop, .call_id = sl.id }, sl.name, sl.input, .init(sl, Slot.done));
+        }
+    }
+    t.dispatching = false;
+    for (t.slots) |sl| if (sl.state != .done) return;
+    t.toolsDone();
+}
+
+fn waitsOn(t: *Turn, i: usize) bool {
+    for (t.slots[0..i]) |e| {
+        if (e.state != .done and Access.conflicts(e.access, t.slots[i].access)) return true;
+    }
+    return false;
+}
+
+/// How many times in a row the call `name(input)` has now failed this
+/// turn (0 when it succeeded, which clears its count).
+fn countFailure(t: *Turn, a: Allocator, name: []const u8, input: json.Value, failed: bool) u8 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(name);
+    h.update("\x00");
+    h.update(json.stringify(a, input) catch "");
+    const key = h.final();
+    if (!failed) {
+        _ = t.failures.remove(key);
+        return 0;
+    }
+    const gop = t.failures.getOrPut(t.k.gpa, key) catch return 0;
+    if (!gop.found_existing) gop.value_ptr.* = 0;
+    gop.value_ptr.* +|= 1;
+    return gop.value_ptr.*;
 }
 
 fn toolsDone(t: *Turn) void {
     const k = t.k;
     const s = t.scope;
     const a = t.step_arena.allocator();
+    var stuck: u8 = 0;
     for (t.slots) |sl| {
         const v = json.parseOrNull(a, sl.result) orelse json.emptyObject();
+        const is_error = json.boolean(v, "is_error");
+        var content = json.str(v, "content");
+        if (sl.ran) {
+            const n = t.countFailure(a, sl.name, sl.input, is_error);
+            if (n >= repeat_warn) {
+                content = std.fmt.allocPrint(a, "{s}\n\n[oi] This exact call (same tool, same input) has now failed {d} times this turn. Do not run it again unchanged: read the error, check your assumptions, and change approach.", .{ content, n }) catch content;
+            }
+            stuck = @max(stuck, n);
+        }
         var payload: std.ArrayList(u8) = .empty;
         payload.print(a, "{{\"tool_use_id\":{f},\"name\":{f},\"content\":{f},\"is_error\":{}", .{
-            json.fmtString(sl.id), json.fmtString(sl.name), json.fmtString(json.str(v, "content")), json.boolean(v, "is_error"),
+            json.fmtString(sl.id), json.fmtString(sl.name), json.fmtString(content), is_error,
         }) catch return t.finish("error", "out of memory");
         // sub-agent results carry the child session and its usage
         if (json.str(v, "child").len > 0) payload.print(a, ",\"child\":{f}", .{json.fmtString(json.str(v, "child"))}) catch {};
@@ -506,8 +784,18 @@ fn toolsDone(t: *Turn) void {
         payload.append(a, '}') catch {};
         _ = k.store.append(a, s.sid, "tool_result", payload.items, .{ .tainted = true }) catch {};
     }
+    t.flushNote();
     if (s.cancel.requested()) return t.finish("cancelled", "");
-    if (t.wrap_up) return t.finish("max_steps", "");
+    if (t.wrap_up) return t.finish(t.wrap_reason, "");
+    if (t.cutoffs >= max_cutoffs) return t.finish("max_tokens", "");
+    if (stuck >= repeat_stop) {
+        k.noticeFor(s, "the same tool call failed {d} times this turn; stopping", .{stuck});
+        if (s.isRoot()) return t.finish("stuck", "the same tool call kept failing unchanged");
+        // a sub-agent still reports what it found
+        t.wrap_up = true;
+        t.wrap_reason = "stuck";
+        t.addNote("You are repeating a tool call that keeps failing. Do not call any more tools. Write your final report now: what you found, what you changed, what failed (with the error), and what is unfinished.");
+    }
     t.nextStep();
 }
 
@@ -548,13 +836,25 @@ const Slot = struct {
     t: *Turn,
     id: []const u8,
     name: []const u8,
+    input: json.Value = .null,
+    access: Access = .{},
+    state: enum { waiting, running, done } = .waiting,
+    /// The call was dispatched (not answered by the loop itself).
+    ran: bool = false,
     result: []const u8 = "",
+
+    /// Answers the call without running it.
+    fn settle(sl: *Slot, result: []const u8) void {
+        sl.result = result;
+        sl.state = .done;
+    }
 
     fn done(sl: *Slot, _: *Kernel, r: Kernel.Result) void {
         // continuations run on the main thread while no model call is in
         // flight for this turn: the step arena is free to use
         sl.result = sl.t.step_arena.allocator().dupe(u8, r.text) catch "";
-        sl.t.settleOne();
+        sl.state = .done;
+        if (!sl.t.dispatching) sl.t.pumpTools();
     }
 };
 
@@ -570,3 +870,25 @@ const StreamCtx = struct {
         c.t.k.emitFor(c.t.scope, .{ .kind = .thinking, .text = s, .message_id = c.t.message_id });
     }
 };
+
+test "calls that touch a file an earlier write changes wait for it" {
+    const w: Access = .{ .kind = .write, .path = "/w/a.txt" };
+    // the same file
+    try std.testing.expect(Access.conflicts(w, .{ .kind = .read, .path = "/w/a.txt" }));
+    try std.testing.expect(Access.conflicts(w, .{ .kind = .write, .path = "/w/a.txt" }));
+    // anything that may look at or change any file
+    try std.testing.expect(Access.conflicts(w, .{ .kind = .scan }));
+    try std.testing.expect(Access.conflicts(.{ .kind = .shell }, w));
+    // other files and other tools run alongside
+    try std.testing.expect(!Access.conflicts(w, .{ .kind = .write, .path = "/w/b.txt" }));
+    try std.testing.expect(!Access.conflicts(w, .{ .kind = .none }));
+    try std.testing.expect(!Access.conflicts(.{ .kind = .shell }, .{ .kind = .shell }));
+    try std.testing.expect(!Access.conflicts(.{ .kind = .read, .path = "/w/a.txt" }, .{ .kind = .scan }));
+}
+
+test lowerEffort {
+    try std.testing.expectEqualStrings("high", lowerEffort("xhigh").?);
+    try std.testing.expectEqualStrings("low", lowerEffort("medium").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), lowerEffort("low"));
+    try std.testing.expectEqual(@as(?[]const u8, null), lowerEffort("bogus"));
+}

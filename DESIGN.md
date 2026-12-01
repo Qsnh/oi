@@ -96,14 +96,18 @@ A turn is a state machine (`Turn`). Each state starts asynchronous work — a mo
 
 ```
 step ─▶ compact? ─▶ model ─▶ no tool_use ─▶ finish
-  ▲                   │ tool_use
-  └──── record ◀── tools (all calls of the step, in parallel)
+  ▲         ▲         │ │ tool_use
+  │         └─overflow┘ │
+  └──── record ◀── tools (in parallel, except calls that touch
+                          the same file as an earlier write)
 ```
 
 Nothing in a turn blocks, so any number of turns advance side by side on one pump: root agents on different sessions (the daemon and the ACP server run them concurrently) and the sub-agents they start. The blocking entry points clients call (`agent.prompt`) are `Turn.start` plus `pumpUntil`.
 
 - **Model calls** (`llm.start`) run the HTTP stream as a job and forward text deltas through the completion queue; retries wait on a timer job, so a backoff never blocks the pump. A step's arena is used either by its stream worker or by the main thread, never both at once.
-- **Tools** of one step run in parallel; their results are recorded in request order, so the history is deterministic however they interleave.
+- **Tools** of one step run in parallel, except that a call that may touch a file an earlier `write`/`edit` in the step changes (the same file, or `grep`, `glob`, `bash`, `codemode`, `agent`) waits for it. Results are recorded in request order, so the history is deterministic however they interleave. A result over `tools.max_output` is saved to a file and previewed ([`spill.zig`](src/spill.zig)).
+- **Context** ([`context.zig`](src/context.zig)): each step estimates its request from the provider's last reported count plus what was appended since, and compacts at `compact_threshold` or 85% of the model's window after reserving output, whichever is lower. A compaction keeps the newest ~20k tokens verbatim (at least the last model turn), and its event carries the user's messages verbatim and the files read and changed. The summary normally reuses the cached prefix; a history too large to resend is summarized from a condensed transcript, and a provider's context-overflow error compacts and retries.
+- **Recovery**: a reply cut off at `max_tokens` is continued with a raised limit; a cut tool call is never run; a reply that only reasoned lowers the effort; an empty reply gets one nudge; an identical failing call is flagged at its second failure and stops the turn at its fourth.
 - **Steps** rebuild the model context from the session's event path, so rewinds, branches and resumes need no extra state.
 
 Everything that belongs to one running agent rather than to the process lives in a reference-counted `Scope` ([`Scope.zig`](src/Scope.zig)): session, cwd, model, effort, permission policy and a cancel token chained to its parent's. Every model call, tool dispatch, Codemode isolate and approval carries its scope:

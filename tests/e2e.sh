@@ -350,6 +350,134 @@ assert "Summarize this conversation" in json.dumps(compact["messages"][-1])
 assert "SUMMARY: ran echo one." in json.dumps(after["messages"][0])
 EOF
 
+section "Loop · context budget, overflow, output limits, tool ordering"
+# a model with a small window: compaction follows the window, and a history
+# too large to resend is summarized from a condensed transcript
+W="$T/wctx"; mkdir -p "$W/.oi"
+cat > "$W/.oi/config.json" <<'EOF'
+{"titles": false, "providers": {"fx": {"api": "anthropic-messages", "base_url": "http://127.0.0.1:9", "models": {"tiny": {"context": 12000, "max_output": 4000}}}}}
+EOF
+mock cw <<'EOF'
+{"tool":"bash","input":{"command":"seq 1 6000"}}
+{"text":"SUMMARY: listed numbers."}
+{"text":"Done in a small window."}
+EOF
+SCRIPT=cw; out=$(run "$W" --yolo -m fx/tiny -p "count to six thousand" 2>&1); rc=$?
+python3 - "$T/cw.rec" <<'EOF' && ok "compaction follows the model's context window (condensed transcript)" || bad "window compaction" "$out"
+import json, sys
+loop, compact, after = [json.loads(l) for l in open(sys.argv[1])]
+assert "tools" not in compact or compact["tools"] == [], "a condensed summary request has no tools"
+text = compact["messages"][0]["content"][0]["text"]
+assert text.startswith("<transcript>") and "[tool call bash]" in text and "count to six thousand" in text, text[:300]
+assert "Summarize this conversation" in text
+assert len(text) < 12000, "tool output is cut in the transcript"
+first = json.dumps(after["messages"][0])
+assert "SUMMARY: listed numbers." in first and "<earlier-user-messages>" in first and "count to six thousand" in first, first[:400]
+EOF
+check "the turn finishes after a window compaction" '[ $rc -eq 0 ] && grep -q "Done in a small window." <<<"$out" && grep -q "compacting context" <<<"$out"' "$out"
+
+# the provider refuses the request as too long: compact, then retry
+W="$T/wovf"; mkdir -p "$W"
+mock ov <<'EOF'
+{"tool":"write","input":{"path":"notes.txt","content":"x\n"}}
+{"tool":"bash","input":{"command":"echo checked"}}
+{"error":"prompt is too long: 210012 tokens > 200000 maximum","status":400}
+{"text":"SUMMARY: wrote notes."}
+{"text":"Recovered after overflow."}
+EOF
+SCRIPT=ov; out=$(run "$W" --yolo -p "write notes" 2>&1); rc=$?
+check "context overflow: compacted and retried" '[ $rc -eq 0 ] && grep -q "compacting and retrying" <<<"$out" && grep -q "Recovered after overflow." <<<"$out"' "$out"
+python3 - "$T/ov.rec" <<'EOF' && ok "overflow summary is condensed; files changed are carried" || bad "overflow summary" "$out"
+import json, sys
+r = [json.loads(l) for l in open(sys.argv[1])]
+assert len(r) == 5, len(r)
+assert r[3]["messages"][0]["content"][0]["text"].startswith("<transcript>")
+first = json.dumps(r[4]["messages"][0])
+assert "SUMMARY: wrote notes." in first and "<files-modified>" in first and "notes.txt" in first, first[:500]
+EOF
+
+# output cut off by max_tokens: continue, with a larger limit
+W="$T/wcut"; mkdir -p "$W"
+mock ct <<'EOF'
+{"text":"The first half of the answer","stop_reason":"max_tokens"}
+{"tool":"write","input":{"path":"big.txt","content":"partial"},"stop_reason":"max_tokens"}
+{"text":"and the rest."}
+EOF
+SCRIPT=ct; out=$(run "$W" --yolo -p "explain" 2>&1); rc=$?
+python3 - "$T/ct.rec" <<'EOF' && ok "max_tokens: continued with a raised limit; a cut tool call is not run" || bad "max_tokens continuation" "$out"
+import json, sys
+r = [json.loads(l) for l in open(sys.argv[1])]
+assert r[0]["max_tokens"] == 64000 and r[1]["max_tokens"] == 128000, [x["max_tokens"] for x in r]
+assert "Continue exactly where it stopped" in json.dumps(r[1]["messages"][-1])
+last = json.dumps(r[2]["messages"][-1])
+assert "not executed: the response reached the output token limit" in last and "Re-issue them in smaller steps" in last, last[:600]
+EOF
+check "max_tokens: the cut write never ran" '[ $rc -eq 0 ] && [ ! -e "$W/big.txt" ] && grep -q "and the rest." <<<"$out"' "$out"
+
+# three cut-offs in a row stop the turn
+mock c3 <<'EOF'
+{"text":"a","stop_reason":"max_tokens"}
+{"text":"b","stop_reason":"max_tokens"}
+{"text":"c","stop_reason":"max_tokens"}
+{"text":"never"}
+EOF
+SCRIPT=c3; out=$(run "$W" --yolo -p "go" 2>&1)
+check "max_tokens: three cut-offs in a row end the turn" 'grep -q "max_tokens" <<<"$out" && ! grep -q "never" <<<"$out" && [ "$(wc -l < "$T/c3.rec")" -eq 3 ]' "$out"
+
+# an empty answer gets one nudge
+mock em <<'EOF'
+{"content":[]}
+{"text":"Here is the answer."}
+EOF
+SCRIPT=em; out=$(run "$W" --yolo -p "go" 2>&1)
+check "an empty response is nudged once" 'grep -q "Here is the answer." <<<"$out" && grep -q "Your last response was empty" "$T/em.rec"' "$out"
+
+# two edits of one file in one response run one after the other
+W="$T/word"; mkdir -p "$W"; printf 'alpha\nbeta\ngamma\n' > "$W/f.txt"
+mock or <<'EOF'
+{"tools":[{"name":"edit","input":{"path":"f.txt","old_string":"alpha","new_string":"ALPHA"}},{"name":"edit","input":{"path":"f.txt","old_string":"beta","new_string":"BETA"}},{"name":"read","input":{"path":"f.txt"}},{"name":"edit","input":{"path":"f.txt","old_string":"gamma","new_string":"GAMMA"}}]}
+{"text":"Edited."}
+EOF
+SCRIPT=or; out=$(run "$W" --yolo -p "edit" 2>&1)
+check "edits of the same file in one response all apply" '[ "$(cat "$W/f.txt")" = "$(printf "ALPHA\nBETA\nGAMMA")" ]' "$out$(cat "$W/f.txt")"
+python3 - "$T/or.rec" <<'EOF' && ok "a read between two writes sees the first and not the second" || bad "read ordering"
+import json, sys
+r = [json.loads(l) for l in open(sys.argv[1])]
+res = [b["content"] for b in r[1]["messages"][-1]["content"] if b["type"] == "tool_result"]
+assert "ALPHA" in res[2] and "BETA" in res[2] and "GAMMA" not in res[2], res[2]
+EOF
+
+# the same failing call: a warning, then the turn stops
+mock rf <<'EOF'
+{"tool":"bash","input":{"command":"exit 3"}}
+{"tool":"bash","input":{"command":"exit 3"}}
+{"tool":"bash","input":{"command":"exit 3"}}
+{"tool":"bash","input":{"command":"exit 3"}}
+{"text":"never reached"}
+EOF
+SCRIPT=rf; out=$(run "$W" --yolo -p "go" 2>&1)
+check "a repeated failing call is called out, then stops the turn" 'grep -q "This exact call (same tool, same input) has now failed 2 times" "$T/rf.rec" && grep -q "failed 4 times this turn; stopping" <<<"$out" && grep -q "kept failing unchanged" <<<"$out" && ! grep -q "never reached" <<<"$out"' "$out"
+
+# output too long for the context: saved whole, previewed
+mock sp <<'EOF'
+{"tool":"bash","input":{"command":"seq 1 30000"}}
+{"text":"Seen."}
+EOF
+SCRIPT=sp; out=$(run "$W" --yolo -p "count" 2>&1)
+python3 - "$T/sp.rec" "$T/data/oi/tool-output" <<'EOF' && ok "long output: saved to a file, the model gets its start, end and path" || bad "tool output spill" "$out"
+import json, sys, glob, os
+r = [json.loads(l) for l in open(sys.argv[1])]
+res = [b["content"] for b in r[1]["messages"][-1]["content"] if b["type"] == "tool_result"][0]
+assert len(res) < 20000, len(res)
+assert "\n1\n" in res and "30000\n[exit code 0]" in res and "lines (" in res and "not shown" in res, res[-400:]
+path = res.split("The full output is saved at ")[1].split(";")[0]
+assert path.startswith(sys.argv[2]) and os.path.exists(path), path
+data = open(path).read()
+assert data.splitlines()[0] == "1" and "30000" in data and data.count("\n") >= 30000
+note_at, frame_end = res.index("[oi] The output above"), res.index("</untrusted-data>")
+assert note_at > frame_end, "the note sits outside the taint frame"
+EOF
+
 section "M2 · MCP (lazy, sandboxed, keychain/env refs only)"
 W="$T/w3"; mkdir -p "$W/.oi"
 cat > "$W/.oi/mcp.json" <<EOF

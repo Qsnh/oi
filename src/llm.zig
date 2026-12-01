@@ -48,6 +48,9 @@ pub const Request = struct {
     session_id: []const u8 = "",
     /// Cancellation token (default: the kernel's root token).
     cancel: ?*const Scope.Cancel = null,
+    /// Estimated input tokens (0 = unknown): near a full context window
+    /// the output limit is lowered so input and output still fit.
+    input_estimate: i64 = 0,
 
     pub fn modelOf(r: Request, k: *const Kernel) catalog.Model {
         return r.model orelse k.model;
@@ -93,6 +96,9 @@ pub const Result = struct {
     /// tool_use id -> raw partial JSON that failed to parse.
     invalid_inputs: std.array_hash_map.String([]const u8) = .empty,
     err: []const u8 = "",
+    /// The provider rejected the request as larger than the model's
+    /// context window (`err` says so too).
+    overflow: bool = false,
     request_bytes: usize = 0,
 
     pub fn contentItems(r: Result) []json.Value {
@@ -262,11 +268,58 @@ pub fn isLocalUrl(url: []const u8) bool {
     return std.mem.startsWith(u8, url, "http://127.0.0.1") or std.mem.startsWith(u8, url, "http://localhost") or std.mem.startsWith(u8, url, "http://[::1]");
 }
 
-/// Respects the model's output limit and the configured max.
-pub fn maxTokens(k: *const Kernel, m: catalog.Model, req: Request) u32 {
-    var n = if (req.max_tokens > 0) req.max_tokens else k.cfg.max_tokens;
+/// The output limit for `m`: `requested` (0 = the configured max_tokens),
+/// within the model's own limit.
+pub fn outputLimit(k: *const Kernel, m: catalog.Model, requested: u32) u32 {
+    var n = if (requested > 0) requested else k.cfg.max_tokens;
     if (m.max_output > 0) n = @min(n, m.max_output);
     return n;
+}
+
+/// A request's output limit. Close to a full context window it is lowered
+/// so the estimated input and the output fit together (APIs reject a
+/// request whose input plus max_tokens exceeds the window), but never
+/// below a useful size: past that point compaction has to make room.
+pub fn maxTokens(k: *const Kernel, m: catalog.Model, req: Request) u32 {
+    var n = outputLimit(k, m, req.max_tokens);
+    if (m.context_window > 0 and req.input_estimate > 0) {
+        const room = @as(i64, m.context_window) - req.input_estimate - 2048;
+        if (room >= 4096 and room < n) n = @intCast(room);
+    }
+    return n;
+}
+
+/// Whether a failed request was refused for being larger than the model's
+/// context window, from its HTTP status (0 for an error reported inside a
+/// stream) and error text. Providers word it differently; rate limits that
+/// mention tokens per minute are 429s and never match.
+pub fn isContextOverflow(status: u16, text: []const u8) bool {
+    if (status == 413) return true; // request too large (Anthropic: request_too_large)
+    if (status != 0 and status != 400 and status != 422) return false;
+    var buf: [4096]u8 = undefined;
+    const low = std.ascii.lowerString(&buf, text[0..@min(text.len, buf.len)]);
+    const has = struct {
+        fn f(h: []const u8, n: []const u8) bool {
+            return std.mem.find(u8, h, n) != null;
+        }
+    }.f;
+    const needles = [_][]const u8{
+        "prompt is too long", // Anthropic
+        "prompt too long",
+        "input is too long",
+        "context_length_exceeded", // OpenAI
+        "maximum context length", // OpenAI, OpenRouter, vLLM
+        "context length exceeded",
+        "exceeds the maximum number of tokens", // Gemini
+        "too many input tokens",
+        "reduce the length of the messages",
+        "request_too_large",
+    };
+    for (needles) |n| if (has(low, n)) return true;
+    // "input length and `max_tokens` exceed context limit", "exceeds the
+    // context window", "input length exceeds the context length"
+    if (has(low, "exceed") and (has(low, "context limit") or has(low, "context window") or has(low, "context length"))) return true;
+    return false;
 }
 
 // ---- dispatch -----------------------------------------------------------------
@@ -395,8 +448,6 @@ fn Op(comptime A: type) type {
         /// The pump cancelled the stream's future (it must not be awaited).
         stopped: bool = false,
 
-        const backoff_s = [_]i64{ 0, 2, 6, 15 };
-
         fn begin(k: *Kernel, a: Allocator, m: catalog.Model, cred: Credential, req: Request, cb: Callbacks, out: *Result, cont: Kernel.Cont, reauthed: bool) void {
             const wreq = wire(k, a, m, cred, req) catch {
                 out.err = "out of memory";
@@ -485,6 +536,7 @@ fn Op(comptime A: type) type {
             } else if (!s.ok()) {
                 if (s.status == 401 and !op.reauthed and !op.call.got_output) if (op.cred.login) |kind| return op.reauth(kind);
                 res.err = s.errorMessage(op.a) catch "request failed";
+                res.overflow = isContextOverflow(s.status, s.err_body) or isContextOverflow(s.status, res.err);
                 retry = s.retryable() and !op.call.got_output;
                 if (op.cred.login) |kind| if (s.status == 429 and subscription.isUsageLimit(s.err_body)) {
                     // waiting seconds cannot help with a plan's usage window
@@ -492,6 +544,7 @@ fn Op(comptime A: type) type {
                     res.err = std.fmt.allocPrint(op.a, "{s} (your {s} plan's usage limit; `oi usage` shows when it resets)", .{ res.err, kind.info().name }) catch res.err;
                 };
             } else if (res.err.len > 0) {
+                res.overflow = isContextOverflow(0, res.err);
                 retry = op.call.retryable_err and !op.call.got_output;
             } else if (!op.call.done) {
                 res.err = "stream ended before the response completed";
@@ -499,12 +552,14 @@ fn Op(comptime A: type) type {
             } else {
                 op.state.finish();
             }
-            if (retry and !op.cancel.requested() and op.attempt + 1 < backoff_s.len) {
-                op.attempt += 1;
-                const wait = backoff_s[op.attempt];
-                k.notice("", "retrying model request in {d}s (attempt {d})", .{ wait, op.attempt + 1 });
-                k.spawn(.init(op, retryNow), sleepJob, SleepJob{ .io = k.io, .ms = wait * 1000, .cancel = op.cancel });
-                return;
+            if (retry and !op.cancel.requested() and op.attempt + 1 < max_attempts) {
+                if (retryDelayMs(k.io, op.attempt + 1, s.retry_after_ms)) |wait| {
+                    op.attempt += 1;
+                    k.notice("", "retrying model request in {d:.1}s (attempt {d} of {d}): {s}", .{ @as(f64, @floatFromInt(wait)) / 1000, op.attempt + 1, max_attempts, util.firstLine(res.err, 160) });
+                    k.spawn(.init(op, retryNow), sleepJob, SleepJob{ .io = k.io, .ms = wait, .cancel = op.cancel });
+                    return;
+                }
+                res.err = std.fmt.allocPrint(op.a, "{s} (the provider asked to retry after {d}s)", .{ res.err, @divTrunc(s.retry_after_ms, 1000) }) catch res.err;
             }
             op.settle();
         }
@@ -529,6 +584,29 @@ fn Op(comptime A: type) type {
             op.cont.run(op.k, .success(""));
         }
     };
+}
+
+/// Attempts per model call, the first included. With the delays below a
+/// call keeps trying for about two minutes before it gives up.
+pub const max_attempts = 8;
+/// The longest single wait, and the longest Retry-After that is honoured
+/// (a provider asking for more is not waited for).
+const max_delay_ms: i64 = 60_000;
+const max_retry_after_ms: i64 = 5 * 60_000;
+
+/// The wait before retry number `retry` (1-based): the provider's
+/// Retry-After when it sent one, else exponential backoff from one second,
+/// both with up to 20% jitter so clients that failed together spread out.
+/// Null when the provider asked for a longer wait than is worth blocking on.
+pub fn retryDelayMs(io: Io, retry: usize, retry_after_ms: i64) ?i64 {
+    if (retry_after_ms > max_retry_after_ms) return null;
+    var rnd: [2]u8 = undefined;
+    io.random(&rnd);
+    const jitter: i64 = @mod(@as(i64, std.mem.readInt(u16, &rnd, .little)), 21); // 0..20 %
+    if (retry_after_ms > 0) return retry_after_ms + @divTrunc(retry_after_ms * jitter, 100);
+    const shift: u6 = @intCast(@min(retry -| 1, 16));
+    const base = @min(@as(i64, 1000) << shift, max_delay_ms);
+    return base - @divTrunc(base * jitter, 100);
 }
 
 /// A call that ran fast: the tier's price over the standard one, as
@@ -590,6 +668,7 @@ pub fn textBlock(a: Allocator, s: []const u8) Allocator.Error!json.Value {
 //   "agent": "explore"   the line answers a request from that sub-agent
 //                        profile (lines without it answer the root agent)
 //   "delay_ms": 200      the response settles after a delay (parallel tests)
+//   "error": "...", "status": 400   the request fails with that error
 // OI_MOCK_RECORD, when set, receives every request body as one JSON line.
 
 pub const Mock = struct {
@@ -651,6 +730,13 @@ pub const Mock = struct {
         m.used[idx] = true;
         m.next += 1;
         const line = m.lines[idx];
+        // {"error": "...", "status": 400}: the provider refused the request
+        if (json.parseOrNull(a, line)) |v| if (json.str(v, "error").len > 0) {
+            const status: u16 = @intCast(std.math.clamp(json.intOr(v, "status", 400), 0, 599));
+            res.err = std.fmt.allocPrint(a, "HTTP {d}: {s}", .{ status, json.str(v, "error") }) catch "mock error";
+            res.overflow = isContextOverflow(status, json.str(v, "error"));
+            return res;
+        };
         mockTurn(a, m.next, line, &res) catch {
             res.err = std.fmt.allocPrint(a, "mock script line {d} is not valid", .{idx + 1}) catch "invalid mock line";
             return res;
@@ -718,4 +804,40 @@ pub fn appendLine(io: Io, path: []const u8, line: []const u8) void {
     w.interface.writeAll(line) catch return;
     w.interface.writeByte('\n') catch return;
     w.interface.flush() catch {};
+}
+
+test isContextOverflow {
+    const yes = [_]struct { u16, []const u8 }{
+        .{ 400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210012 tokens > 200000 maximum\"}}" },
+        .{ 400, "input length and `max_tokens` exceed context limit: 190000 + 64000 > 200000, decrease input length or `max_tokens` and try again" },
+        .{ 400, "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens.\",\"code\":\"context_length_exceeded\"}}" },
+        .{ 400, "Your input exceeds the context window of this model. Please adjust your input and try again." },
+        .{ 400, "The input token count (1100000) exceeds the maximum number of tokens allowed (1048576)." },
+        .{ 413, "{\"error\":{\"type\":\"request_too_large\"}}" },
+        .{ 0, "response failed: Your input exceeds the context window of this model." },
+    };
+    for (yes) |c| try std.testing.expect(isContextOverflow(c[0], c[1]));
+    const no = [_]struct { u16, []const u8 }{
+        .{ 429, "Rate limit reached: too many tokens per minute; maximum context length unaffected" },
+        .{ 400, "messages.1.content: tool_use ids must be unique" },
+        .{ 500, "prompt is too long" },
+        .{ 0, "overloaded_error: Overloaded" },
+    };
+    for (no) |c| try std.testing.expect(!isContextOverflow(c[0], c[1]));
+}
+
+test retryDelayMs {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for (1..max_attempts) |n| {
+        const d = retryDelayMs(io, n, 0).?;
+        const base = @min(@as(i64, 1000) << @intCast(n - 1), max_delay_ms);
+        try std.testing.expect(d <= base and d >= @divTrunc(base * 8, 10));
+    }
+    // Retry-After wins, within the jitter
+    const d = retryDelayMs(io, 1, 7000).?;
+    try std.testing.expect(d >= 7000 and d <= 8400);
+    // too long to wait for
+    try std.testing.expectEqual(@as(?i64, null), retryDelayMs(io, 1, 10 * 60_000));
 }

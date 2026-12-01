@@ -15,6 +15,33 @@
 
 `grep` and `glob` are built in, so they work the same everywhere without `rg`. They skip `.git` and credential stores.
 
+Calls the model makes in one step run in parallel, with one exception: a call that touches a file an earlier `write` or `edit` in the same step changes waits for it. That covers a `read`, `write` or `edit` of the same file, and any `grep`, `glob`, `bash`, `codemode` or `agent` call. Two edits of one file never race, and a `read` placed after an edit sees it.
+
+## Long output
+
+A result longer than about 30 KB is saved whole to `<data dir>/tool-output/<session>/` and the model sees its beginning and end, cut at whole lines, with the file's path. It can then page through the rest with `read` (offset and limit) or search it with `grep`. Shell output keeps more of its end, where errors and the exit code are. Saved outputs are removed once their session has been idle for 14 days.
+
+`read` itself stops at about 30 KB of whole lines and says which `offset` to continue from.
+
+## Context
+
+Before each model call, oi estimates the request's size: the provider's count for the last call, plus what was added since. When it crosses the compaction point, the conversation is summarized. The compaction point is `compact_threshold`, or 85% of the model's context window after room for the reply, whichever is lower.
+
+A compaction keeps the most recent messages verbatim (up to about 20k tokens, and at least the last model turn and its results) and replaces the rest with a summary. The summary carries forward:
+
+- the user's own messages, verbatim (the last 8, each up to 4 KB);
+- the files read and changed so far;
+- tools found with `tool_search`, which stay callable.
+
+Usually the summary request reuses the cached conversation, so it costs little. When the conversation is too large to resend, oi summarizes a shortened transcript instead, with tool output cut. If the provider still rejects a request as too long for the model's window, oi compacts and retries the request, at most twice per turn.
+
+Other recoveries in the loop:
+
+- **Cut-off replies.** A reply that hits the output limit (`max_tokens`) is continued, and the limit is raised to the model's own for the rest of the turn. A tool call cut off mid-way is not run; the model is asked to re-issue it in smaller pieces. A reply that spent the whole limit on reasoning lowers the reasoning effort one level. Three cut-offs in a row end the turn.
+- **Empty replies.** An empty reply is answered once with a request to continue.
+- **Repeated failures.** A call that fails a second time with the same tool and input is flagged to the model. On the fourth failure the turn stops (a sub-agent writes its report first).
+- **Provider errors.** Rate limits, overload and server errors are retried up to 8 times. The wait follows the provider's `Retry-After` when it sends one, and otherwise doubles from 1 s (up to 60 s), with jitter.
+
 ## Web
 
 `web_fetch` and `web_search` are off with `network: false` or `--no-net`. `web_fetch` refuses local and private addresses unless a `web_fetch(domain:...)` rule allows the host.

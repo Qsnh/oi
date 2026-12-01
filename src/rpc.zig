@@ -580,7 +580,8 @@ fn turnDone(s: *Sess, k: *Kernel, _: Kernel.Result) void {
     const a = arena.allocator();
     const res = t.result;
     sendUsage(r, a, s.id, s.model);
-    sendState(r, a, s.id, "idle", stopReason(res.stop_reason), if (std.mem.eql(u8, res.stop_reason, "error") or std.mem.eql(u8, res.stop_reason, "budget")) res.err else "");
+    const failed = std.mem.eql(u8, res.stop_reason, "error") or std.mem.eql(u8, res.stop_reason, "budget") or std.mem.eql(u8, res.stop_reason, "stuck");
+    sendState(r, a, s.id, "idle", stopReason(res.stop_reason), if (failed) res.err else "");
     t.destroy();
     // the next held prompt
     if (s.held.items.len > 0) {
@@ -738,7 +739,7 @@ fn sendState(r: *Rpc, a: Allocator, sid: []const u8, state: []const u8, stop: []
 fn sendUsage(r: *Rpc, a: Allocator, sid: []const u8, model: catalog.Model) void {
     const k = r.k;
     const path = k.store.headPath(a, sid) catch return;
-    const used = agent.lastInputTokens(path);
+    const used = agent.contextUsed(a, path);
     update(r, sid, "{{\"sessionUpdate\":\"usage_update\",\"used\":{d},\"size\":{d},\"cost\":{{\"amount\":{d},\"currency\":\"USD\"}}}}", .{
         @max(used, 0), model.context_window, sessionCost(k, a, sid),
     });
@@ -1020,6 +1021,8 @@ pub fn stopReason(s: []const u8) []const u8 {
     for (passthrough) |p| if (std.mem.eql(u8, s, p)) return p;
     if (std.mem.eql(u8, s, "max_steps")) return "max_turn_requests";
     if (std.mem.eql(u8, s, "budget")) return "_budget";
+    // the same tool call kept failing
+    if (std.mem.eql(u8, s, "stuck")) return "_stuck";
     // a user_prompt hook blocked the message
     if (std.mem.eql(u8, s, "blocked")) return "_blocked";
     return "end_turn"; // includes "compacted" (/compact)
@@ -1060,6 +1063,7 @@ test stopReason {
     try std.testing.expectEqualStrings("end_turn", stopReason("stop_sequence"));
     try std.testing.expectEqualStrings("cancelled", stopReason("cancelled"));
     try std.testing.expectEqualStrings("error", stopReason("error"));
+    try std.testing.expectEqualStrings("_stuck", stopReason("stuck"));
     try std.testing.expectEqualStrings("execute", toolKind("codemode"));
     try std.testing.expectEqualStrings("other", toolKind("mcp__x"));
     var b: [32]u8 = undefined;

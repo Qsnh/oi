@@ -31,7 +31,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `write_roots` | extra writable directories | |
 | `max_tokens` | output token cap per request | `64000` |
 | `max_steps` | steps per turn | `200` |
-| `compact_threshold` | input tokens that trigger compaction | `400000` |
+| `compact_threshold` | the most input tokens before the conversation is compacted; a model with a smaller context window compacts earlier (see [Context](tools.md#context)) | `400000` |
 | `bash_timeout_ms` | shell command timeout | `120000` |
 | `auto_update` | install new releases in the background | `true` |
 | `titles` | name new sessions with a small model: `true`, `false`, or the `provider/model` to use | `true` |
