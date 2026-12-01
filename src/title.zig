@@ -51,11 +51,12 @@ pub const Registry = struct {
     /// Gives requests in flight a moment to land, then stops the rest and
     /// pumps until they settle. Runs before the kernel tears anything down.
     pub fn drain(r: *Registry, k: *Kernel) void {
+        // the list keeps its buffer after its last job settles: free it either way
+        defer r.jobs.deinit(k.gpa);
         if (r.jobs.items.len == 0) return;
         waitFor(r, k, 1500);
         for (r.jobs.items) |j| j.cancel.set();
         waitFor(r, k, 10_000);
-        r.jobs.deinit(k.gpa);
     }
 
     fn waitFor(r: *Registry, k: *Kernel, ms: i64) void {
